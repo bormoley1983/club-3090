@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
+# c3-test-lane: serial-net
 # test-bench-card — guards for scripts/lib/card.sh and bench.sh's CARD= toggle.
 #
 # The card is a DECISION RECORD: it gets pasted into an issue and argued from. So
@@ -15,6 +17,7 @@
 # in-process and the record card.sh parses back out of a saved log must AGREE.
 # If they drift, an A/B silently compares two different measurements.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PYTHONUTF8="${PYTHONUTF8:-1}"   # repo rule: locale must not decide python decoding
 BENCH="$ROOT_DIR/scripts/bench.sh"
@@ -22,14 +25,14 @@ CARDLIB="$ROOT_DIR/scripts/lib/card.sh"
 FIX="$ROOT_DIR/scripts/tests/fixtures/offload-matrix"
 CFIX="$ROOT_DIR/scripts/tests/fixtures/bench-card"
 # ⚠️⚠️ FIXTURE PORTS LIVE ABOVE THE PRODUCT PORT SPACE, ON PURPOSE.
-# The registry allocates real slug `default_port`s across 8010-8199, so a
+# The registry allocates real slug `default_port`s across 8010-8299, so a
 # fixture base inside that span silently collides: a slug parked on one of
 # these ports makes this guard fail WHENEVER THAT MODEL IS SERVING, and the
 # failure reads as a broken test rather than a port clash. Measured
 # 2026-09-18 on test-bench-capture, whose 8147 base overlapped ELEVEN
 # registry slugs; three suite failures were misdiagnosed as pre-existing
 # before the cause was found. 18xxx is clear — the product never allocates
-# above 8199. Keep the last three digits so the old base stays greppable.
+# above 8299. Keep the last three digits so the old base stays greppable.
 PORT_BASE="${TEST_PORT:-18171}"
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -146,6 +149,11 @@ command grep -q 'skips.*= admission throttling' <<<"$snap" \
 # auto-verified integrity items carry evidence, not just a tick
 command grep -q '\[x\] capture status: OK' <<<"$snap" || fail "status not on the integrity panel"
 command grep -q '\[x\] swap check — PASS' <<<"$snap" || fail "swap check not on the integrity panel"
+# #1846: WARN (cold pages sit in swap, nothing paged back in during the run) passes; FAIL doesn't
+sed 's/^integrity.swap=.*/integrity.swap=WARN — 401336 kB of the SERVING PROCESS sits in swap, but the host swapped in only 6 MB during the run/' "$REC" > "$TMP/rec-warn.kv"
+sed 's/^integrity.swap=.*/integrity.swap=FAIL — 1572864 kB of the SERVING PROCESS is in swap and the host swapped in 1638 MB during the run/' "$REC" > "$TMP/rec-fail.kv"
+command grep -q '\[x\] swap check — WARN' <<<"$(card_render snapshot "$TMP/rec-warn.kv")" || fail "a WARN swap check must pass on the card"
+command grep -q '\[ \] swap check — FAIL' <<<"$(card_render snapshot "$TMP/rec-fail.kv")" || fail "a FAIL swap check must not pass on the card"
 command grep -q '\[x\] cache hard-failure counters zero' <<<"$snap" || fail "health counters missing"
 command grep -q '\[x\] n-usable == n for every shape — narrative 5/5' <<<"$snap" || fail "n-usable missing"
 command grep -q '\[x\] VRAM returned after the run — leak delta 0 MiB' <<<"$snap" || fail "leak delta missing"
@@ -242,6 +250,34 @@ out="$(card_render ab "$REC" "$TMP/garbage.log" 2>&1 || true)"
 command grep -qE 'baseline unparseable:.*(CONFIG FINGERPRINT|summary)' <<<"$out" \
   || fail "the unparseable reason must name what was missing, got: $out"
 echo "  ✓ unparseable/missing baselines fail loudly, naming what was missing"
+
+# A log carries one cross-check line per shape (#1862). bench.sh records the WORST
+# shape; the parser took the FIRST, so a saved log ticked ±5% with a later shape over
+# it — and tier 1d's round-trip failed whenever the fake server's second shape came
+# out higher (79.0 vs 78.9), i.e. by timing, intermittently. Pinned here both ways round.
+for order in low-first high-first; do
+  python3 - "$CFIX/live-offload-run.log" "$TMP/two-shape-$order.log" "$order" <<'PY' || exit 1
+import sys
+src, dst, order = sys.argv[1:4]
+lines = open(src, encoding="utf-8").read().splitlines(keepends=True)
+idx = [k for k, ln in enumerate(lines) if "cross-check:" in ln]
+assert len(idx) == 1, f"fixture should carry exactly one cross-check line, has {len(idx)}"
+two = ["  cross-check: client-observed 18.47 vs engine-side 18.25 tok/s -> 1.2% divergence "
+       "(narrative: medians over its 5 measured runs; engine n=5)\n",
+       "  cross-check: client-observed 19.70 vs engine-side 18.34 tok/s -> 7.4% divergence "
+       "(code: medians over its 5 measured runs; engine n=5)\n"]
+lines[idx[0]:idx[0] + 1] = two if order == "low-first" else two[::-1]
+open(dst, "w", encoding="utf-8").writelines(lines)
+PY
+  card_parse_log "$TMP/two-shape-$order.log" > "$TMP/two-shape-$order.kv" \
+    || fail "could not parse the two-shape log ($order)"
+  command grep -qx 'integrity.divergence=7.4' "$TMP/two-shape-$order.kv" \
+    || fail "parsed divergence must be the WORST shape (7.4), $order got: $(command grep '^integrity.divergence' "$TMP/two-shape-$order.kv")"
+  { _card="$(card_render snapshot "$TMP/two-shape-$order.kv")" \
+    && command grep -qF -- '- [ ] wall-TPS scrape agrees with engine-side timings (±5%) — 7.4% divergence' <<<"$_card"; } \
+    || fail "a shape over 5% must leave the ±5% check unticked ($order)"
+done
+echo "  ✓ per-shape cross-checks: the parsed divergence is the worst shape, either order"
 
 # ===========================================================================
 # TIER 1d — end-to-end through bench.sh, incl. the round-trip

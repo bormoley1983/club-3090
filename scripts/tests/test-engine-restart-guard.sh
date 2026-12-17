@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # Test for scripts/lib/engine-restart-guard.sh.
 #
 # The bug it locks down (club-3090 discussion #1076, reported by foureight84):
@@ -24,6 +25,7 @@
 #
 # Harness: mock `docker` on PATH, env-driven RestartCount. Fully offline.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 PASS=0; FAIL=0

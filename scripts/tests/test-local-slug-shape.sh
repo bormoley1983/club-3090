@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: tree-wide
 # Guard: local slugs use the same '<engine>/<name>' shape as curated rows, the
 # legacy 'local/' namespace is refused with guidance, and a core collision is
 # SHADOWED (core wins, local row marked) rather than fatal. (#1202 P3)
@@ -11,6 +12,7 @@
 # The shadow case could not be tested before this change: the namespace check
 # refused a non-'local/' slug before the collision test was reachable.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 # Non-UTF-8 locales break python3 reads/writes on this rig (#599/#584).
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."

@@ -33,13 +33,17 @@ patches:
       mounted_at: /etc/club3090/fa2
       invoke: bash /etc/club3090/fa2/install.sh
       invoked_before: vllm-serve
+      # install_artifact.py needs the CUDA devices (TP of them), FA2_ARTIFACT_ID and the
+      # fa2-kernels volume its init service fills: check-patches-on-image.py reports it
+      # `SKIPPED (needs GPU)` unless run with --with-gpu.
+      needs_gpu: true
     drift_guard:
       kind: boot
-      check: "Installer verifies artifact identity, payload checksums, CUDA/PyTorch/Python ABI, and the FlashAttention metadata/layout interface before installing the prebuilt plugin. No vLLM source files are changed. envelope.sh (sourced before exec) keeps fp8-KV argv inside the kernel's max_q <= 2048 / max_k <= 262144 envelope: with more than one sequence it caps --long-prefill-token-threshold at 2048, and it refuses max-model-len > 262144 (#1358; guarded by test-fa2-envelope)."
+      check: "Installer verifies artifact identity, payload checksums, CUDA/PyTorch/Python ABI, and the FlashAttention metadata/layout interface before installing the prebuilt plugin. No vLLM source files are changed. envelope.sh (sourced before exec) refuses an fp8-KV max-model-len > 262144, the kernel's max_k (#1358; guarded by test-fa2-envelope). It no longer caps --long-prefill-token-threshold at 2048 (dropped 2026-11-11): the v0.1.0 artifact and our fork's build split long causal prefill in mixed batches into per-request calls within max_q themselves, measured at MAX_NUM_SEQS=2 on 2x 3090 with DFlash2 off and on, while the pre-v0.1.0 artifact crashed on the same workload."
     capability: fa2-fp8kv-sm86
     foundational: false
     upstream:
-      ref: AntonProkopyev/fa2-fp8kv-sm86@0fa02cbb760fbcc4a94ba1ee376e89825f8f43f4
+      ref: noonghunna/fa2-fp8kv-sm86@d9565af1d48b161035d40c25899cdcbf53b6bddb
       status: experimental
       drop_when: "Stock vLLM provides a validated SM86 FA2 FP8 KV path."
     status: verified
@@ -254,6 +258,14 @@ patches:
           - vllm/gemma-31b-multi-google-qat-w4a16
           - vllm/gemma-12b-single-int8-mtp
           - vllm/gemma-26ba4b-single
+          - vllm/diffusiongemma-dual
+          - vllm/gemma-12b-dual-bf16-mtp
+          - vllm/gemma-12b-qat-w4a16-single
+          - vllm/gemma-26ba4b-dual
+          - vllm/gemma-31b-qat-w4a16-dual
+          - vllm/gemma-bf16-mtp
+          - vllm/gemma-int8-mtp
+          - vllm/gemma-mtp-tp1
         reason: "The image-bundled /vllm-workspace/examples/tool_chat_template_gemma4.jinja in the v0.25.1-era pins PREDATES Google's 2026-07-09 canonical template fix (repo commit: null handling, reasoning preservation, turn-tag balance). Three functional deltas, each an agent-loop failure class: (1) the old copy injects an empty thought channel into HISTORY model-turns when thinking is off; (2) preserve_thinking applied to every turn vs canonical scoping to tool-call turns only; (3) turn-closure emission ignores the next turn (unbalanced turn tags in tool loops). All gemma-family vLLM composes (11) now mount this vendored canonical instead of the image path. GGUF gemma lanes keep embedded templates (minja compat with this file UNVALIDATED - do not repoint them without a minja parse check)."
         evidence: "models/gemma-4-31b/vllm/patches/google-canonical-chat-template/README.md (provenance + sha + diff summary)"
     delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
@@ -291,6 +303,18 @@ patches:
           - vllm/dual
           - vllm/tess-dual-nvfp4
           - vllm/qwen-35b-a3b-dual
+          - vllm/qwen-27b-dual-balanced
+          - vllm/qwen-27b-dual-fast
+          - vllm/qwen-27b-dual-lmcache
+          - vllm/qwen-27b-dual-max
+          - vllm/qwen-27b-dual-nvfp4
+          - vllm/qwen-27b-multi-fast
+          - vllm/qwen-27b-multi-max
+          - vllm/qwen-27b-single-nvfp4
+          - vllm/qwen-35b-a3b-dual-nvfp4
+          - vllm/qwen-35b-a3b-single-nvfp4
+          - vllm/qwen-a3b-preview-single
+          - vllm/tess-dual-w4a16
         reason: "Default Qwen3.6 chat template mis-handles tool-call XML / reasoning delimiters / streaming (the #145 silent-break class); the froggeric override fixes 7 default-template defects and is behavior-critical for every tool/agent compose. Tess-4-27B (same qwen3_5 template family) additionally NEEDS it because its repo template is stock-broken (developer-role crash). Carnice/Qwopus are intentional excludes (they ship their own carnice template)."
         evidence: "models/qwen3.6-27b/vllm/patches/froggeric-chat-template/PROVENANCE.md; docs/UPSTREAM.md (froggeric template re-eval #150 / v19 adopted PR #157)"
     delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
@@ -319,12 +343,13 @@ patches:
     status: verified
 
   - id: qwen38-reasoning-effort-template
-    model: [qwen3.8-27b]
+    model: [qwen3.8-27b, thinkingcap-qwen3.8-27b, qwen3.8-flash-next]
     files:
       - models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja
     load_bearing_when:
       - composes:
           - vllm/qwen38-27b-dual-max
+          - vllm/qwen38-flash-next-dual   # Flash-Next's upstream template is byte-identical (md5 519239a4)
           - vllm/qwen38-27b-multi4-max
           - vllm/qwen38-27b-multi8-max
           - vllm/qwen38-27b-dual-supermax
@@ -343,8 +368,50 @@ patches:
           - vllm/qwen38-27b-multi4-ultrafast
           - vllm/qwen38-27b-multi8-ultrafast
           - vllm/qwen38-27b-single-nvfp4
+          - vllm/qwen38-27b-single-fast
           - vllm/qwen38-27b-dual-nvfp4
-        reason: "Qwen3.8 renamed the conventional top reasoning rung: its ladder is low/medium/xhigh with NO `high`, and the stock template raise_exception()s on any other value. Both OpenAI and Anthropic use low/medium/high, so a generic client sending the standard top rung gets a Jinja TemplateError surfaced as HTTP 500 -- while /v1/models and /health both return 200 and the model is demonstrably serving, which makes the endpoint look healthy while every thinking-mode chat request fails. Observed on the reference rig 2026-08-16 through vLLM's Anthropic-compatible POST /v1/messages?beta=true, i.e. the exact surface a drop-in Claude-API client talks to. Load-bearing on EVERY vLLM slug because the template is byte-identical across all three checkpoints (FP8, AutoRound INT4, NVFP4 -- same 8,952-byte file, sha256 c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041), so the defect and the fix are quantiser-independent. The override is the model's OWN template plus seven lines mapping high -> MEDIUM, bind-mounted OVER the checkpoint's own chat_template.jinja (mount-only, no --chat-template arg -- see delivery_spec.note); the documented xhigh/medium/low behaviour is unchanged and invalid values are still rejected. medium is chosen over xhigh DELIBERATELY: medium is the un-nudged baseline (no template branch, no injected preamble) whereas xhigh injects a 'think carefully, validate assumptions, consider alternatives' preamble that is slow and timeout-prone -- and a Claude-API client sends `high` on EVERY request, so mapping it to the top rung would silently put all agent traffic in the slowest mode on a single-stream rig. SCOPE 2026-08-21: all TWENTY vLLM slugs, not the original eight — #1072 added the DFlash2 super/ultra tiers, and every one of them rendered the stock template. RE-VERIFIED the same day after #1070 swapped the FAST-tier weights Avuja -> Frozenlock: chat_template.jinja is STILL sha256 c3cf9e34…81041 on all three served checkpoints (Qwen/Qwen3.8-27B-FP8, Frozenlock/Qwen3.8-27B-int4-AutoRound, RadixArk/Qwen3.8-27B-NVFP4), so one vendored file still covers every slug. ⚠️ syvai/Qwen3.8-27B-DFlash2-W4A16 ships a DIFFERENT template (f36668dd…ba59) — it is the DFlash2 drafter, never the render source, so it is deliberately not vendored."
+          - sgl/qwen38-27b-dual-fast
+          - sgl/qwen38-27b-single-fast
+          - sgl/qwen38-27b-dual-max
+          - sgl/qwen38-27b-dual-superfast
+          - sgl/qwen38-27b-multi4-fast
+          - sgl/qwen38-27b-multi4-max
+          - sgl/qwen38-27b-multi4-superfast
+          - sgl/qwen38-27b-multi4-supermax
+          - sgl/qwen38-27b-multi8-fast
+          - sgl/qwen38-27b-multi8-max
+          - sgl/qwen38-27b-multi8-superfast
+          - sgl/qwen38-27b-multi8-supermax
+          - sgl/thinkingcap38-27b-dual-fast
+          - sgl/thinkingcap38-27b-dual-max
+          - sgl/thinkingcap38-27b-dual-superfast
+          - sgl/thinkingcap38-27b-multi4-fast
+          - sgl/thinkingcap38-27b-multi4-max
+          - sgl/thinkingcap38-27b-multi4-superfast
+          - sgl/thinkingcap38-27b-multi4-supermax
+          - sgl/thinkingcap38-27b-multi8-fast
+          - sgl/thinkingcap38-27b-multi8-max
+          - sgl/thinkingcap38-27b-multi8-superfast
+          - sgl/thinkingcap38-27b-multi8-supermax
+          - vllm/thinkingcap38-27b-dual-fast
+          - vllm/thinkingcap38-27b-dual-max
+          - vllm/thinkingcap38-27b-dual-superfast
+          - vllm/thinkingcap38-27b-dual-supermax
+          - vllm/thinkingcap38-27b-dual-ultrafast
+          - vllm/thinkingcap38-27b-dual-ultramax
+          - vllm/thinkingcap38-27b-multi4-fast
+          - vllm/thinkingcap38-27b-multi4-max
+          - vllm/thinkingcap38-27b-multi4-superfast
+          - vllm/thinkingcap38-27b-multi4-supermax
+          - vllm/thinkingcap38-27b-multi4-ultrafast
+          - vllm/thinkingcap38-27b-multi4-ultramax
+          - vllm/thinkingcap38-27b-multi8-fast
+          - vllm/thinkingcap38-27b-multi8-max
+          - vllm/thinkingcap38-27b-multi8-superfast
+          - vllm/thinkingcap38-27b-multi8-supermax
+          - vllm/thinkingcap38-27b-multi8-ultrafast
+          - vllm/thinkingcap38-27b-multi8-ultramax
+        reason: "Qwen3.8 renamed the conventional top reasoning rung: its ladder is low/medium/xhigh with NO `high`, and the stock template raise_exception()s on any other value. Both OpenAI and Anthropic use low/medium/high, so a generic client sending the standard top rung gets a Jinja TemplateError surfaced as HTTP 500 -- while /v1/models and /health both return 200 and the model is demonstrably serving, which makes the endpoint look healthy while every thinking-mode chat request fails. Observed on the reference rig 2026-08-16 through vLLM's Anthropic-compatible POST /v1/messages?beta=true, i.e. the exact surface a drop-in Claude-API client talks to. Load-bearing on EVERY vLLM slug because the template is byte-identical across all three checkpoints (FP8, AutoRound INT4, NVFP4 -- same 8,952-byte file, sha256 c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041), so the defect and the fix are quantiser-independent. The override is the model's OWN template plus a mapping of high -> XHIGH, bind-mounted OVER the checkpoint's own chat_template.jinja (mount-only, no --chat-template arg -- see delivery_spec.note); the documented xhigh/medium/low behaviour is unchanged and invalid values are still rejected. ⚠️ CORRECTED 2026-09-27: this entry used to say high -> MEDIUM, with a rationale about medium being the un-nudged baseline. The vendored file has mapped high -> XHIGH since the merge (PROVENANCE.md 'Why xhigh and not medium': bijection low/medium/high -> low/medium/xhigh; mapping the top rung onto medium would hand the caller NO reasoning instruction), and a render of the vendored file confirms xhigh. Callers that send no effort are governed by the server default (`low`), not by this mapping. SCOPE 2026-08-21: all TWENTY vLLM slugs, not the original eight — #1072 added the DFlash2 super/ultra tiers, and every one of them rendered the stock template. RE-VERIFIED the same day after #1070 swapped the FAST-tier weights Avuja -> Frozenlock: chat_template.jinja is STILL sha256 c3cf9e34…81041 on all three served checkpoints (Qwen/Qwen3.8-27B-FP8, Frozenlock/Qwen3.8-27B-int4-AutoRound, RadixArk/Qwen3.8-27B-NVFP4), so one vendored file still covers every slug. ⚠️ syvai/Qwen3.8-27B-DFlash2-W4A16 ships a DIFFERENT template (f36668dd…ba59) — it is the DFlash2 drafter, never the render source, so it is deliberately not vendored. SGLANG SCOPE 2026-09-27: the SGLang Qwen3.8 and ThinkingCap-Qwen3.8 slugs (listed above; ThinkingCap ships the same 8,952-byte template, sha c3cf9e34…81041) mount it too, for a second reason: SGLang <= 0.5.20 lets a --default-chat-template-kwargs `reasoning_effort` OVERRIDE the request's own (sglang#38104, fix PR sglang#38338 open) — _convert_to_internal_request pops the request's reasoning_effort, _process_messages then setdefault()s the server default back in, and the render's update() lets it win. Measured on sgl/qwen38-27b-dual-fast 2026-09-27: low / medium / xhigh / high requests, top-level or in chat_template_kwargs, all rendered the same 41-token prompt. So the template also reads `default_reasoning_effort` (only when the request names no effort) and the SGLang composes set THAT as their server default instead of `reasoning_effort`. vLLM composes never pass it, so their render is byte-identical to before (checked for unset/low/medium/xhigh/invalid and thinking-off). TOOL-KEY ORDER 2026-09-27: the tools block renders each schema with `tojson(sort_keys=True)` — Qwen3.8 puts the tool definitions FIRST, so a client/gateway/MCP server that re-serialises a schema in another key order changed the prompt at its start and vLLM missed the whole conversation (0 of 29.6K tokens cached on dual-fast). Only key order inside each tool's JSON changes; tool order, content and everything else render identically (checked in both engines' images; tool-free prompts byte-identical)."
         evidence: "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/PROVENANCE.md (carries the regenerable diff and the cross-checkpoint sha256 comparison)"
     delivery:               # DEPRECATED/READ-ONLY (test-only) -- see header
       dockerfile_bake: false
@@ -356,19 +423,167 @@ patches:
       jinja: models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja
       mounted_at: /chat_template.jinja
       mount_mode: ro
-      wired_at: [volumes]
-      note: "MOUNT-ONLY, like the carnice override and unlike froggeric: the vendored .jinja is bind-mounted OVER the served checkpoint's own chat_template.jinja and vLLM auto-loads it from the model dir, so NO --chat-template arg is passed and the compose `command:` list is untouched. That is a deliberate rebase-surface choice -- upstream edits those args constantly (11 commits touched these composes in the 7 days to 2026-08-23, and one of them collided with the arg this patch used to insert), whereas the volumes block is quiet. ⚠️ The container-side target therefore DIFFERS PER WEIGHTS VARIANT and there are three of them: /root/.cache/huggingface/qwen3.8-27b-autoround-int4/chat_template.jinja (9 composes), /root/.cache/huggingface/qwen3.8-27b-fp8/chat_template.jinja (9), /root/.cache/huggingface/qwen3.8-27b-nvfp4/chat_template.jinja (2). `mounted_at` takes ONE string, so it declares the suffix those three share; it is the coverage marker _spec_wiring_present greps for, and it appears only on this patch's mount line. Data-only mount, NOT an engine-code overlay, so vllm-stable's overlay-free CONTRACT-5 status (and its usability as a derived-emission base) is unaffected."
+      invoke: "--chat-template <model dir>/chat_template.jinja (vLLM composes only, directly after --model)"
+      wired_at: [volumes, entrypoint]
+      note: "MOUNTED OVER the served checkpoint's own chat_template.jinja, so every engine renders it from the model dir with no flag. The vLLM composes ALSO name the same file with --chat-template (2026-09-27): vLLM v0.30.0's Anthropic /v1/messages decides whether a template can take a mid-conversation system message by testing only that flag (unset -> move every such message to the front), so Claude Code, which sends one per turn, re-prefilled the whole conversation every turn. vllm#58754 fixes the check (docs/UPSTREAM.md). SGLang tests the loaded template and needs no flag. This reverses the earlier mount-only choice, made to keep the command list untouched for rebases (11 commits touched these composes in the 7 days to 2026-08-23, and one collided with the arg this patch used to insert); the flag sits directly after --model, the one pair every compose has, and test-qwen38-template checks each vLLM compose names the file it mounts. ⚠️ The container-side target therefore DIFFERS PER WEIGHTS VARIANT and per engine: on vLLM /root/.cache/huggingface/qwen3.8-27b-autoround-int4/chat_template.jinja (9 composes), /root/.cache/huggingface/qwen3.8-27b-fp8/chat_template.jinja (9), /root/.cache/huggingface/qwen3.8-27b-nvfp4/chat_template.jinja (2); on SGLang /models/<weights-dir>/chat_template.jinja (qwen3.8-27b-fp8, qwen3.8-27b-autoround-int4, thinkingcap-qwen3.8-27b-fp8, thinkingcap-qwen3.8-27b-autoround-int4; SGLang's transformers 5.12 prefers the model dir's chat_template.jinja over the copy embedded in tokenizer_config.json). `mounted_at` takes ONE string, so it declares the suffix those three share; it is the coverage marker _spec_wiring_present greps for, and it appears only on this patch's mount line. Data-only mount, NOT an engine-code overlay, so vllm-stable's overlay-free CONTRACT-5 status (and its usability as a derived-emission base) is unaffected."
     drift_guard:
       kind: behavioral
-      check: "A thinking-mode chat request carrying reasoning_effort='high' must return HTTP 200 (not a 500 TemplateError) with the template mounted; low/medium/xhigh must keep their stock behaviour and an invalid value must still be rejected. Re-diff the jinja against models-cache/qwen3.8-27b-*/chat_template.jinja after any weights re-pull -- a silent upstream template re-push is the drift this guards, and because the file is identical across checkpoints, ONE re-diff covers every slug. Any behavioral/TPS comparison the guard performs MUST use the SELF-CONTAINED symmetric restart+settle protocol: identical `docker restart <container>` on BOTH arms -> wait for /v1/models healthy -> fixed 60s settle -> >=3 bench.sh runs/arm -> compare the GRAND MEAN of the SAME canonical bench segment (NARRATIVE 800-word essay + CODE; never mix segments, never a single run); flag ONLY a deterministic regression reproduced across ALL 3 runs. (An asymmetric-restart harness fabricated a phantom -7% on #150; a non-symmetric guard flaps and gets ignored.)"
+      check: "scripts/tests/test-qwen38-template.sh renders the file and checks all four changes (the offline half). Live: a thinking-mode chat request carrying reasoning_effort='high', 'minimal' or 'max' must return HTTP 200 (not a 500/400 TemplateError) with the template mounted; low/medium/xhigh must keep their stock behaviour and an invalid value must still be rejected; and a request with a system message after the first user turn (Claude Code's shape, #1447) must return 200, not 400 'System message must be at the beginning.'. Re-diff the jinja against models-cache/qwen3.8-27b-*/chat_template.jinja after any weights re-pull -- a silent upstream template re-push is the drift this guards, and because the file is identical across checkpoints, ONE re-diff covers every slug. Any behavioral/TPS comparison the guard performs MUST use the SELF-CONTAINED symmetric restart+settle protocol: identical `docker restart <container>` on BOTH arms -> wait for /v1/models healthy -> fixed 60s settle -> >=3 bench.sh runs/arm -> compare the GRAND MEAN of the SAME canonical bench segment (NARRATIVE 800-word essay + CODE; never mix segments, never a single run); flag ONLY a deterministic regression reproduced across ALL 3 runs. (An asymmetric-restart harness fabricated a phantom -7% on #150; a non-symmetric guard flaps and gets ignored.)"
       on_fail: capability-degraded   # serves the stock template, 500-ing every reasoning_effort=high request
     capability: chat-template-override
     foundational: false
     upstream:
       ref: "Qwen/Qwen3.8-27B-FP8 chat_template.jinja (fetched 2026-08-16); no upstream Qwen issue filed yet; re-diffed against the live upstream file 2026-08-21 — the vendored copy is that 8,952-byte template plus exactly the seven alias lines, nothing else"
       status: local-vendored
-      drop_when: "upstream Qwen accepts `high` as a valid rung at all (costs them nothing), OR vLLM's Anthropic router stops forwarding a `high` it cannot know is unsupported. Re-vendor from the model dir if Qwen ships a corrected template and re-run the drift guard."
+      drop_when: "upstream Qwen accepts `high` as a valid rung at all (costs them nothing), OR vLLM's Anthropic router stops forwarding a `high` it cannot know is unsupported. The later-system-message rule (#1447) goes when upstream's template accepts a system message after the first. Re-vendor from the model dir if Qwen ships a corrected template and re-run the drift guard (test-qwen38-template)."
     status: verified
+
+  - id: qwen38-gguf-reasoning-effort-template
+    model: [qwen3.8-27b, qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/chat_template.jinja
+    load_bearing_when:
+      - composes:
+          - llamacpp/qwen38-27b-single-iq4xs
+          - llamacpp/qwen38-27b-dual-q8kxl
+          - llamacpp-club3090/qwen38-flash-next-dual-q4kxl-moecache
+          - llamacpp-club3090/qwen38-flash-next-multi4-q4kxl-moecache
+          - llamacpp-club3090/qwen38-flash-next-multi8-q4kxl-moecache
+        reason: >-
+          The chat template embedded in unsloth's Qwen3.8-27B GGUFs (byte-identical in
+          UD-IQ4_XS and UD-Q8_K_XL, sha256 12827f24…aadce) maps `high` -> xhigh itself but
+          raise_exception()s on any other value outside xhigh / medium / low. llama-server
+          turns that into HTTP 500, both for the request's top-level reasoning_effort and
+          inside chat_template_kwargs, while /health and /v1/models stay 200. `minimal` and
+          `max` are the two values the wider OpenAI-compatible vocabulary sends (Hermes
+          Agent, OpenRouter-shaped clients), and llama-server's own --reasoning-effort help
+          lists both. Measured on llamacpp/qwen38-27b-single-iq4xs 2026-10-20: max and
+          minimal 500, high / medium / xhigh / low 200. The pinned mainline image has no
+          effort allow-list (PrismML's --reasoning-effort-allow is a fork flag), so the fix
+          has to be the template. The override is the GGUF's own template plus one block
+          that clamps minimal -> low and max -> xhigh, the same clamps the vLLM and SGLang
+          slugs' template carries (qwen38-reasoning-effort-template); low / medium / xhigh /
+          high render byte-identically to stock, and an unknown value is still rejected.
+          The vLLM template is NOT a drop-in here: it is built from Qwen's safetensors
+          template, which differs from the GGUF's (system-message merging, tool rendering,
+          the raise rules), so serving it would change how every prompt on these slugs is
+          built. FLASH-NEXT SCOPE 2026-10-20: unsloth's Qwen3.8-Flash-Next-UD-Q4_K_XL GGUF
+          embeds the byte-identical template (sha256 12827f24…aadce, read from shard 1 of 4),
+          so the three llamacpp-club3090 moe-cache slugs mount the same file from the
+          qwen3.8-27b patch dir. They ship the instruct row (--reasoning off), so the raise
+          only fires when a request or THINKING=1 turns thinking on.
+        evidence: "models/qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/PROVENANCE.md"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) -- see header
+      dockerfile_bake: false
+      entrypoint_invoke: false
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: chat_template
+    delivery_spec:
+      jinja: models/qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/chat_template.jinja
+      mounted_at: /etc/qwen38-gguf-chat-template.jinja
+      mount_mode: ro
+      invoke: --chat-template-file /etc/qwen38-gguf-chat-template.jinja
+      wired_at: [volumes, command]
+      note: >-
+        Mounted read-only and selected with --chat-template-file next to --jinja, so
+        llama-server renders it instead of the GGUF's embedded copy. A GGUF_FILE override
+        on these composes still gets this template; it is the Qwen3.8 GGUF template, so
+        point GGUF_FILE only at another Qwen3.8 GGUF. The Flash-Next moe-cache composes
+        mount it across models (../../../../../qwen3.8-27b/llama-cpp/patches/…), as the
+        vLLM Flash-Next compose does with qwen38-reasoning-effort-template; their image
+        (llamacpp-club3090) has jinja on by default and takes --chat-template-file.
+    drift_guard:
+      kind: behavioral
+      check: >-
+        scripts/tests/test-qwen38-gguf-template.sh is the offline half: the vendored file
+        with its club-3090 block removed must hash to the recorded GGUF template
+        (12827f24…aadce), so everything but the clamps is the GGUF's own; it renders
+        minimal == low, max == xhigh, high == xhigh, and a bogus value still raises; every
+        compose that mounts the file selects it with --chat-template-file; and,
+        when MODEL_DIR is exported and the GGUFs are there, each GGUF's embedded template
+        must still hash to the recorded one. A different hash means unsloth re-pushed the
+        GGUF with a new template: re-extract it, re-apply the block, update the recorded
+        hash. Live: with the template mounted, GET /props must return it (the club-3090
+        PATCH marker present) and a thinking-mode request with reasoning_effort minimal /
+        max must return HTTP 200, top-level and in chat_template_kwargs. Any
+        behavioral/TPS comparison the guard performs MUST use the SELF-CONTAINED
+        symmetric restart+settle protocol: identical docker restart on BOTH arms ->
+        healthy -> fixed 60s settle -> >=3 bench.sh runs/arm -> compare the grand mean,
+        never a single run.
+      on_fail: capability-degraded   # serves the stock GGUF template: minimal / max return HTTP 500
+    capability: chat-template-override
+    foundational: false
+    upstream:
+      ref: "unsloth/Qwen3.8-27B-GGUF embedded tokenizer.chat_template (UD-IQ4_XS and UD-Q8_K_XL, read 2026-10-20); no upstream issue filed"
+      status: local-vendored
+      drop_when: "unsloth's GGUF template accepts minimal and max (or stops raising on unknown efforts), or the pinned mainline llama-server gains an effort allow-list. Re-vendor from the GGUF if unsloth re-pushes it with a changed template."
+    status: verified
+
+  - id: swift15-gguf-reasoning-effort-template
+    model: [qwen3.8-27b]
+    files:
+      - models/qwen3.8-27b/llama-cpp/patches/swift15-gguf-reasoning-effort-template/chat_template.jinja
+    load_bearing_when:
+      - composes:
+          - llamacpp/qwen38-27b-swift15-iq3s-mtp
+        reason: >-
+          The chat template embedded in UkisAI's Swift-1.5 GSQ-RCO GGUF (sha256
+          c3cf9e34…81041, read from the file header 2026-10-28) raise_exception()s on any
+          reasoning effort outside xhigh / medium / low. Unlike unsloth's Qwen3.8 GGUF
+          template it rejects `high` too, and llama-server turns the raise into HTTP 500
+          while /health and /v1/models stay 200. `high`, `minimal` and `max` are what
+          OpenAI-compatible clients and llama-server's own --reasoning-effort list send.
+          The override is the GGUF's own template plus one block that maps high and max ->
+          xhigh and minimal -> low; low / medium / xhigh and no effort render exactly as
+          stock, and an unknown value is still rejected (rendered with jinja2 on both
+          templates, 2026-10-28). qwen38-gguf-reasoning-effort-template is NOT a drop-in:
+          it is unsloth's Qwen3.8 template (12827f24…aadce), which merges leading system
+          messages where Swift's reads only messages[0], so serving it would change how
+          every prompt on this slug is built. Not booted on this rig (the weights aren't
+          here); the contributor's 4090 runs used the stock template.
+        evidence: "models/qwen3.8-27b/llama-cpp/patches/swift15-gguf-reasoning-effort-template/PROVENANCE.md"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) -- see header
+      dockerfile_bake: false
+      entrypoint_invoke: false
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: chat_template
+    delivery_spec:
+      jinja: models/qwen3.8-27b/llama-cpp/patches/swift15-gguf-reasoning-effort-template/chat_template.jinja
+      mounted_at: /etc/swift15-gguf-chat-template.jinja
+      mount_mode: ro
+      invoke: --chat-template-file /etc/swift15-gguf-chat-template.jinja
+      wired_at: [volumes, command]
+      note: >-
+        Mounted read-only and selected with --chat-template-file next to --jinja, so
+        llama-server renders it instead of the GGUF's embedded copy. A GGUF_FILE override
+        still gets this template; it is Swift-1.5's, so point GGUF_FILE only at another
+        Swift-1.5 GGUF.
+    drift_guard:
+      kind: behavioral
+      check: >-
+        scripts/tests/test-swift15-gguf-template.sh is the offline half: the vendored file
+        with its club-3090 block removed must hash to the recorded GGUF template
+        (c3cf9e34…81041), so everything but the mapping is the GGUF's own; it renders high ==
+        xhigh, max == xhigh, minimal == low, low / medium / xhigh exactly as stock, and a
+        bogus value still raises; every compose that mounts the file selects it with
+        --chat-template-file; and, when MODEL_DIR is exported and the GGUF is there, its
+        embedded template must still hash to the recorded one. Live: with the template
+        mounted, GET /props must return it (the club-3090 PATCH marker present) and a
+        thinking-mode request with reasoning_effort high / minimal / max must return HTTP 200.
+        Any behavioral/TPS comparison the guard performs MUST use the SELF-CONTAINED
+        symmetric restart+settle protocol: identical docker restart on BOTH arms ->
+        healthy -> fixed 60s settle -> >=3 bench.sh runs/arm -> compare the grand mean,
+        never a single run.
+      on_fail: capability-degraded   # serves the stock GGUF template: high / minimal / max return HTTP 500
+    capability: chat-template-override
+    foundational: false
+    upstream:
+      ref: "ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF embedded tokenizer.chat_template (read 2026-10-28); no upstream issue filed"
+      status: local-vendored
+      drop_when: "Swift-1.5's GGUF template accepts high, minimal and max (or stops raising on unknown efforts), or the pinned mainline llama-server gains an effort allow-list. Re-vendor from the GGUF if UkisAI re-pushes it with a changed template."
+    status: unverified
 
   - id: vllm-51581-dflash-dense-kv
     # Successor to `vllm-dflash2-backport`, which bundled TWO upstream fixes.
@@ -424,7 +639,7 @@ patches:
     # qwen3.8-27b added 2026-08-14: its two vLLM "max" composes ship the SAME
     # MTP + prefix-caching pair on the same Qwen3-Next hybrid family, and mount
     # this patch dir from the qwen3.6-27b tree exactly as tess-4-27b does.
-    model: [qwen3.6-27b, qwen3.6-35b-a3b, tess-4-27b, qwen3.8-27b]
+    model: [qwen3.6-27b, qwen3.6-35b-a3b, tess-4-27b, qwen3.8-27b, qwen3.8-flash-next]
     files:
       - models/qwen3.6-27b/vllm/patches/vllm-pr48375-mamba-drop-eagle-block/install.sh
       - models/qwen3.6-27b/vllm/patches/vllm-pr48375-mamba-drop-eagle-block/patch_mamba_drop_eagle_block.py
@@ -440,6 +655,7 @@ patches:
           - vllm/qwen38-27b-dual-ultramax
           - vllm/qwen38-27b-dual-max
           - vllm/qwen38-27b-multi4-max
+          - vllm/qwen38-flash-next-dual
         reason: "Vendored upstream fix vllm#48375 for vllm#43559 (MTP x prefix-caching corrupts recurrent-state KV on Qwen3-Next hybrids; ~20% acc drop reproduced upstream on 35B-A3B): MambaManager.find_longest_cache_hit receives drop_eagle_block but silently ignores it, so the final matched page's Mamba/GDN state snapshot may reflect draft tokens verification later rejected. The 9-line fix lowers the hit-search ceiling by one page. ACTIVE by default since 2026-07-17: the same PR flipped the pair-capable composes back to --enable-prefix-caching (the #720 off-default cost 7.4x TTFT on long prefixes per kevinb361's production data, and the pair-clean evidence stack is now: upstream repro+fix+tests, kevin's 7-day production at 89.5% hit rate on v0.25.x, our 6-arm probe matrix). Opt-out: PREFIX_CACHE_ARG=--no-enable-prefix-caching makes the patched path dormant again. On-rig validation 2026-07-17: no-harm on both hybrid families (27B + 35B-A3B, MTP n=3 + prefix-ON: 12/12 post-agent tool-call probes clean per arm with prefix_cache_hits_total asserted; accept-len 3.2-3.9 intact; ~5% fewer hit tokens = the by-design one-block reduction). Full 6-arm matrix: club-3090#710."
         evidence: "models/qwen3.6-27b/vllm/patches/vllm-pr48375-mamba-drop-eagle-block/README.md; club-3090#710; docs/UPSTREAM.md #43559/#48375 row"
     delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
@@ -563,18 +779,208 @@ patches:
       ref: "vllm-project/vllm#40756 (FlashInfer GDN/MTP illegal memory access; the 2026-08-17 thread comments identify the stale-plan async-copy race — this vendors the decode.py unpin)"
       status: open
       drop_when: "flashinfer lands a fix for the pinned-buffer plan reuse (pin_memory=False on the decode wrapper, or an explicit sync guard on the async copy-out) AND the pin moves past it -> remove the compose mount + entrypoint call + this patch dir; retire this row."
+  - id: vllm-effort-budget
+    # Patch B of the reasoning budget chosen by effort (2026-10-09). The engine-neutral half is
+    # scripts/lib/effort_budget.py, mounted at /etc/club3090/effort_budget.py like
+    # scripts/detect_nvlink.sh — a repo script, not a patches/ artifact, so it has no entry here.
+    model: [qwen3.8-27b, thinkingcap-qwen3.8-27b, qwen4-35b-a3b]
+    files:
+      - models/qwen3.8-27b/vllm/patches/vllm-effort-budget
+    load_bearing_when:
+      - composes:
+          - vllm/qwen38-27b-dual-fast
+          - vllm/qwen38-27b-dual-max
+          - vllm/qwen38-27b-dual-nvfp4
+          - vllm/qwen38-27b-dual-superfast
+          - vllm/qwen38-27b-dual-supermax
+          - vllm/qwen38-27b-dual-ultrafast
+          - vllm/qwen38-27b-dual-ultramax
+          - vllm/qwen38-27b-multi4-fast
+          - vllm/qwen38-27b-multi4-max
+          - vllm/qwen38-27b-multi4-superfast
+          - vllm/qwen38-27b-multi4-supermax
+          - vllm/qwen38-27b-multi4-ultrafast
+          - vllm/qwen38-27b-multi4-ultramax
+          - vllm/qwen38-27b-multi8-fast
+          - vllm/qwen38-27b-multi8-max
+          - vllm/qwen38-27b-multi8-superfast
+          - vllm/qwen38-27b-multi8-supermax
+          - vllm/qwen38-27b-multi8-ultrafast
+          - vllm/qwen38-27b-multi8-ultramax
+          - vllm/qwen38-27b-single-fast
+          - vllm/qwen38-27b-single-nvfp4
+          - vllm/thinkingcap38-27b-dual-fast
+          - vllm/thinkingcap38-27b-dual-max
+          - vllm/thinkingcap38-27b-dual-superfast
+          - vllm/thinkingcap38-27b-dual-supermax
+          - vllm/thinkingcap38-27b-dual-ultrafast
+          - vllm/thinkingcap38-27b-dual-ultramax
+          - vllm/thinkingcap38-27b-multi4-fast
+          - vllm/thinkingcap38-27b-multi4-max
+          - vllm/thinkingcap38-27b-multi4-superfast
+          - vllm/thinkingcap38-27b-multi4-supermax
+          - vllm/thinkingcap38-27b-multi4-ultrafast
+          - vllm/thinkingcap38-27b-multi4-ultramax
+          - vllm/thinkingcap38-27b-multi8-fast
+          - vllm/thinkingcap38-27b-multi8-max
+          - vllm/thinkingcap38-27b-multi8-superfast
+          - vllm/thinkingcap38-27b-multi8-supermax
+          - vllm/thinkingcap38-27b-multi8-ultrafast
+          - vllm/thinkingcap38-27b-multi8-ultramax
+          - vllm/qwen4-35b-a3b-single-fast
+        reason: "vLLM enforces thinking_token_budget per request but never picks one from reasoning_effort, so a client that can only send an effort (the OpenAI API's only reasoning control, i.e. most coding agents) reasons unbounded. The hook — ONE call before `request.to_sampling_params(` in OpenAIServingChat._create_chat_completion — sets the budget the compose maps to the effort in use (top-level reasoning_effort > chat_template_kwargs > the server default; high/max -> xhigh, minimal -> low; thinking off -> none) when the request set none. Covers /v1/chat/completions and /v1/messages (AnthropicServingMessages funnels through the same function and sets thinking.budget_tokens first, so an explicit budget wins). Reads vLLM's merged chat-template kwargs (_effective_chat_template_kwargs), so a top-level effort on an ENABLE_THINKING=false server — which vLLM turns into thinking ON — gets its budget. Compose defaults low 4096 / medium 16384 / xhigh 32768 (maintainer-set 2026-10-09), THINKING_BUDGET_* override, THINKING_BUDGETS=off disables. /v1/chat/completions/batch, Responses and completions are NOT hooked — they get the floor from vllm-default-thinking-budget."
+        evidence: "models/qwen3.8-27b/vllm/patches/vllm-effort-budget/README.md; selftest.sh (glue vs vLLM's real ChatCompletionRequest / _effective_chat_template_kwargs / to_sampling_params and the Anthropic converter)"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-27b/vllm/patches/vllm-effort-budget/install.sh
+      mounted_at: /etc/club3090/effort-budget
+      invoke: "bash /etc/club3090/effort-budget/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Runs right after the entrypoint's `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm ...)\" || exit 1; eval \"$$_eb\"` line (which exports CLUB3090_REASONING_EFFORT_BUDGETS and prints the `[effort-budget] v1` readback). Copies the module + glue next to the vllm package on EVERY boot (a restarted container keeps site-packages), validates the map (malformed -> boot refused), then inserts the call: marker present -> AST-verified no-op; anchor missing / not unique, or _effective_chat_template_kwargs gone -> boot REFUSED naming the anchor and the README's re-anchor steps. No fuzzy matching. Boot log: one `[vllm-effort-budget] applied: ...` or `[vllm-effort-budget] already applied ...` line."
+    drift_guard:
+      kind: boot
+      check: "bash models/qwen3.8-27b/vllm/patches/vllm-effort-budget/selftest.sh vllm/vllm-openai:v0.32.0 — offline, no GPU: install twice (2nd byte-identical no-op), AST placement + moved-hook positive control, the glue against vLLM's real request classes, the module's test-effort-budget.sh, and the negative controls (malformed map / duplicated anchor / removed anchor each refuse). Live: scripts/probe-effort-budget.sh <url> on a boot with THINKING_BUDGET_LOW=64 THINKING_BUDGET_MEDIUM=128 THINKING_BUDGET_XHIGH=256, with --expect-off (THINKING_BUDGETS=off) and --positive controls."
+      on_fail: boot-refused
+    status: verified
+    capability: reasoning-budget-by-effort
+    foundational: false
+    upstream:
+      ref: "vllm-project/vllm#55432 (Map reasoning effort to thinking budget; OPEN, needs-rebase) — the upstream equivalent for a TOP-LEVEL reasoning_effort only; not vendored"
+      status: ours
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision D8, 2026-10-09). Criticality: runaway reasoning is a measured defect, not a tuning preference -- Flash-Next 2026-10-07: cap cut-offs on cli-40, -30% retry tokens recovered by a budget. No upstream PR maps kwargs-only or server-default effort to a budget."
+      drop_when: "upstream merges an equivalent in the pinned release that ALSO resolves chat_template_kwargs-only and server-default effort (vllm#55432 as filed covers the top-level field only) -> pass the map through the native flag, remove the 39 compose mounts + install calls, retire this row. Re-run scripts/probe-effort-budget.sh on the new pin first."
+  - id: vllm-default-thinking-budget
+    # Patch D of the reasoning budget chosen by effort (2026-10-09): the floor. Ported from the
+    # bucko local layer's default-thinking-budget/apply.py (same anchor).
+    model: [qwen3.8-27b, thinkingcap-qwen3.8-27b, qwen4-35b-a3b]
+    files:
+      - models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget
+    load_bearing_when:
+      - composes:
+          - vllm/qwen38-27b-dual-fast
+          - vllm/qwen38-27b-dual-max
+          - vllm/qwen38-27b-dual-nvfp4
+          - vllm/qwen38-27b-dual-superfast
+          - vllm/qwen38-27b-dual-supermax
+          - vllm/qwen38-27b-dual-ultrafast
+          - vllm/qwen38-27b-dual-ultramax
+          - vllm/qwen38-27b-multi4-fast
+          - vllm/qwen38-27b-multi4-max
+          - vllm/qwen38-27b-multi4-superfast
+          - vllm/qwen38-27b-multi4-supermax
+          - vllm/qwen38-27b-multi4-ultrafast
+          - vllm/qwen38-27b-multi4-ultramax
+          - vllm/qwen38-27b-multi8-fast
+          - vllm/qwen38-27b-multi8-max
+          - vllm/qwen38-27b-multi8-superfast
+          - vllm/qwen38-27b-multi8-supermax
+          - vllm/qwen38-27b-multi8-ultrafast
+          - vllm/qwen38-27b-multi8-ultramax
+          - vllm/qwen38-27b-single-fast
+          - vllm/qwen38-27b-single-nvfp4
+          - vllm/thinkingcap38-27b-dual-fast
+          - vllm/thinkingcap38-27b-dual-max
+          - vllm/thinkingcap38-27b-dual-superfast
+          - vllm/thinkingcap38-27b-dual-supermax
+          - vllm/thinkingcap38-27b-dual-ultrafast
+          - vllm/thinkingcap38-27b-dual-ultramax
+          - vllm/thinkingcap38-27b-multi4-fast
+          - vllm/thinkingcap38-27b-multi4-max
+          - vllm/thinkingcap38-27b-multi4-superfast
+          - vllm/thinkingcap38-27b-multi4-supermax
+          - vllm/thinkingcap38-27b-multi4-ultrafast
+          - vllm/thinkingcap38-27b-multi4-ultramax
+          - vllm/thinkingcap38-27b-multi8-fast
+          - vllm/thinkingcap38-27b-multi8-max
+          - vllm/thinkingcap38-27b-multi8-superfast
+          - vllm/thinkingcap38-27b-multi8-supermax
+          - vllm/thinkingcap38-27b-multi8-ultrafast
+          - vllm/thinkingcap38-27b-multi8-ultramax
+          - vllm/qwen4-35b-a3b-single-fast
+        reason: "--override-generation-config cannot set thinking_token_budget (get_diff_sampling_param's allowlist drops it — vllm#54469), so every endpoint patch B does not hook — Responses API (whose budget field the gateway drops), /v1/completions, /v1/chat/completions/batch — reasons unbounded. SamplingParams.__post_init__ now falls back to $CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET, which the compose's effort_budget.py shell-env exports as the budget of its default effort (REASONING_EFFORT, default low -> 4096, maintainer-set 2026-10-09). An explicit request budget (and B's map budget, set on the request first) wins; trace-replay requests get none. It also budgets thinking-OFF requests: inert there (the Qwen3.8 thinking-off prompt holds a closed think block; V2 _thinking_budget_kernel returns when last_start <= last_end) — proven offline on the real V2 kernel under the Triton interpreter. Costs: both V2 budget kernels now run on every decode step (unmeasured); #58231 exposure widens to any request that overrides top_k to 0/-1 with top_p<1 under spec decode."
+        evidence: "models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/README.md; selftest.sh; scripts/lib/profiles-local/.../bucko-vllm/patches/default-thinking-budget (validated local original)"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/install.sh
+      mounted_at: /etc/club3090/default-thinking-budget
+      invoke: "bash /etc/club3090/default-thinking-budget/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Runs after the shell-env line (which exports or, with THINKING_BUDGETS=off, unsets CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET). Validates the env first (non-integer -> boot refused before anything is patched; empty -> patched but inert), then inserts the floor after the 3-line `self.thinking_token_budget = validate_thinking_token_budget(` statement: marker present -> AST-verified no-op; anchor missing / not unique -> boot REFUSED naming the anchor and the README's re-anchor steps. Requires --reasoning-parser (a budget without one is refused per request); every wired compose passes one (qwen3; qwen4 on vllm/qwen4-35b-a3b-single-fast, wired 2026-12-08 with its own high rung: low 8192 / medium 16384 / high 16384 / xhigh 32768; on that image's Rust frontend only this floor applies, 16384 for every request, because patch B's chat hook is not on its request path). Boot log: one `[vllm-default-thinking-budget] applied: ... floor=N` or `already applied` line."
+    drift_guard:
+      kind: boot
+      check: "bash models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/selftest.sh vllm/vllm-openai:v0.32.0 — offline, no GPU: the compose's shell-env line exports the floor, install twice (2nd byte-identical no-op), AST placement + positive control, the floor on real SamplingParams / Responses / completions / an unhooked chat request / msgpack round trip, thinking-off inertness on the real V2 kernel (Triton CPU interpreter) with thinking-on positive controls, and the negative controls (non-integer floor / duplicated anchor / removed anchor each refuse). Live: scripts/probe-effort-budget.sh (Responses -> floor; thinking off -> no reasoning, no stray </think>)."
+      on_fail: boot-refused
+    status: verified
+    capability: reasoning-budget-floor
+    foundational: false
+    upstream:
+      ref: "vllm-project/vllm#54469 (Honor server-default thinking_token_budget; OPEN, needs-rebase) — not vendored; D covers it"
+      status: ours
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision D8, 2026-10-09). Criticality: runaway reasoning is a measured defect, not a tuning preference -- Flash-Next 2026-10-07: cap cut-offs on cli-40, -30% retry tokens recovered by a budget. The Responses API cannot carry a budget through the gateway at all, so without a server-side floor it is unbounded."
+      drop_when: "upstream ships a server-default budget in the pinned release that reaches EVERY entrypoint we budget, the Responses API included (vllm#54469 as filed covers chat + completions only) -> set the floor through it, remove the 39 compose mounts + install calls, retire this row."
+  - id: bucko-default-thinking-budget
+    # The bucko-vllm slugs' own copy of the default-thinking-budget floor: the original that
+    # vllm-default-thinking-budget (above) was ported from. Same anchor, but it does NOT read
+    # SamplingParams.trace_decode_token_ids, which bucko's vLLM base (0.1.dev20073+g8e685d198)
+    # lacks: the core patch refuses to boot there (2026-10-13, switch.sh boot of the albucino slug).
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/bucko-vllm/patches/default-thinking-budget
+    load_bearing_when:
+      - composes:
+          - bucko-vllm/qwen3.8-flash-next-ple-dual
+          - bucko-vllm/qwen3.8-flash-next-swift15-dual
+        reason: "vLLM honours thinking_token_budget only per request, and --override-generation-config cannot set it (vllm#54469), so every endpoint reasons unbounded unless the client sends a budget. SamplingParams.__post_init__ falls back to $CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET (THINKING_TOKEN_BUDGET, default 16384) when a request sets none; an explicit value wins; unset, empty or -1 = stock behaviour. 16384 measured 2026-10-07 on Swift xhigh cli-40 runaways: 3/4 pass against 1/4 under a 16K total cap."
+        evidence: "models/qwen3.8-flash-next/bucko-vllm/patches/default-thinking-budget/apply.py; learnings/qwen3.8-flash-next.md 2026-10-07 (stack-level); boot log line on every boot"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/bucko-vllm/patches/default-thinking-budget/apply.py
+      mounted_at: /etc/club3090/thinking-budget
+      invoke: "python3 /etc/club3090/thinking-budget/apply.py"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Runs in the entrypoint after umask 0002 and before bucko's own /usr/local/bin/qwen38-serve. Marker-gated (a second run is a no-op); anchor missing or not unique -> boot refused. Boot log: one `[thinking-budget-default] applied` or `already applied` line."
+    drift_guard:
+      kind: boot
+      check: "Boot each bucko-vllm slug through switch.sh and read the `[thinking-budget-default]` line; an anchor that moved refuses the boot rather than serving without the floor."
+      on_fail: boot-refused
+    upstream:
+      ref: "vllm-project/vllm#54469 (thinking_token_budget not settable as a server default); #55432 maps a top-level reasoning_effort only"
+      status: ours
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-13 to keep it when the slugs moved to core). Runaway reasoning is a measured defect: Swift xhigh cli-40 runaways 1/4 -> 3/4 pass with the floor (2026-10-07)."
+      drop_when: "the pinned bucko image ships a server-default thinking budget, or bucko's base gains what vllm-default-thinking-budget needs (then switch these composes to that patch and retire this entry)."
+    status: verified
   - id: qwen-w4a8-int8-act
-    model: [qwen3.6-27b, thinkingcap-27b]
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    # Since the v0.34.0 pin only the retired vllm/qwen38-flash-next-dual mounts this: it stays on
+    # vLLM v0.33.0 (a literal image line), where Marlin int8 still exists. Every other compose moved
+    # to vllm-humming-w4a8 (Qwen3.8 + ThinkingCap tiers) or dropped W4A8 (Qwen3.6-27B).
+    model: [qwen3.8-flash-next]
     files:
       - models/qwen3.6-27b/vllm/patches/w4a8-int8-act/install.sh
       - models/qwen3.6-27b/vllm/patches/w4a8-int8-act/patch-inc-w4a8.py
       - models/qwen3.6-27b/vllm/patches/w4a8-int8-act/patch-negscale-fold.py
     load_bearing_when:
       - composes:
-          - vllm/dual
-          - vllm/minimal
-          - vllm/qwen-27b-multi-fast
-          - vllm/thinkingcap-dual-w4a8
+          - vllm/qwen38-flash-next-dual   # opt-in W4A8=1, with w4a8-inc-moe for the MoE experts (v0.33.0 only)
         reason: "Enables the STOCK serve-time W4A8 toggle (VLLM_MARLIN_INPUT_DTYPE=int8 — int8 activations on the int4 weights, +50% prefill / decode ~neutral dual (env-only A/B), 8-pack-tied 110/111 vs 109) on auto-round checkpoints: vLLM's inc route silently drops the toggle (bug A), and the int8 kernel reads group scales UNSIGNED while AutoRound emits ~50% negative scales → garbage (bug B; load-time sign-fold, exact except 0.61% of weights). BOTH patches are NO-OPS while the env is unset, so they ship applied-always with zero default-path behavior change. Forensics + measurements: club-3090#609."
         evidence: "models/qwen3.6-27b/vllm/patches/w4a8-int8-act/README.md; club-3090#609 (c-17664346 + c-17666873); docs/UPSTREAM.md W4A8 rows"
     delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
@@ -600,6 +1006,65 @@ patches:
       ref: "two vLLM bugs FILED 2026-07-17: inc drops input_dtype = vllm#48904; Marlin unsigned int16 group-scale read = vllm#48905. Forensics club-3090#609."
       status: local-vendored
       drop_when: "both fixes merge upstream and land in the pinned release (re-run the drift_guard on the new pin, then delete the mount + this entry)"
+    status: verified
+
+  - id: vllm-humming-w4a8
+    # W4A8 (int4 weights, int8 activations) from vLLM v0.34.0, which removed Marlin's
+    # 8-bit activations (#65542; replaces qwen-w4a8-int8-act). Two fixes for humming
+    # on AutoRound checkpoints plus a one-line int8 log (README in the patch dir).
+    model: [qwen3.8-27b, thinkingcap-qwen3.8-27b, thinkingcap-27b]
+    files:
+      - models/qwen3.8-27b/vllm/patches/vllm-humming-w4a8/install.sh
+      - models/qwen3.8-27b/vllm/patches/vllm-humming-w4a8/apply.py
+      - models/qwen3.8-27b/vllm/patches/vllm-humming-w4a8/README.md
+    load_bearing_when:
+      - composes:
+          - vllm/qwen38-27b-dual-fast
+          - vllm/qwen38-27b-dual-superfast
+          - vllm/qwen38-27b-dual-ultrafast
+          - vllm/qwen38-27b-multi4-fast
+          - vllm/qwen38-27b-multi4-superfast
+          - vllm/qwen38-27b-multi4-ultrafast
+          - vllm/qwen38-27b-multi8-fast
+          - vllm/qwen38-27b-multi8-superfast
+          - vllm/qwen38-27b-multi8-ultrafast
+          - vllm/qwen38-27b-single-fast
+          - vllm/thinkingcap-dual-w4a8
+          - vllm/thinkingcap38-27b-dual-fast
+          - vllm/thinkingcap38-27b-dual-superfast
+          - vllm/thinkingcap38-27b-dual-ultrafast
+          - vllm/thinkingcap38-27b-multi4-fast
+          - vllm/thinkingcap38-27b-multi4-superfast
+          - vllm/thinkingcap38-27b-multi4-ultrafast
+          - vllm/thinkingcap38-27b-multi8-fast
+          - vllm/thinkingcap38-27b-multi8-superfast
+          - vllm/thinkingcap38-27b-multi8-ultrafast
+        reason: "W4A8 (the default on these tiers, W4A8=1; always on for thinkingcap-dual-w4a8) runs --quantization humming with VLLM_HUMMING_INPUT_QUANT_CONFIG={\"dtype\":\"int8\"} on vLLM v0.34.0. On AutoRound checkpoints stock humming fails to load (vllm#68194: the unquantized fallback skips __init__, so _gemm_impl is missing) and keeps every layer's checkpoint qweight beside the converted weight (vllm#68195: 15.17 vs 9.19 GiB a card; 262,144 no longer fits on 24 GB cards). With both fixes, Qwen3.8-27B dual-fast loads 9.17 GiB a card, pools 602,678 tokens at 262,144 and prefills 2,555 / 1,626 tok/s at 10K / 90K, against 1,476 / 1,114 for Marlin W4A16 on the same image (2026-11-17, 2x RTX 3090, 230 W)."
+        evidence: "models/qwen3.8-27b/vllm/patches/vllm-humming-w4a8/README.md; docs/UPSTREAM.md vllm#68194 and #68195 rows"
+    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-27b/vllm/patches/vllm-humming-w4a8/install.sh
+      mounted_at: /etc/club3090/humming-w4a8
+      invoke: "bash /etc/club3090/humming-w4a8/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Called only when W4A8 selects humming: W4A8=0 serves Marlin W4A16 under --quantization auto_round and skips it. The command line keeps --quantization auto_round and the entrypoint rewrites it to humming. Idempotent and marker-gated (# club3090 humming-w4a8). A fix already present upstream is detected and skipped. A missing anchor for either fix refuses the boot; a missing anchor for the log line only warns."
+    drift_guard:
+      kind: behavioral
+      check: "Offline in the pinned image: install.sh applies all three changes, a second run reports 'already applied' for each, and a drifted fallback anchor exits 1 without writing. On a W4A8=1 boot: every worker prints '[humming-w4a8] effective activations a_dtype=int8', 'Model loading took' stays at the W4A16 size (about 9.2 GiB a card on dual-fast, not about 15), and verify-full passes."
+      on_fail: boot-refused
+    capability: w4a8-int8-activations
+    foundational: false
+    upstream:
+      ref: "vllm-project/vllm#68194 (fallback init; fix = open upstream PR vllm-project/vllm#68202, vendored line for line) + vllm-project/vllm#68195 (placeholder weight; filed by us, no upstream PR)"
+      status: open
+      criticality: "EXCEPTION CLASS for the #68195 part (AGENTS.md upstream-first; maintainer decision 2026-11-17): a measured memory defect with a repro and no upstream fix. Without it each humming layer keeps its checkpoint qweight (15.17 vs 9.19 GiB a card on Qwen3.8-27B) and 262,144 context no longer fits on 24 GB cards. The #68194 part is the standard path: open upstream PR #68202."
+      drop_when: "Per fix. #68202 merged and in the pinned release: delete fix 1 from apply.py. An upstream fix for #68195 in the pinned release: delete fix 2. With the last fix, remove the mount, the entrypoint call and this entry (the activation log goes with them)."
     status: verified
 
   - id: qwen-carnice-chat-template
@@ -638,6 +1103,8 @@ patches:
     status: verified
 
   - id: apex-qwen-chat-template
+    deprecated_on: "2026-08-12"
+    deprecation_reason: "its four ik-llama/apex-* slugs were deprecated 2026-08-12 (superseded quants); kept for a --force launch of those slugs."
     model: [qwen3.6-35b-a3b]
     files:
       - models/qwen3.6-35b-a3b/ik-llama/patches/apex-qwen-chat-template.jinja
@@ -646,6 +1113,7 @@ patches:
           - ik-llama/apex-mtp-compact
           - ik-llama/apex-mtp-compact-long
           - ik-llama/apex-mtp-quality-dual
+          - ik-llama/apex-fit-q8q5
         reason: "mudler's APEX-MTP GGUF ships a chat template that emits empty <think></think> stubs on reasoning-disabled launches; the vendored APEX override makes thinking-off launches clean for the ik-llama APEX preset family. Wired via llama.cpp's --chat-template-file in the compose command + a read-only bind mount (vs froggeric's vLLM --chat-template). community-experimental: weights-gated, not yet live-validated on our rig."
         evidence: "models/qwen3.6-35b-a3b/ik-llama/compose/single/mudler-apex-compact/mtp.yml command (--chat-template-file) + volumes block; PR #235 (conform of VykosX #223)"
     delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
@@ -673,39 +1141,6 @@ patches:
       drop_when: "the APEX GGUF ships a corrected default chat template, OR the override is re-vendored (the same drift_guard must clear the next re-vendor)"
     status: unverified
 
-  - id: mimo-qwen3coder-handler-bypass-chat-template
-    model: [mimo-v2.6-9b]
-    files:
-      - models/mimo-v2.6-9b/llama-cpp/patches/qwen3coder-handler-bypass-chat-template/chat_template.jinja
-    load_bearing_when:
-      - composes:
-          - llamacpp/mimo9b-single-vision
-        reason: "llama.cpp b10920 routes any template containing <tool_call>, <function= and <parameter= to its newline-strict Qwen3-Coder tool-call handler. MiMo writes tool calls without newlines, so under that grammar a call never closes and every tool-calling turn runs to the token cap (cli-40 multi-round 0/6; toolcall-15 resamples 14/36 at the cap). This is MiMo's embedded template with the <function= literal split so that routing does not fire: the rendered prompt is byte-identical and llama.cpp falls through to its auto-parser, which is what upstream's fix does."
-        evidence: "models/mimo-v2.6-9b/llama-cpp/patches/qwen3coder-handler-bypass-chat-template/README.md (provenance, both sha256s, the one-line diff, before/after table)"
-    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
-      dockerfile_bake: false
-      entrypoint_invoke: false
-      genesis: false
-    delivery_gaps: []
-    delivery_mechanism: chat_template
-    delivery_spec:
-      jinja: models/mimo-v2.6-9b/llama-cpp/patches/qwen3coder-handler-bypass-chat-template/chat_template.jinja
-      mounted_at: /etc/club3090/mimo-chat-template.jinja
-      mount_mode: ro
-      invoke: "--chat-template-file /etc/club3090/mimo-chat-template.jinja"
-      wired_at: [volumes, command]
-      note: "TEMPORARY. sha256 83f5ec365ea00579f6160ce7cae73a9b47882502c9c7589392e1faec7c335301 (vendored) vs 59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63 (embedded, bartowski GGUF rev 4371da10); they differ only on line 44."
-    drift_guard:
-      kind: behavioral
-      check: "With the template mounted: /props chat_template contains no '<function=' literal; a thinking-on tool request (the cli-40 CLI-21 first turn) ends finish_reason=tool_calls with well-formed JSON arguments, NOT finish_reason=length with one runaway argument; /apply-template output is byte-identical to the stock embedded template's on the same build. Any behavioral/TPS comparison the guard performs MUST use the SELF-CONTAINED symmetric restart+settle protocol: identical docker restart on BOTH arms -> healthy -> fixed 60s settle -> >=3 bench.sh runs/arm -> compare the GRAND MEAN of the SAME canonical segment; flag ONLY a deterministic regression reproduced across ALL 3 runs."
-      on_fail: capability-degraded   # tool-calling turns run to the token cap; chat and vision are unaffected
-    capability: chat-template-override
-    foundational: false
-    upstream:
-      ref: "ggml-org/llama.cpp#29257 (bfd73a876, merged 2026-09-22): excludes templates rendering tool calls without newlines from the Qwen3-Coder handler. Published in release v0.5.0 (b11146, `server-cuda-v0.5.0`), which the llama-cpp-local pin moved to on 2026-09-23 — so drop_when is MET, but the patch stays wired until the CLI-21 first-turn probe runs on v0.5.0 without it (not run at pin time: both GPUs busy). Keeping it is safe: it only swaps the template."
-      status: merged
-      drop_when: "the llama-cpp-mainline pin for llamacpp/mimo9b-single-vision reaches a published ggml-org/llama.cpp image built from bfd73a876 or later: drop the volume, the --chat-template-file flag, this entry and the patch directory in that same bump, then re-run the CLI-21 first-turn probe."
-    status: verified
   - id: gemma-vllm-pr41800-truncate-prompt-tokens
     deprecated_on: "2026-06-05"
     deprecation_reason: "merged upstream + redundant on stock v0.22.0 (#254)."
@@ -757,6 +1192,8 @@ patches:
     status: suspect
 
   - id: gemma-vllm-gemma4-tool-parser-fixes
+    deprecated_on: "2026-07-02"
+    deprecation_reason: "its slugs vllm/gemma-bf16-mtp and vllm/gemma-int8-mtp were deprecated 2026-07-02 (v0.24.0 consolidation); kept for a --force launch of those slugs."
     model: [gemma-4-31b]
     files:
       - models/gemma-4-31b/vllm/patches/vllm-pr42006-v0.22.0
@@ -777,7 +1214,9 @@ patches:
     delivery_mechanism: install_script
     delivery_spec:
       script: models/gemma-4-31b/vllm/patches/vllm-pr42006-v0.22.0/install.sh
-      invoke: "boot-time: applies the #42006 single-file diff to stock v0.22.0's gemma4_tool_parser.py (idempotent; fail-loud)"
+      mounted_at: /etc/club3090/pr42006
+      invoke: bash /etc/club3090/pr42006/install.sh
+      note: "boot-time: applies the #42006 single-file diff to stock v0.22.0's gemma4_tool_parser.py (idempotent; fail-loud)"
       invoked_before: vllm-import
       wired_at: [volumes, entrypoint]
     drift_guard:
@@ -840,6 +1279,8 @@ patches:
     status: suspect
 
   - id: gemma-vllm-pr40391-rebased
+    deprecated_on: "2026-07-02"
+    deprecation_reason: "its only slug, vllm/gemma-int8-mtp, was deprecated 2026-07-02 (v0.24.0 consolidation); the live 26B-A4B slug uses gemma-a4b-vllm-pr40391-rebased. Kept for a --force launch."
     model: [gemma-4-31b]
     files:
       - models/gemma-4-31b/vllm/patches/vllm-pr40391-v0.22.0
@@ -861,7 +1302,9 @@ patches:
     delivery_mechanism: install_script
     delivery_spec:
       script: models/gemma-4-31b/vllm/patches/vllm-pr40391-v0.22.0/install.sh
-      invoke: "boot-time: copies kv_cache_shape_utils.py + applies the ~240-line #40391 diff onto stock v0.22.0 (idempotent; fail-loud if the diff does not apply cleanly)"
+      mounted_at: /etc/club3090/pr40391
+      invoke: bash /etc/club3090/pr40391/install.sh
+      note: "boot-time: copies kv_cache_shape_utils.py + applies the ~240-line #40391 diff onto stock v0.22.0 (idempotent; fail-loud if the diff does not apply cleanly)"
       invoked_before: vllm-import
       wired_at: [volumes, entrypoint]
     drift_guard:
@@ -899,7 +1342,8 @@ patches:
     delivery_spec:
       script: models/gemma-4-26b-a4b/vllm/patches/vllm-pr40391-v0.22.0/install.sh
       mounted_at: /etc/club3090/pr40391
-      invoke: "boot-time: copies kv_cache_shape_utils.py + applies the ~240-line #40391 diff onto stock v0.22.0 (idempotent; fail-loud if the diff does not apply cleanly)"
+      invoke: bash /etc/club3090/pr40391/install.sh
+      note: "boot-time: copies kv_cache_shape_utils.py + applies the ~240-line #40391 diff onto stock v0.22.0 (idempotent; fail-loud if the diff does not apply cleanly)"
       invoked_before: vllm-import
       wired_at: [volumes, entrypoint]
     drift_guard:
@@ -929,7 +1373,9 @@ patches:
     delivery_mechanism: install_script
     delivery_spec:
       script: models/gemma-4-26b-a4b/vllm/patches/vllm-pr40886-awq-moe-keys/install.sh
-      invoke: "boot-time anchor-based Python patcher remaps compressed-tensors AWQ MoE expert keys"
+      mounted_at: /etc/club3090/install-pr40886.sh
+      invoke: bash /etc/club3090/install-pr40886.sh
+      note: "boot-time anchor-based Python patcher remaps compressed-tensors AWQ MoE expert keys"
       invoked_before: vllm-import
       wired_at: entrypoint
     drift_guard:
@@ -945,6 +1391,8 @@ patches:
     status: verified
 
   - id: dgemma-gemma-image-fixes
+    deprecated_on: "2026-08-12"
+    deprecation_reason: "its only slug, vllm/diffusiongemma-dual, was deprecated 2026-08-12 (superseded, no production role); kept for a --force launch of that slug."
     model: [diffusiongemma-26b-a4b]
     files:
       - models/diffusiongemma-26b-a4b/vllm/patches/gemma-image-fixes
@@ -1005,6 +1453,27 @@ patches:
     drift_guard:
       kind: import-and-boot
       check: "Gemma4UnifiedVisionEmbedder loads unquantized AND vision_config.num_soft_tokens defaults to 280; the W4A16 checkpoint boots + serves on the gemma4-unified image with no checkpoint edit"
+      # Run by check-patches-on-image.py in the image, with the compose's PYTHONPATH (no GPU, no weights):
+      # imports the target module, so the sitecustomize finder fires, then drives both wrappers.
+      probe: |
+        import contextlib, importlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m = importlib.import_module("vllm.model_executor.models.gemma4_unified")
+        out = buf.getvalue()
+        assert "vision-embedder-unquant" in out and "num_soft_tokens=280" in out, f"sidecar did not apply both fixes: {out.strip()!r}"
+        E, P = m.Gemma4UnifiedVisionEmbedder, m.Gemma4UnifiedProcessingInfo
+        def cell(fn, name):
+            return fn.__closure__[fn.__code__.co_freevars.index(name)]
+        seen = {}
+        cell(E.__init__, "_orig_init").cell_contents = lambda self, config, quant_config=None: seen.update(q=quant_config)
+        E.__init__(object(), object(), quant_config="Q")
+        assert seen.get("q", "unset") is None, f"quant_config reaches the embedder: {seen}"
+        class VC: pass
+        class Cfg: vision_config = VC()
+        cell(P.get_hf_config, "_orig_cfg").cell_contents = lambda self: Cfg()
+        assert P.get_hf_config(object()).vision_config.num_soft_tokens == 280, "num_soft_tokens not defaulted"
+        print("[probe] Gemma4UnifiedVisionEmbedder drops quant_config; num_soft_tokens defaults to 280")
       on_fail: hard-refuse
     capability: gemma4-unified-w4a16-load
     foundational: true
@@ -1178,7 +1647,25 @@ patches:
     files:
       - models/glm-5.3-flash/llamacpp-club3090/patches/glm53-minja-numeric-index
     load_bearing_when:
-      - composes: null
+      - composes:
+          - llamacpp-club3090/glm53-flash-dual-iq3xxs-moecache
+          - llamacpp-club3090/glm53-flash-dual-iq4xs-moecache
+          - llamacpp-club3090/glm53-flash-dual-q2k-moecache
+          - llamacpp-club3090/glm53-flash-dual-q2k-offload
+          - llamacpp-club3090/glm53-flash-dual-q3km-moecache
+          - llamacpp-club3090/glm53-flash-dual-q3km-offload
+          - llamacpp-club3090/glm53-flash-multi4-iq3xxs-moecache
+          - llamacpp-club3090/glm53-flash-multi4-iq4xs-moecache
+          - llamacpp-club3090/glm53-flash-multi4-q2k-moecache
+          - llamacpp-club3090/glm53-flash-multi4-q2k-offload
+          - llamacpp-club3090/glm53-flash-multi4-q3km-moecache
+          - llamacpp-club3090/glm53-flash-multi4-q3km-offload
+          - llamacpp-club3090/glm53-flash-multi8-iq3xxs-moecache
+          - llamacpp-club3090/glm53-flash-multi8-iq4xs-moecache
+          - llamacpp-club3090/glm53-flash-multi8-q2k-moecache
+          - llamacpp-club3090/glm53-flash-multi8-q2k-offload
+          - llamacpp-club3090/glm53-flash-multi8-q3km-moecache
+          - llamacpp-club3090/glm53-flash-multi8-q3km-offload
         reason: >-
           Without it EVERY request carrying `tools` returns HTTP 400 ("Unable to generate
           parser for this template") and /props reports supports_tools:false — so the tool
@@ -1266,10 +1753,11 @@ patches:
           (club-3090#1226); its substantive addition is the per-shard K%128==0 / N%64==0 shape guard that
           jb-seo's eligibility gate omitted -- without it Qwen3.8-27B's merged GDN in_proj_ba (N=96 ->
           48/rank at TP=4) crashes in gptq_marlin_repack with 'size_n=48 is not divisible by 64'; the
-          guard routes non-conformant shards to standard Marlin W4A16 instead. DORMANT AT THE DEFAULT:
-          W4A8=0 ships, the installer is never invoked, and the composes serve stock W4A16 -- so this is
-          load-bearing only for the W4A8=1 path, and the toggle hard-fails rather than silently serving
-          W4A16 if the mount does not resolve. Measured on the reference 2x3090 PCIe rig: dual-fast
+          guard routes non-conformant shards to standard Marlin W4A16 instead. ON BY DEFAULT on the
+          autoround-int4 composes since 2026-09-19 (c18c8a48): their entrypoints default W4A8=1, so the
+          installer runs on every boot and they serve int8 activations; W4A8=0 reverts them to stock
+          W4A16. The fp8 composes default W4A8=0 (opt-in). Either way the toggle hard-fails rather than
+          silently serving W4A16 if the mount does not resolve. Measured on the reference 2x3090 PCIe rig: dual-fast
           prefill@10K 1183 -> 1710 (+44.5%, n=3 CV 0.8%) and @90K 953 -> 1276 (+33.9%) for -11.1% code
           decode; dual-superfast prefill@10K 1234 -> 1779 (+44.1%, n=3 CV 0.4%) and @90K 973 -> 1345
           (+38.3%), decode ~flat, MTP accept unchanged 3.71 -> 3.72. A trade, not a free win. NOT load-
@@ -1300,3 +1788,441 @@ patches:
       ref: jb-seo/club-3090 (0004-autoround-w4a8.patch, cut against SGLang v0.5.18)
       status: ours
       drop_when: "SGLang lands AutoRound W4A8 with the K%128/N%64 shape guard natively in the AutoRoundConfig eligibility gate — then this re-cut + guard is retired (keep the compose, drop the mount)."
+  - id: qwen38-sglang-effort-thinking-budget
+    model: [qwen3.8-27b, thinkingcap-qwen3.8-27b]
+    status: unverified
+    files:
+      - models/qwen3.8-27b/sglang/patches/sglang-effort-thinking-budget
+    load_bearing_when:
+      - composes:
+          - sgl/qwen38-27b-single-fast
+          - sgl/qwen38-27b-dual-fast
+          - sgl/qwen38-27b-dual-superfast
+          - sgl/qwen38-27b-dual-max
+          - sgl/qwen38-27b-multi4-fast
+          - sgl/qwen38-27b-multi4-superfast
+          - sgl/qwen38-27b-multi4-max
+          - sgl/qwen38-27b-multi4-supermax
+          - sgl/qwen38-27b-multi8-fast
+          - sgl/qwen38-27b-multi8-superfast
+          - sgl/qwen38-27b-multi8-max
+          - sgl/qwen38-27b-multi8-supermax
+          - sgl/thinkingcap38-27b-dual-fast
+          - sgl/thinkingcap38-27b-dual-superfast
+          - sgl/thinkingcap38-27b-dual-max
+          - sgl/thinkingcap38-27b-multi4-fast
+          - sgl/thinkingcap38-27b-multi4-superfast
+          - sgl/thinkingcap38-27b-multi4-max
+          - sgl/thinkingcap38-27b-multi4-supermax
+          - sgl/thinkingcap38-27b-multi8-fast
+          - sgl/thinkingcap38-27b-multi8-superfast
+          - sgl/thinkingcap38-27b-multi8-max
+          - sgl/thinkingcap38-27b-multi8-supermax
+        reason: >-
+          Server-side reasoning budget chosen by effort (plan thinking-budget-by-effort, D3: on by
+          default, THINKING_BUDGETS=off turns the map off). SGLang enforces a per-request budget
+          (strict thinking reads custom_params.thinking_budget) but never picks one from the effort,
+          so a client sending only reasoning_effort -- all the OpenAI API lets most coding agents
+          send -- is unbounded. One inserted call each in openai/serving_chat.py
+          _convert_to_internal_request (between _process_messages and to_sampling_params; covers
+          chat completions and /v1/messages) and anthropic/serving.py (thinking.budget_tokens ->
+          custom_params.thinking_budget, replacing the "not enforced" warning), plus a declared
+          thinking_token_budget field on ChatCompletionRequest (pydantic drops unknown keys there).
+          Precedence: custom_params.thinking_budget > thinking_token_budget > budget_tokens > the
+          map budget for the effort in use > SGLANG_MAX_THINK_TOKENS (the floor, exported by
+          effort_budget.py shell-env; the Responses API and /generate get only the floor). All
+          effort logic lives in the engine-neutral scripts/lib/effort_budget.py, mounted at
+          /etc/club3090/effort_budget.py like scripts/detect_nvlink.sh (outside patches/, so not a
+          patch artifact). Requires --enable-strict-thinking, which every wired compose passes;
+          strict thinking also blocks <tool_call>/</tool_call>/<|im_end|>/<|endoftext|> while the
+          model thinks (accepted under plan D4 if toolcall-15 / hermesagent-20 / cli-40 do not
+          regress). Also wired, but not load-bearing for a slug: the two unregistered composes
+          qwen3.8-27b dual/autoround-int4/dflash2-bf16.yml and dual/fp8/dflash2.yml.
+          CRITICALITY (exception class, plan D8, 2026-10-09): runaway reasoning is a measured defect
+          -- Flash-Next 2026-10-07: cap cut-offs on cli-40, -30% retry tokens recovered by a budget --
+          and SGLang's shipped budget path is silently broken here (wrong think-end ids, bypassed
+          under spec decode). DROP TRIGGER: upstream SGLang ships an equivalent in the sglang-stable
+          pin; posting the upstream equivalent is the drop path (plan D7, with the maintainer's go).
+        evidence: >-
+          models/qwen3.8-27b/sglang/patches/sglang-effort-thinking-budget/README.md; selftest.sh on
+          lmsysorg/sglang:v0.5.21 and v0.5.22 (2026-10-19, 54/54 on each; stock control drops
+          thinking_token_budget; negative controls; request scenarios through the real patched
+          functions); compose defaults low 4096 /
+          medium 16384 / xhigh 32768 (maintainer-set 2026-10-09, same for both models); plan S1
+          2026-10-09 verified strict-thinking enforcement live on sgl/qwen38-27b-dual-fast (EAGLE)
+          and -dual-superfast (DFLASH): budget 128 -> 129 reasoning tokens then the answer, tool
+          calls parse, thinking-off clean, require_reasoning True, no visible decode cost; the
+          hooks' own live check is scripts/probe-effort-budget.sh
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-27b/sglang/patches/sglang-effort-thinking-budget/install.sh
+      mounted_at: /etc/club3090/effort-thinking-budget
+      invoke: "bash /etc/club3090/effort-thinking-budget/install.sh"
+      invoked_before: sglang-launch
+      wired_at: [volumes, entrypoint]
+      note: >-
+        Runs after `effort_budget.py shell-env --engine sglang` has exported
+        CLUB3090_REASONING_EFFORT_BUDGETS and SGLANG_MAX_THINK_TOKENS. Copies effort_budget.py
+        (mounted from scripts/lib) and the glue into site-packages, parses the map (a malformed map
+        stops the boot), patches the three call sites when the marker is absent. Idempotent.
+    drift_guard:
+      kind: boot
+      check: >-
+        bash models/qwen3.8-27b/sglang/patches/sglang-effort-thinking-budget/selftest.sh
+        lmsysorg/sglang:v0.5.22 -- offline, no GPU: the module's unit tests on the image python, a
+        stock-behaviour control, negative controls (anchor removed / duplicated, half-patched tree,
+        malformed map, module not mounted), install twice (second = no-op), AST checks that each
+        hook sits at its call site, and request scenarios through the real patched functions. At
+        boot, install.sh refuses (exit 1) when an anchor is missing or repeated, the tree is
+        half-patched, or the map does not parse. The live check is scripts/probe-effort-budget.sh.
+      on_fail: refuse-to-boot
+    capability: sglang-effort-thinking-budget
+    foundational: false
+    upstream:
+      ref: "none equivalent; related sgl-project/sglang#36750 (max_thinking_tokens on chat completions, closed unmerged 2026-10-12), #40634 (preferred_sampling_params custom_params clobbered, open), #23953 (strict thinking, merged)"
+      status: ours
+      drop_when: >-
+        SGLang ships, in the sglang-stable pin, a per-request reasoning budget chosen from the
+        effort (or a native field that covers the explicit alias and the map). If only #36750
+        lands, drop the protocol edit (thinking_token_budget) and keep the hooks.
+
+  # ---- Qwen3.8-Flash-Next on stock vLLM v0.32.0 (engine vllm-stable), 2x 64 GB cards (club-3090#1736) ----
+  # qwen4exp-ple-fp8-bytecopy was retired on v0.32.0: upstream vllm#60142 copies FP8 PLE rows
+  # as bytes, the same fix. All six are wired only on vllm/qwen38-flash-next-dual. Each installer is
+  # marker-gated and anchor-checked: a missing or repeated anchor exits 1 and the
+  # entrypoint stops the boot (never a silent half-wire).
+  - id: qwen4exp-pp-ple-rank0
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-pp-ple-rank0/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-pp-ple-rank0/patch_pp_ple_rank0.py
+    load_bearing_when:
+      - composes: [vllm/qwen38-flash-next-dual]
+        reason: "Stock vLLM (v0.31.0 through v0.32.0) refuses --pipeline-parallel-size > 1 for any Qwen4Exp model with an n-gram PLE. Flash-Next's only PLE layer is decoder layer 1, always on rank 0, so the refusal is stricter than needed. PP=2 is the layout that won on cards without P2P (TP saturates a Gen2 link: 45/63 vs 117/163 tok/s narr/code, #1735)."
+        evidence: "models/qwen3.8-flash-next/vllm/patches/qwen4exp-pp-ple-rank0/README.md; club-3090#1735"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/vllm/patches/qwen4exp-pp-ple-rank0/install.sh
+      mounted_at: /etc/club3090/pp-ple-rank0
+      invoke: "bash /etc/club3090/pp-ple-rank0/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Three edits (model config check, worker-side check, per-rank KV group allocation). Port of the PP parts of Minachist's flash-next-vllm.patch (Apache-2.0)."
+    drift_guard:
+      kind: boot
+      check: "Boot log carries '[qwen4exp-pp-ple-rank0] applied'; anchor drift -> REFUSE + exit 1. Verified to apply on v0.31.0, v0.32.0rc3 and v0.32.0."
+      on_fail: refuse-to-boot
+    capability: qwen4exp-pipeline-parallel
+    foundational: true
+    upstream:
+      ref: "vllm#60234 (open: PP for Qwen4Exp PLE models and their MTP drafter; builds on #61016, merged 2026-10-15 after v0.32.0); also #56444 (open). Ours is a port of Minachist's local patch (huggingface.co/Minachist/Qwen3.8-Flash-Next-INT4-Mixed-AutoRound, vllm-patch/)"
+      status: local-vendored
+      drop_when: "vllm#60234 (or #56444) is in the vllm-stable pin; that pin will also carry #62129 (speculative warmup deadlock under PP, merged 2026-10-18, after v0.32.0)"
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-19, #1736: kept for vllm/qwen38-flash-next-dual only). Criticality: without it the slug cannot start. Stock vLLM (v0.31.0, v0.32.0) refuses PP > 1 for Qwen4Exp models with an n-gram PLE, and PP=2 is this slug's only layout. vllm#60234 covers it but builds on #61016, merged after v0.32.0, so it can't be vendored on this pin."
+    status: verified
+
+  - id: qwen4exp-mtp-pp
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-pp/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-pp/mtp-pp.diff
+    load_bearing_when:
+      - composes: [vllm/qwen38-flash-next-dual]
+        reason: "Under PP>1 the Qwen4ExpMTP drafter branches on the global PP rank and asserts 'intermediate_tensors is not None' in the profiling run. MTP n=3 is worth ~1.6x decode at c=1 on this layout (n=0 73 vs n=3 117 narr tok/s, #1735)."
+        evidence: "models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-pp/README.md; club-3090#1735"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-pp/install.sh
+      mounted_at: /etc/club3090/mtp-pp
+      invoke: "bash /etc/club3090/mtp-pp/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Applies the mtp.py hunks of Minachist's flash-next-mtp-01-enable.patch (Apache-2.0) with patch --dry-run first; skipped when SPEC_N=0."
+    drift_guard:
+      kind: boot
+      check: "Boot log carries '[qwen4exp-mtp-pp] applied'; a hunk that fails the dry run -> REFUSE + exit 1. verify-full reports MTP acceptance (2.5 accepted tokens per step at n=3)."
+      on_fail: refuse-to-boot
+    capability: qwen4exp-mtp-under-pp
+    foundational: false
+    upstream:
+      ref: "vllm#60234 (open; covers the MTP drafter under PP too). Ours is Minachist's local vLLM patch (vllm-patch/3x24GB+MTP/)"
+      status: local-vendored
+      drop_when: "vllm#60234 is in the vllm-stable pin"
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-19, #1736: kept for vllm/qwen38-flash-next-dual only). Criticality: a crash. The MTP drafter hits `assert intermediate_tensors is not None` under PP in the memory-profiling run (v0.31.0, PP=2), and MTP is this slug's default. vllm#60234 covers it, with the same pin limit as qwen4exp-pp-ple-rank0."
+    status: verified
+
+  - id: qwen4exp-mtp-draft-head
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-draft-head/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-draft-head/patch_mtp_draft_head.py
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-draft-head/quantize_lm_head.py
+    load_bearing_when:
+      - composes: [vllm/qwen38-flash-next-dual]
+        reason: "Performance, not correctness: gives the MTP drafter an INT4 g128 copy of lm_head instead of the target's 1.27 GiB BF16 head, read three times per step at n=3. sparkDash c=8 aggregate code 668 -> 754, json 745 -> 809 tok/s at 175 W. The target's verify pass keeps its own head, so only acceptance can change. DRAFT_HEAD=0 turns it off."
+        evidence: "models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-draft-head/README.md; club-3090#1735 (2026-10-18 comment)"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/vllm/patches/qwen4exp-mtp-draft-head/install.sh
+      mounted_at: /etc/club3090/mtp-draft-head
+      invoke: "bash /etc/club3090/mtp-draft-head/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Builds <engine cache>/draft-head/<draft>-w4a16-g128.safetensors on first boot (~10 s CPU, MSE scale search) from the draft's lm_head.weight, then patches Qwen4ExpMTP and eagle/utils.py. No-op while VLLM_MTP_DRAFT_HEAD_PATH is unset. V2 model runner, TP=1 per stage. Port of AlexBrandes/vllm 14457f89e; quantize_lm_head.py is MIT."
+    drift_guard:
+      kind: boot
+      check: "Boot log carries '[qwen4exp-mtp-draft-head] applied' and the drafter reports the quantized head; anchor drift -> REFUSE + exit 1. Acceptance stays within noise of the BF16 head (verify-full MTP check)."
+      on_fail: refuse-to-boot
+    capability: mtp-int4-draft-head
+    foundational: false
+    upstream:
+      ref: "AlexBrandes/vllm 14457f89e (fork commit, not an upstream PR)"
+      status: local-vendored
+      drop_when: "stock vLLM lets an MTP/EAGLE drafter carry its own quantized lm_head"
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-19, #1736: kept for vllm/qwen38-flash-next-dual only). A speed patch, not a fix: an INT4 draft lm_head instead of the target's BF16 head, on by default. Measured +6-13% aggregate at c=1/c=8 on 2x CMP 170HX (2026-10-18), acceptance unchanged. Its source is a fork commit (AlexBrandes/vllm 14457f89e), with no upstream PR. Kept as a capability."
+    status: verified
+
+  - id: qwen4exp-ple-mmap
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-ple-mmap/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-ple-mmap/ple-mmap-v0.32.0.diff
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-ple-mmap/ple-mmap-v0.33.0.diff
+    load_bearing_when:
+      - composes: [vllm/qwen38-flash-next-dual]
+        reason: "PLE_PLACEMENT=nvme (the default): keeps the 51.2 GB FP8 PLE table in a memory-mapped file on NVMe instead of pinned host RAM. Host RAM ~19 GB vs ~83 GB with decode within 3% (117/163 vs 120/165 narr/code, #1735). PLE_PLACEMENT=ram skips it."
+        evidence: "models/qwen3.8-flash-next/vllm/patches/qwen4exp-ple-mmap/README.md; club-3090#1735"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/vllm/patches/qwen4exp-ple-mmap/install.sh
+      mounted_at: /etc/club3090/ple-mmap
+      invoke: "bash /etc/club3090/ple-mmap/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Minachist's mmap + host gather + prefetch design, ported to v0.32.0 as a unified diff (the v0.31.0 port moved to the new start_prefetch(ngram_ids) / finalize_prefetch(total_tokens) interface and the reduce_results argument). Writes the table file on first boot (VLLM_PLE_MMAP_PATH). PP only (ETP=1)."
+    drift_guard:
+      kind: boot
+      check: "install.sh refuses any vLLM version without a ple-mmap-v<version>.diff (0.32.0 and 0.33.0 today; the 0.33.0 port re-anchors one import-block hunk, same +690/-6 lines); a failed dry run -> exit 1. Boot log carries '[qwen4exp-ple-mmap] applied'."
+      on_fail: refuse-to-boot
+    capability: qwen4exp-ple-on-nvme
+    foundational: false
+    upstream:
+      ref: "vllm#58815 (open: host_file_gather, reads the PLE rows in place from the checkpoint shards). Ours is a port of Minachist's local vLLM patch set (decode-01/02/06, ttft-01)"
+      status: local-vendored
+      drop_when: "vllm#58815 is in the vllm-stable pin. Until then every pin bump needs a ple-mmap-v<version>.diff first (PLE_PLACEMENT=ram boots without it)"
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-19, #1736: kept for vllm/qwen38-flash-next-dual only). Not a crash fix: it keeps the 51.2 GB FP8 PLE table in a memory-mapped file instead of ~48 GiB of pinned host RAM, which the default PLE_PLACEMENT=nvme relies on. PLE_PLACEMENT=ram runs without it. vllm#58815 (open) does the same job a different way. Kept as a capability."
+    status: verified
+
+  - id: qwen4exp-qsa-fp8kv-ampere
+    deprecated_on: "2026-11-10"
+    deprecation_reason: "merged upstream: vLLM v0.33.0 carries #60602 + #60992 (Qwen3.8-Flash-Next FP8 QSA KV cache on Ampere): below sm_89 it stores FP8 KV as uint8 with a byte decode and turns the fused QSA prepare off for a uint8 cache (nvidia/qsa.py). vllm-stable pins v0.33.0 from 2026-11-10, so the overlay is dropped from vllm/qwen38-flash-next-dual."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-qsa-fp8kv-ampere/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/qwen4exp-qsa-fp8kv-ampere/patch_qsa_fp8kv_ampere.py
+    # NOT load-bearing anymore: native in vLLM v0.33.0 (above). No live compose mounts it. Kept as history
+    # (v0.32.0 and earlier needed it: the QSA kernel read the cache through float8_e4m3fn pointers and
+    # failed to compile below SM89; club-3090#1735).
+    load_bearing_when: []
+    delivery:               # DEPRECATED/READ-ONLY (test-only) — see header
+      dockerfile_bake: false
+      entrypoint_invoke: false
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: none   # native in stock v0.33.0 (#60602, #60992); dropped from the live compose
+    delivery_spec: null
+    drift_guard: null
+    capability: qwen4exp-fp8-kv-ampere
+    foundational: false
+    upstream:
+      ref: vllm-project/vllm#60602
+      status: merged
+      drop_when: "DONE: #60602 + #60992 are in v0.33.0; vllm-stable pinned v0.33.0; no live compose mounts it. Entry retained as history."
+    status: verified
+
+  - id: w4a8-inc-moe
+    deprecated_on: "2026-11-17"
+    deprecation_reason: "its only slug, vllm/qwen38-flash-next-dual, was deprecated 2026-11-17 (retired with the vLLM v0.34.0 pin and held on v0.33.0); kept for a --force launch of that slug."
+    model: [qwen3.8-flash-next]
+    files:
+      - models/qwen3.8-flash-next/vllm/patches/w4a8-inc-moe/install.sh
+      - models/qwen3.8-flash-next/vllm/patches/w4a8-inc-moe/patch_w4a8_inc_moe.py
+    load_bearing_when:
+      - composes: [vllm/qwen38-flash-next-dual]
+        reason: "Opt-in W4A8=1 only (VLLM_MARLIN_INPUT_DTYPE=int8). Without it an AutoRound MoE model answers '!!!!' and a compressed-tensors MoE drafter loses most of its acceptance. Four bugs in the Marlin MoE int8-activation path: INC never sets the expert input dtype, an inverted size_bits assert, the int8 global scale never reaching the kernel (GPTQ and compressed-tensors methods), and negative AutoRound group scales. This is the MoE follow-up the qwen-w4a8-int8-act row left open. GSM8K 386/400 vs 388/400 W4A16; prefill +6-9%, decode mixed, so it stays off by default."
+        evidence: "models/qwen3.8-flash-next/vllm/patches/w4a8-inc-moe/README.md; club-3090#1735"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen3.8-flash-next/vllm/patches/w4a8-inc-moe/install.sh
+      mounted_at: /etc/club3090/w4a8-moe
+      invoke: "bash /etc/club3090/w4a8-moe/install.sh"
+      invoked_before: vllm-serve
+      wired_at: [volumes, entrypoint]
+      note: "Runs after qwen-w4a8-int8-act. install.sh exits 0 unless VLLM_MARLIN_INPUT_DTYPE=int8; all anchors are checked before any file is written."
+    drift_guard:
+      kind: behavioral
+      check: "With W4A8=1: coherent output and GSM8K within noise of W4A16; a kernel-level test of fused_marlin_moe against a torch reference (signed and unsigned scales, bf16 and int8 activations) stays near bf16 error. Anchor drift with the env set -> REFUSE + exit 1."
+      on_fail: refuse-to-boot
+    capability: w4a8-int8-activations-moe
+    foundational: false
+    upstream:
+      ref: "bug 1 ~ vllm#49039, bug 3 ~ #61405 (compressed-tensors side), bug 4 ~ #48926 / #59895: all four closed unmerged 2026-11-04 (checked 2026-11-11), so none of the fixes is in v0.33.0; bug 2 (inverted size_bits assert) has no PR. Companions of vllm#48904 / #48905 (dense path, issues still open)"
+      status: ours
+      ported: "vLLM 0.33.0 (2026-11-11): 0.33 moved the INC GPTQ MoE builder into inc_wna16_moe.py (INCWNA16MoEScheme._build_gptq_method, one indent deeper); the script picks that file when it exists, else inc_wna16_scheme.py, so v0.32.0 still applies. The other three target files are byte-identical between 0.32.0 and 0.33.0. Checked offline on both images (applies after w4a8-int8-act, a second run is a no-op, verify passes, the patched modules import, no-op with the env unset) plus a CPU check that the 0.33 builder now hands the method torch.int8. Not booted and no kernel-level or GSM8K re-run on 0.33 (no 64 GB cards and no AutoRound MoE checkpoint here)"
+      drop_when: "all four fixes are in the vllm-stable pin"
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-10-19, #1736: kept for vllm/qwen38-flash-next-dual only). Criticality: a measured corruption. With W4A8 on, every answer is `!!!!!!!!` on stock v0.31.0 plus w4a8-int8-act. W4A8 is opt-in here (W4A8=0 by default), and the patch is a no-op without int8 activations. Bugs 1, 3 and 4 had PRs (#49039, #61405, #48926 / #59895), all closed unmerged 2026-11-04; bug 2 has none."
+    status: verified
+  - id: vllm-qwen4-humming-w4a8
+    model: [qwen4-35b-a3b]
+    files:
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/vllm-humming-w4a8/humming.py
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/config-humming.json
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/README.md
+    load_bearing_when:
+      - composes: [vllm/qwen4-35b-a3b-single-fast]
+        reason: "The slug serves our AutoRound W4A16 checkpoint as W4A8 (--quantization humming, VLLM_HUMMING_INPUT_QUANT_CONFIG int8 activations) on vLLM's day-0 Qwen4 image. The image's humming.py has the two defects vllm-humming-w4a8 fixes for Qwen3.8-27B (vllm#68194: the unquantized fallback skips __init__ and AutoRound checkpoints fail to load; vllm#68195: each humming layer keeps its checkpoint qweight), so the same three changes are applied to this image's copy and mounted over it whole. config-humming.json is the published config plus quantization_config.modules_to_not_convert [indexer.index_qk_proj], because humming ignores AutoRound's extra_config and would quantize the BF16 sparse-attention indexer."
+        evidence: "models/qwen4-35b-a3b/vllm-qwen4/patches/README.md; the compose header's MEASURED block (W4A8 humming row, 2026-12-04)"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: false
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: site_package_overlay
+    delivery_spec:
+      overlay_files:
+        - src: models/qwen4-35b-a3b/vllm-qwen4/patches/vllm-humming-w4a8/humming.py
+          dest: /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/quantization/humming.py
+      mount_mode: ro
+      wired_at: volumes
+      note: "A whole-file copy of the pinned digest's humming.py with vllm-humming-w4a8's three changes; on any other image it would replace newer code, so it is re-derived on a re-pin (patches/README.md). config-humming.json is mounted over the checkpoint's config.json (a data file, not engine code)."
+    drift_guard:
+      kind: import-and-boot
+      check: "On the pinned vllm-qwen4 digest: the AutoRound checkpoint loads under --quantization humming, the workers log int8 activations, model loading stays at the W4A16 size, and verify-full passes."
+      on_fail: hard-refuse
+    capability: w4a8-int8-activations
+    foundational: false
+    upstream:
+      ref: "vllm-project/vllm#68194 (fix = open upstream PR vllm-project/vllm#68202) + vllm-project/vllm#68195 (filed by us, no upstream PR); the same fixes as vllm-humming-w4a8"
+      status: open
+      criticality: "EXCEPTION CLASS for the #68195 part, as vllm-humming-w4a8 (maintainer decision 2026-11-17): a measured memory defect with no upstream fix. The #68194 part is the standard path (open upstream PR #68202)."
+      drop_when: "The slug moves to vllm-stable once a vLLM release carries vllm-project/vllm#71659 (maintainer 2026-12-06); there it takes vllm-humming-w4a8's install script instead, or nothing once #68202 and a #68195 fix are in that release."
+    status: verified
+  - id: vllm-qwen4-club3090-w8
+    model: [qwen4-35b-a3b]
+    files:
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/club3090_w8.py
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/logits_processor.py
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/loader_utils.py
+      - models/qwen4-35b-a3b/vllm-qwen4/patches/README.md
+    load_bearing_when:
+      - composes: [vllm/qwen4-35b-a3b-single-fast]
+        reason: "Converts the BF16 LM head, the hyper-connection mixers and the shared experts to int8 per-channel weights at load (lulakien's W8 GEMM) and keeps the input embedding in pinned host memory (VLLM_QWEN4_W8=head,hc,shared, VLLM_EMBED_HOST=1). On one 24 GB card that is what makes the slug: 86,592 tokens of context on the stock image (W4A16), 92,928 with W4A8 alone, 217,536 with the int8 head and host embedding, 223,872 with hyper-connections and shared experts too (MTP n=1), and 200,192 at the compose's MTP n=2; decode 161.0 / 175.5 → 195.5 / 225.3 tok/s (2026-12-04, one boot each)."
+        evidence: "the compose header's MEASURED block; models/qwen4-35b-a3b/vllm-qwen4/patches/README.md"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: false
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: site_package_overlay
+    delivery_spec:
+      overlay_files:
+        - src: models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/club3090_w8.py
+          dest: /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/club3090_w8.py
+        - src: models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/logits_processor.py
+          dest: /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/logits_processor.py
+        - src: models/qwen4-35b-a3b/vllm-qwen4/patches/club3090-w8/loader_utils.py
+          dest: /usr/local/lib/python3.14/dist-packages/vllm/model_executor/model_loader/utils.py
+      mount_mode: ro
+      wired_at: volumes
+      note: "club3090_w8.py is a new module; logits_processor.py (4 lines: the int8 head) and utils.py (2 lines: the post-load hook) are whole-file copies of the pinned digest's files, re-derived on a re-pin."
+    drift_guard:
+      kind: import-and-boot
+      check: "On the pinned vllm-qwen4 digest with VLLM_QWEN4_W8=head,hc,shared: the post-load hook converts the head, hyper-connections and shared experts, the boot reaches the compose's 200,192-token context at util 0.95, and verify-full passes."
+      on_fail: hard-refuse
+    capability: int8-heads-host-embedding
+    foundational: false
+    upstream:
+      ref: "lulakien/inkling2-mini-3090-recipe patches/w8_gemm.py @9f246b3a (Apache-2.0; the W8 kernel vllm-inkling bakes into its image) + club-3090's Qwen4 hooks; no upstream vLLM PR"
+      status: local-vendored
+      criticality: "EXCEPTION CLASS (AGENTS.md upstream-first; maintainer decision 2026-12-06, catalogued with the slug): a community-authored engine patch that is a capacity gain, not a crash fix. Against W4A8 alone at the same MTP n=1 (2026-12-04, one boot each), it takes one card from 92,928 tokens of context to 223,872 (200,192 at the compose's n=2) and decode from 158.8 / 175.0 to 187.8 / 205.5 tok/s."
+      drop_when: "The slug moves to vllm-stable once a vLLM release carries vllm-project/vllm#71659 (maintainer 2026-12-06); whether the W8 hooks follow it there is decided then. Also gone if vLLM gains int8 LM-head / hyper-connection / shared-expert weights natively."
+    status: verified
+  - id: qengine-qwen4-autoround-convert
+    model: [qwen4-35b-a3b]
+    files:
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/prepare.sh
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/README.md
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/LICENSE
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/convert_flash_next.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/convert_ngram_fp8.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/qformats/__init__.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/qformats/families.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/qformats/sources.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/qformats/st.py
+      - models/qwen4-35b-a3b/qengine/patches/qengine-convert/tools/qformats/targets.py
+    load_bearing_when:
+      - composes: [qengine/qwen4-35b-a3b-single-autoround, qengine/qwen4-35b-a3b-dual-autoround]
+        reason: "QEngine reads only its own layout and its image ships no converter. prepare.sh converts wasifb/Qwen4-35B-A3B-AutoRound-W4A16 at the first start with QEngine v1.7.3's tools/ plus bpx03/QEngine#76: 1.7.3's convert_flash_next.py stops on the export's quantized MTP block ('W4A16 tensors this converter does not handle') and convert_ngram_fp8.py assumes Flash-Next's [2500012, 160] table and an F32 scale, where Qwen4's is [1250028, 128] with a BF16 scale. Without it neither slug has a model to serve."
+        evidence: "models/qwen4-35b-a3b/qengine/patches/qengine-convert/README.md; bpx03/QEngine#75 (sign-flip invariance byte-identical, verify-full, 8-pack 111 / 123 off and 127 / 135 on, 2026-12-07); the compose headers' MEASURED blocks"
+    delivery:
+      dockerfile_bake: false
+      entrypoint_invoke: true
+      genesis: false
+    delivery_gaps: []
+    delivery_mechanism: install_script
+    delivery_spec:
+      script: models/qwen4-35b-a3b/qengine/patches/qengine-convert/prepare.sh
+      mounted_at: /opt/qe-convert
+      invoke: QE_CONVERT_SRC=/app/models/autoround bash /opt/qe-convert/prepare.sh
+      invoked_before: qengine-entrypoint
+      wired_at: [volumes, entrypoint]
+      note: "tools/qformats/*.py are v1.7.3's files unchanged (token_rank.bin is setup.sh's download into the converted folder, the autoround-int4-fp8ple-qengine weights companion); tools/convert_flash_next.py and tools/convert_ngram_fp8.py are v1.7.3 + bpx03/QEngine#76 at fa36a177. prepare.sh is ours: it converts once and leaves a marker naming the converter and a fingerprint of the download, so a later start skips straight to the server."
+    drift_guard:
+      kind: boot
+      check: "On the pinned qengine image: the first start of either slug converts (40 layers + MTP, every sampled INT4 matrix bit-exact, or prepare.sh stops the start), writes the marker, and the server passes verify-full with vision 4/4; the next start skips the conversion. scripts/check-patches-on-image.py runs prepare.sh with no model folders mounted: it imports the vendored tools with the image's python (numpy, torch) and runs both tools' --help."
+      on_fail: hard-refuse
+    capability: autoround-import
+    foundational: false
+    upstream:
+      ref: "bpx03/QEngine#76 (the two tool changes, open; filed by us 2026-12-07) with the data and three policy questions in bpx03/QEngine#75"
+      status: open
+      drop_when: "A QEngine release carries #76 in whatever shape upstream takes it: replace tools/ with that release's files and bump TOOL_ID in prepare.sh. The folder stays (the image ships no converter); it just stops carrying anything that isn't upstream's."
+    status: verified

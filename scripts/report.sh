@@ -7,19 +7,25 @@
 # issue or discussion.
 #
 # Usage:
-#   bash scripts/report.sh                   # default: hardware + stack + boot log highlights (~2 sec)
+#   bash scripts/report.sh                   # default: hardware + stack + settings + boot log highlights (~2 sec)
 #   bash scripts/report.sh --verify          # adds verify-full.sh output (~1-2 min)
 #   bash scripts/report.sh --stress          # adds verify-stress.sh 7/7 output (~5-10 min)
 #   bash scripts/report.sh --soak            # adds SOAK_MODE=continuous summary (~25 min) — catches Cliff 2b
 #   bash scripts/report.sh --bench           # adds bench.sh output (~3 min)
 #   bash scripts/report.sh --agentic         # adds bench-agentic.sh curve-shape output (~8 min estimate)
+#   bash scripts/report.sh --kv-agentic      # adds the agentic KV offload probe (#1419: real agent workload for the KV offload tier; needs a slug booted with KV_OFFLOAD_GB, ~15 min estimate on 2x 3090 dual-fast, RAM mode)
 #   bash scripts/report.sh --full            # ALL five: verify + stress + soak + bench + agentic (~43 min estimate, the canonical "everything" pass for cross-rig contributions)
 #   bash scripts/report.sh --studio          # adds AI Studio container log tails (ComfyUI + director + …) — for image/video/audio generation bugs (~2 sec)
 #   bash scripts/report.sh --engine-args     # adds the engine's FULL startup dump to the resolved-config section (~8 KB on SGLang)
 #   bash scripts/report.sh --no-redact       # disable path/host/user redaction (the engine-env ALLOWLIST still applies)
 #   bash scripts/report.sh --container NAME  # override container auto-detection
 #   bash scripts/report.sh --full-calibration  # kv-calc matrix for ALL models (default: only the running model; skipped on llama.cpp/ik_llama)
-#   bash scripts/report.sh > my-rig.md       # capture for paste
+#   bash scripts/report.sh > my-rig.md       # capture for paste (attach the file too when it's long: see below)
+#
+# GitHub takes at most 65,536 characters in an issue or comment, and a --full report can run past
+# that (#2103's had to be trimmed by hand). At the end, on stderr so it never lands in the saved
+# report, the script says how long the file is when stdout is one, warns when it is over the limit,
+# and on every --full run asks for the file to be attached as well as pasted.
 #
 # Exit codes (#813, committed to on #619):
 #   0  every stage that ran passed — or no stage was requested
@@ -50,17 +56,24 @@ set -uo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 DO_VERIFY=0
 DO_STRESS=0
 DO_SOAK=0
 DO_BENCH=0
 DO_AGENTIC=0
+# Opt-in like --studio: needs the slug booted with KV_OFFLOAD_GB, and it is deliberately
+# NOT folded into --full (a ~15 min agent workload with its own boot requirement).
+DO_KV_AGENTIC=0
 DO_STUDIO=0
 # club-3090#1265: the engine's own startup dump is ~8 KB on one line for SGLang,
 # and reports already bump against issue-body limits — so it is opt-in, and
 # deliberately NOT folded into --full.
 DO_ENGINE_ARGS=0
+DO_FULL=0   # --full: the size notice at the end always asks for the file to be attached (#2103)
 REDACT=1
 CONTAINER="${CONTAINER:-}"
 # KV-calc calibration is scoped to the running model by default (#168). Set to 1
@@ -82,9 +95,10 @@ while [[ $# -gt 0 ]]; do
     --soak) DO_SOAK=1; shift ;;
     --bench) DO_BENCH=1; shift ;;
     --agentic) DO_AGENTIC=1; shift ;;
+    --kv-agentic) DO_KV_AGENTIC=1; shift ;;
     --studio) DO_STUDIO=1; shift ;;
     --engine-args) DO_ENGINE_ARGS=1; shift ;;
-    --full) DO_VERIFY=1; DO_STRESS=1; DO_SOAK=1; DO_BENCH=1; DO_AGENTIC=1; shift ;;
+    --full) DO_FULL=1; DO_VERIFY=1; DO_STRESS=1; DO_SOAK=1; DO_BENCH=1; DO_AGENTIC=1; shift ;;
     --no-redact) REDACT=0; shift ;;
     --container) CONTAINER="${2:-}"; shift 2 ;;
     --full-calibration) FULL_CALIBRATION=1; shift ;;
@@ -104,29 +118,77 @@ cd "$REPO_ROOT"
 # Canonical engine classification (club-3090#1282) — single source of truth.
 # shellcheck source=lib/engine-kind.sh
 source "$REPO_ROOT/scripts/lib/engine-kind.sh"
+# llamacpp_spec_args / llamacpp_draft_rate: the llama.cpp drafter, as verify-full's step 9 reads it
+source "$REPO_ROOT/scripts/lib/llamacpp-spec.sh"
 # shellcheck source=lib/club-containers.sh
 source "$REPO_ROOT/scripts/lib/club-containers.sh"
+source "$REPO_ROOT/scripts/lib/gpu-select.sh"
 source "$REPO_ROOT/scripts/lib/report_calib.sh"
+# strata_maya_log_path: Project Maya's engine log, which is not where Strata's is (#1706, #1752)
+source "$REPO_ROOT/scripts/lib/strata-log.sh"
+# qengine_*: QEngine's runtime lines and boot block, the reader health.sh shares (#2103)
+# shellcheck source=lib/qengine-log.sh
+source "$REPO_ROOT/scripts/lib/qengine-log.sh"
+# shellcheck source=lib/results-dir.sh
+source "$REPO_ROOT/scripts/lib/results-dir.sh"
 # shellcheck source=lib/p2p-state.sh
 source "$REPO_ROOT/scripts/lib/p2p-state.sh"
 
-# Pick up a saved MODEL_DIR (and other config) from the repo .env — same as
-# launch.sh / switch.sh, and what setup.sh writes there. An explicit exported
-# MODEL_DIR still wins. This makes the Disk section report the user's real
-# models path instead of falling back to the hardcoded mount below.
-if [[ -z "${MODEL_DIR:-}" && -f "${REPO_ROOT}/.env" ]]; then
-  # shellcheck disable=SC1091
-  source "${REPO_ROOT}/.env"
+# Pick up a saved MODEL_DIR (and other settings) through the ONE loader, as
+# launch.sh / switch.sh do (club-3090#1466): your club-3090 config, then the repo
+# .env. An exported value still wins. This makes the Disk section report the
+# user's real models path instead of falling back to the hardcoded mount below.
+# shellcheck source=lib/club-config.sh
+source "${REPO_ROOT}/scripts/lib/club-config.sh"
+# The "Settings" section (#1466) is taken HERE, before club_config_load exports
+# every saved setting into this shell: after that, every key would read as coming
+# from "shell". It is printed further down, through redact(). The loader hides
+# every secret value itself, whatever --no-redact says.
+if SETTINGS_SECTION="$(python3 "${REPO_ROOT}/scripts/lib/club_config.py" settings-report --root "${REPO_ROOT}" 2>&1)"; then
+  :
+else
+  SETTINGS_SECTION="- _Settings could not be read: $(tail -n 1 <<<"$SETTINGS_SECTION")_"
 fi
+club_config_load "${REPO_ROOT}"
 
 HOST_SHORT="$(hostname -s 2>/dev/null || echo unknown)"
 USER_NAME="${USER:-$(whoami 2>/dev/null || echo unknown)}"
+# This machine's own addresses, masked by redact() whatever range they are in (a public one
+# included): the saved LANIP (the address setup-ai-studio.sh shows in its URLs, printed in the
+# Settings section) and every IPv4 `hostname -I` lists. Private ranges are masked by pattern too.
+REDACT_IPS="$( { printf '%s\n' "${LANIP:-}"; hostname -I 2>/dev/null | tr ' ' '\n'; } \
+  | command grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | command grep -v -E '^(127\.|0\.0\.0\.0$)' | sort -u | tr '\n' ' ')"
+
+# strip_ansi — drop terminal escape sequences (colour, cursor, charset, OSC titles).
+# The report is Markdown for a file or an issue, but the tools it embeds (verify-*,
+# soak, bench, `nvidia-smi topo`, coloured container logs) colour their output even
+# when piped, so pasted reports carried 37-39 raw sequences each and read as
+# "[32m✓[0m" (#1427). redact() runs it on every embedded block, redacted or not.
+# ⚠️ LC_ALL=C: under a UTF-8 locale GNU sed reads [@-~] in collation order and it no
+# longer contains "m", so not one colour code matched. Bytewise is safe here: every
+# pattern is ASCII, and multibyte characters (✓ — ×) pass through untouched.
+strip_ansi() {
+  LC_ALL=C sed -E -e 's|\x1b\[[0-9;?]*[ -/]*[@-~]||g' -e 's|\x1b\][^\x07]*\x07||g' -e 's|\x1b[()][A-Za-z0-9]||g'
+}
+
+# redact_ips — mask LAN and private IPv4 addresses: this machine's own (REDACT_IPS), then any
+# address in 10/8, 172.16/12, 192.168/16 or 100.64/10 (Tailscale / CGNAT). Loopback, 0.0.0.0 and
+# dotted version strings (0.1.44.1, v10.0.0.1) are left alone: an address must not touch a
+# letter, digit, underscore or dot on either side.
+redact_ips() {
+  local ip expr=() private
+  private='s/(^|[^0-9A-Za-z_.])(10(\.[0-9]{1,3}){3}|192\.168(\.[0-9]{1,3}){2}|172\.(1[6-9]|2[0-9]|3[01])(\.[0-9]{1,3}){2}|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])(\.[0-9]{1,3}){2})([^0-9A-Za-z_.]|$)/\1<LAN_IP>\9/g'
+  for ip in ${REDACT_IPS:-}; do expr+=(-e "s/(^|[^0-9A-Za-z_.])${ip//./\\.}([^0-9A-Za-z_.]|\$)/\1<LAN_IP>\2/g"); done
+  # each expression twice: a match consumes the character after it, so the next address in
+  # "10.0.0.1,10.0.0.2" has no boundary left in the same pass
+  LC_ALL=C sed -E "${expr[@]}" "${expr[@]}" -e "$private" -e "$private"
+}
 
 redact() {
   if [[ $REDACT -eq 1 ]]; then
     # Mask the literal MODEL_DIR value first (if exported) so an arbitrary models
     # path — /data/..., /srv/... — is caught before the prefix rules below.
-    { if [[ -n "${MODEL_DIR:-}" ]]; then sed -e "s|${MODEL_DIR}|<MODEL_DIR>|g"; else cat; fi; } | sed \
+    { if [[ -n "${MODEL_DIR:-}" ]]; then sed -e "s|${MODEL_DIR}|<MODEL_DIR>|g"; else cat; fi; } | strip_ansi | redact_ips | sed \
       -e "s|/home/${USER_NAME}|~|g" \
       -e "s|/root|~|g" \
       -e "s|${HOST_SHORT}|<HOST>|g" \
@@ -134,12 +196,13 @@ redact() {
       -e 's|HF_TOKEN=[^ "]*|HF_TOKEN=<REDACTED>|g' \
       -e 's|HUGGING_FACE_HUB_TOKEN=[^ "]*|HUGGING_FACE_HUB_TOKEN=<REDACTED>|g' \
       -e 's|api_key=[^ "]*|api_key=<REDACTED>|gi' \
+      -e 's|API key  *[^ ]*|API key <REDACTED>|g' \
       -e 's|hf_[A-Za-z0-9]\{30,\}|hf_<REDACTED>|g' \
       -e 's|/opt/ai|<STACK_ROOT>|g' \
       -e 's|/mnt/[a-z]/Users/[^ /]*|/mnt/<DRIVE>/Users/<REDACTED>|g' \
       -e 's|/mnt/models|<MODELS>|g'
   else
-    cat
+    strip_ansi
   fi
 }
 
@@ -154,6 +217,55 @@ details() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# The ONE container this bundle describes (#1590). Three sections used to pick their own — the
+# per-card VRAM attribution, the KV-math calibration and "Active container" — and none looked at
+# URL / ENDPOINT, while resolve_stage_endpoint() did. So a bundle for URL=<another machine>, or
+# for the second of two local engines, put one server's endpoint next to another's logs, image
+# and boot config. The rule is the one preflight's autodetect, soak and concurrency-probe follow:
+#   - an explicit CONTAINER= wins (CONTAINER=none: a host engine build);
+#   - URL / ENDPOINT set → the container publishing it on this host (club_container_for_url),
+#     else none: a remote server or a host process, nothing local to introspect;
+#   - neither → the stack default if it is up, then any container the registry knows.
+# Resolved here, at the top level, because the sections that read it run in `{ …; } | redact`
+# subshells, where an assignment would not survive.
+REPORT_CONTAINER_FROM_URL=0
+if [[ -z "$CONTAINER" ]] && have docker && docker info >/dev/null 2>&1; then
+  if [[ -n "${URL:-${ENDPOINT:-}}" ]]; then
+    CONTAINER="$(club_container_for_url "${URL:-${ENDPOINT:-}}")"
+    if [[ -z "$CONTAINER" ]]; then CONTAINER="none"; REPORT_CONTAINER_FROM_URL=1; fi
+  else
+    # Prefer the stack default if it happens to be up, then ANY container the
+    # registry knows. The ladder used to be five hardcoded prefixes, which meant a
+    # rig serving exl3 (tabbyapi-*) or SGLang reported "no engine container" over a
+    # healthy server — silently, since "not found" reads the same as "not there".
+    CONTAINER=$(docker ps --format '{{.Names}}' --filter 'name=vllm-qwen36' 2>/dev/null | head -1)
+    [[ -z "$CONTAINER" ]] && CONTAINER=$(club_running_container)
+  fi
+fi
+
+# A host engine (CONTAINER=none) has no container or image to name its family, so the sections below
+# read "unknown": the KV-math section ran vLLM's calibration table, and a host-run Strata or Project
+# Maya read as llama.cpp (#1915). Ask the endpoint once, here at the top level for the same reason as
+# above: /v1/models owned_by, then /props build_info (Strata and Maya send no owned_by). The decision is
+# scripts/lib/engine-kind.sh's. An ENGINE_KIND given by hand still wins.
+# report_endpoint_kind <base URL> — the engine family the endpoint names (vllm | … | unknown).
+report_endpoint_kind() {
+  local ep="${1%/}" k
+  ep="${ep%/v1}"
+  k="$(engine_kind_from_owned_by "$(curl -sf -m 5 "$ep/v1/models" 2>/dev/null \
+    | python3 -c "import sys,json; print(((json.load(sys.stdin).get('data') or [{}])[0] or {}).get('owned_by','') or '')" 2>/dev/null)")"
+  if [[ "$k" == unknown ]]; then
+    k="$(engine_kind_from_build_info "$(curl -sf -m 5 "$ep/props" 2>/dev/null \
+      | python3 -c "import sys,json; print(json.load(sys.stdin).get('build_info','') or '')" 2>/dev/null)")"
+  fi
+  echo "$k"
+}
+if [[ "${CONTAINER:-}" == none && -z "${ENGINE_KIND:-}" && -n "${URL:-${ENDPOINT:-}}" ]] && have curl; then
+  _ep_kind="$(report_endpoint_kind "${URL:-${ENDPOINT:-}}")"
+  if [[ "$_ep_kind" != unknown ]]; then ENGINE_KIND="$_ep_kind"; fi
+  unset _ep_kind
+fi
 
 # gpu_power_caps — one "idx|limit_w|default_w|percent" row per GPU whose power
 # limit is BELOW its factory default. Empty output when nothing is capped.
@@ -307,62 +419,19 @@ section "System"
 # This rig read 3200 MT/s both before and after a DIMM went missing, while real
 # STREAM Triad fell ~100 -> 59.9 GB/s (2026-08-07). The spec number is exactly
 # the one that cannot detect the problem; the measured one is the only witness.
-# Our own learnings already say "the bandwidth number must be MEASURED, not spec"
-# — this implements it.
 #
-# Cheap and honest: ~1.5 GB, a few hundred ms, skipped when RAM is tight or no
-# compiler exists, and it SAYS SO rather than omitting the line (a missing row
-# reads as "nothing to report"). Disable with REPORT_NO_BANDWIDTH=1.
+# The probe (scripts/lib/membw_probe.c, driven by scripts/lib/membw.sh) is built to
+# read the same on any rig: non-temporal stores on x86, one pinned thread per
+# physical core, a 1/4 - 1/2 - all-cores sweep, arrays >= 4x L3. The first probe here
+# read ~90 GB/s on an 8-channel EPYC that does ~160. With the DIMMs' channels and
+# speed from dmidecode ($1) it also prints the rated peak and the percentage.
+# A few seconds; skipped with a reason when no compiler or too little free memory
+# (a missing row reads as "nothing to report"). Disable with REPORT_NO_BANDWIDTH=1.
 _report_mem_bandwidth() {
   [[ "${REPORT_NO_BANDWIDTH:-0}" == "1" ]] && return 0
-  local cc=""
-  for c in cc gcc clang; do command -v "$c" >/dev/null 2>&1 && { cc="$c"; break; }; done
-  if [[ -z "$cc" ]]; then
-    echo "- **Memory bandwidth:** not measured (no C compiler) — install \`gcc\` for a STREAM Triad figure"
-    return 0
-  fi
-  local free_mb; free_mb=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
-  if [[ -n "$free_mb" && "$free_mb" -lt 4096 ]]; then
-    echo "- **Memory bandwidth:** not measured (only ${free_mb} MiB available; probe needs ~1.5 GB)"
-    return 0
-  fi
-  local d; d="$(mktemp -d 2>/dev/null)" || return 0
-  cat > "$d/t.c" <<'CEOF'
-#include <stdio.h>
-#include <stdlib.h>
-#include <pthread.h>
-#include <time.h>
-#define N (64L*1024*1024)          /* 3 x 512 MiB */
-static double *a,*b,*c; static int NT;
-static void *w(void *p){ long id=(long)p, lo=N*id/NT, hi=N*(id+1)/NT;
-  for(long i=lo;i<hi;i++) c[i]=a[i]+3.0*b[i]; return 0; }
-int main(int argc,char**argv){
-  NT=atoi(argv[1]); if(NT<1)NT=1;
-  a=malloc(N*8); b=malloc(N*8); c=malloc(N*8);
-  if(!a||!b||!c){ printf("0\n"); return 1; }
-  for(long i=0;i<N;i++){a[i]=1.0;b[i]=2.0;c[i]=0.0;}
-  double best=0; pthread_t th[512];
-  for(int r=0;r<3;r++){
-    struct timespec s,e; clock_gettime(CLOCK_MONOTONIC,&s);
-    for(long i=0;i<NT;i++) pthread_create(&th[i],0,w,(void*)i);
-    for(long i=0;i<NT;i++) pthread_join(th[i],0);
-    clock_gettime(CLOCK_MONOTONIC,&e);
-    double dt=(e.tv_sec-s.tv_sec)+(e.tv_nsec-s.tv_nsec)/1e9;
-    double gbs=(3.0*N*8)/dt/1e9; if(gbs>best) best=gbs;
-  }
-  printf("%.1f\n",best); return 0;
-}
-CEOF
-  local gbs=""
-  if "$cc" -O2 -o "$d/t" "$d/t.c" -lpthread >/dev/null 2>&1; then
-    gbs="$("$d/t" "$(nproc 2>/dev/null || echo 4)" 2>/dev/null)"
-  fi
-  rm -rf "$d"
-  if [[ -n "$gbs" && "$gbs" != "0" ]]; then
-    echo "- **Memory bandwidth (measured):** ${gbs} GB/s STREAM Triad — *this*, not the rated MT/s above, is what sets CPU-offload decode throughput"
-  else
-    echo "- **Memory bandwidth:** probe failed to build/run — rated speed above is NOT a substitute"
-  fi
+  # shellcheck source=lib/membw.sh
+  source "${REPO_ROOT}/scripts/lib/membw.sh"
+  club_membw_lines "${1:-}"
 }
 
 # ---------------------------------------------------------------------------
@@ -466,7 +535,7 @@ section "CPU + RAM"
         if (nfull < nch)
           print "  - ⚠️ _An unpopulated channel forces a coarser interleave. Measured on this stack: losing ONE of eight channels cost ~**30% of bandwidth** (~100 → 69.8 GB/s idle; 59.9 under load) — 2.4× worse than the 12.5% a naive share implies._"
       }'
-    _report_mem_bandwidth
+    _report_mem_bandwidth "$_dmi"
   elif have dmidecode; then
     echo "- **Memory config:** not collected (needs root) — run \`sudo dmidecode -t memory\` for DIMM count / size / configured speed"
     _report_mem_bandwidth
@@ -637,7 +706,10 @@ else
   } | redact
 
   subsection "NVLink"
-  if nvidia-smi nvlink --status -i 0 2>/dev/null | command grep -qE 'Link [0-9]+:'; then
+  # Captured, then matched: piped into grep -q under this script's pipefail,
+  # nvidia-smi can SIGPIPE and a present bridge reads as absent (#1574).
+  _nvl_status="$(nvidia-smi nvlink --status -i 0 2>/dev/null)" || true
+  if command grep -qE 'Link [0-9]+:' <<<"$_nvl_status"; then
     nvidia-smi nvlink --status 2>&1 | redact | details "NVLink link status"
   else
     echo "_No NVLink detected (PCIe-only)_"
@@ -775,25 +847,13 @@ section "Display / desktop state"
   fi
 
   if have nvidia-smi; then
-    # Check if a club-3090 container is running (lightweight — full detection is later)
+    # The bundle's container (resolved once, near the top — #1590). `none` passes as empty:
+    # `docker inspect none` succeeds on any Docker host — it is the built-in network (#1067).
     # NB: top-level (not in a function) — plain assignment, not `local`.
-    our_container=""
-    if have docker && docker info >/dev/null 2>&1; then
-      our_container=$(club_running_container)
-    fi
-    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits 2>/dev/null \
-      | while IFS=, read -r idx used; do
-          idx="${idx# }"; used="${used# }"
-          if [[ "$used" =~ ^[0-9]+$ ]] && [[ "$used" -gt 100 ]]; then
-            if [[ -n "$our_container" ]]; then
-              echo "- **GPU $idx idle VRAM:** ${used} MiB (held by running \`${our_container}\`)"
-            else
-              echo "- **GPU $idx idle VRAM:** ${used} MiB ⚠ something is using this GPU (display, browser, container)"
-            fi
-          else
-            echo "- **GPU $idx idle VRAM:** ${used} MiB ✓"
-          fi
-        done
+    our_container="$CONTAINER"
+    [[ "$our_container" == "none" ]] && our_container=""
+    # Per card, not per container (#1537): see gpu_vram_report_lines.
+    gpu_vram_report_lines "$our_container"
   fi
 } | redact
 
@@ -837,7 +897,9 @@ section "Container runtime"
 
 section "Stack version"
 {
-  if [[ -d .git ]]; then
+  # -e, not -d: in a git worktree (or a submodule) .git is a FILE pointing at the real git
+  # dir, and a report run from a worktree said "not a git repo".
+  if [[ -e .git ]]; then
     # Prefer `git describe` for a human-readable version (e.g. v0.6.2-3-ge299e70,
     # "3 commits past v0.6.2 at SHA e299e70"). Falls back to raw SHA if no tags
     # are reachable (shallow clone, fresh repo).
@@ -874,6 +936,17 @@ section "Stack version"
 } | redact
 
 # ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+# Every configured setting, its effective value and where it comes from — the
+# same view as `bash scripts/settings.sh show` (#1466). Taken at the top, before
+# club_config_load; secret values were already hidden by the loader, and redact()
+# scrubs paths, host and user here exactly as in every other section.
+
+section "Settings"
+printf '%s\n' "$SETTINGS_SECTION" | redact
+
+# ---------------------------------------------------------------------------
 # Profile state
 # ---------------------------------------------------------------------------
 
@@ -891,13 +964,11 @@ fi
 # verdict line + any FAIL rows here so a triage reply can immediately see
 # whether to trust kv-calc projections for this user's config.
 
-# Engine + model detection for kv-calc scoping (#168). Resolve the active
-# container (explicit --container wins; else first running club-3090 container),
-# then map it to a kv-calc engine family + model id via scripts/lib/report_calib.sh.
+# Engine + model detection for kv-calc scoping (#168). The bundle's container (resolved
+# once, near the top — #1590), mapped to a kv-calc engine family + model id via
+# scripts/lib/report_calib.sh. `none` (host engine, or nothing local serves the URL) is empty.
 _calib_container="${CONTAINER:-}"
-if [[ -z "$_calib_container" ]] && have docker && docker info >/dev/null 2>&1; then
-  _calib_container=$(club_running_container)
-fi
+[[ "$_calib_container" == "none" ]] && _calib_container=""
 CALIB_ENGINE_KIND="${ENGINE_KIND:-$(calib_engine_for_container "$_calib_container")}"
 CALIB_MODEL_ID="$(calib_model_for_container "$_calib_container")"
 
@@ -906,6 +977,8 @@ if have python3 && [[ -f tools/kv-calc.py ]]; then
   # kv-calc is vLLM-memory-model-coupled; skip on the ggml engines (llama.cpp + ik_llama).
   if [[ "$CALIB_ENGINE_KIND" == "llamacpp" ]]; then
     echo "- _kv-calc calibration is vLLM-specific — skipped on the llama.cpp / ik_llama engine (ggml uses a different allocator)._"
+  elif [[ "$CALIB_ENGINE_KIND" == "strata" ]]; then
+    echo "- _kv-calc calibration is vLLM-specific — skipped on Strata and Project Maya (they size their own KV cache)._"
   elif ! python3 -c 'import yaml' 2>/dev/null; then
     # Item 1: graceful-degrade when PyYAML is missing
     echo "- _kv-calc calibration skipped — PyYAML not installed (\`pip install pyyaml\`)._"
@@ -924,7 +997,7 @@ if have python3 && [[ -f tools/kv-calc.py ]]; then
     # this model's verdict then -- that is a clean-looking result for a model
     # nothing was checked against. Reported by foureight84.
     calib_no_section=0
-    if echo "$calib_output" | command grep -q "__CALIB_NO_SECTION__"; then
+    if command grep -q "__CALIB_NO_SECTION__" <<<"$calib_output"; then
       calib_no_section=1
       calib_output=$(echo "$calib_output" | command grep -v "__CALIB_NO_SECTION__")
     fi
@@ -968,7 +1041,7 @@ section "Quality tooling (benchlocal-cli + sandboxes)"
 {
   bl_bin=$(command -v benchlocal-cli 2>/dev/null || true)
   if [[ -z "$bl_bin" ]]; then
-    echo "- **benchlocal-cli:** not installed (quality-test.sh needs it — \`pip install git+https://github.com/noonghunna/benchlocal-cli.git\`)"
+    echo "- **benchlocal-cli:** not installed (quality-test.sh needs it — \`pip install git+https://github.com/noonghunna/benchlocal-cli.git\`, Python 3.11+)"
   else
     bl_mtime=$(stat -c %Y "$bl_bin" 2>/dev/null || echo 0)
     bl_when=$([[ "$bl_mtime" -gt 0 ]] && date -d "@${bl_mtime}" +%F 2>/dev/null || echo "unknown")
@@ -1038,45 +1111,43 @@ PYEOF
 # ---------------------------------------------------------------------------
 
 section "Active container"
-# Engine-agnostic auto-detection: try vllm-* first (most common on this stack),
-# fall back to llama-cpp-* (the alternate engine we ship). User can override
-# with CONTAINER=... env var for non-standard naming (microk8s deployments,
-# host engine builds via CONTAINER=none, etc.).
-if [[ -z "$CONTAINER" ]] && have docker && docker info >/dev/null 2>&1; then
-  # Prefer the stack default if it happens to be up, then ANY container the
-  # registry knows. The ladder used to be five hardcoded prefixes, which meant a
-  # rig serving exl3 (tabbyapi-*) or SGLang reported "no engine container" over a
-  # healthy server — silently, since "not found" reads the same as "not there".
-  CONTAINER=$(docker ps --format '{{.Names}}' --filter 'name=vllm-qwen36' 2>/dev/null | head -1)
-  [[ -z "$CONTAINER" ]] && CONTAINER=$(club_running_container)
-fi
+# CONTAINER was resolved once near the top (#1590): explicit CONTAINER= (non-standard naming,
+# microk8s deployments, host engine builds via CONTAINER=none) wins; with URL / ENDPOINT it is
+# the container publishing that endpoint here; otherwise the stack default, then any of ours.
 
 # Engine class — drives which probes run inside the container body. Inferred
 # from container name; user can override with ENGINE_KIND=<engine-family> env var.
 case "${ENGINE_KIND:-}" in
-  vllm|llamacpp|sglang|exllamav3|unknown) ;;  # respect user override (sglang: club-3090#1261)
+  vllm|llamacpp|sglang|exllamav3|strata|qengine|unknown) ;;  # respect user override (sglang: club-3090#1261)
   *)
     # Prefix arms live in scripts/lib/engine-kind.sh (club-3090#1282).
     ENGINE_KIND="$(engine_kind_from_container "$CONTAINER")"
     if [[ "$ENGINE_KIND" == "unknown" ]]; then
-      # club3090-* and any other non-conventional name: fall back to the image.
-      container_image=$(docker ps --filter "name=$CONTAINER" --format '{{.Image}}' 2>/dev/null | head -1)
+      # club3090-* and any other non-conventional name: fall back to the image. Config.Image is the
+      # reference the container was started from; `docker ps` shows a digest-pinned one (every
+      # third-party engine here) as its short image id, which names no engine.
+      container_image=$(docker inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || true)
       ENGINE_KIND="$(engine_kind_from_image "$container_image")"
     fi ;;
 esac
 
-if [[ "$CONTAINER" == "none" ]]; then
+if [[ "$CONTAINER" == "none" && "$REPORT_CONTAINER_FROM_URL" == "1" ]]; then
+  echo "_No local container serves the endpoint (CONTAINER=none) — a remote server or a host process; container-scoped probes skipped._"
+  if [[ "${ENGINE_KIND:-unknown}" != unknown ]]; then echo "- **Engine (from the endpoint):** \`${ENGINE_KIND}\`"; fi
+elif [[ "$CONTAINER" == "none" ]]; then
   # Host engine build: no container to introspect. Docker ships a built-in
   # network object named "none", so `docker inspect none` succeeds (exit 0) on
   # any Docker host (club-3090#1067) — guard it so the body can't inspect a phantom.
   echo "_Host engine build (CONTAINER=none) — no container to introspect; container-scoped probes skipped._"
+  if [[ "${ENGINE_KIND:-unknown}" != unknown ]]; then echo "- **Engine (from the endpoint):** \`${ENGINE_KIND}\`"; fi
 elif [[ -z "$CONTAINER" ]]; then
   echo "_No vLLM, llama.cpp, or estate container running. Start one with \`bash scripts/launch.sh\` and re-run for the full report._"
 else
   {
     status=$(docker ps --filter "name=$CONTAINER" --format '{{.Status}}' 2>/dev/null | head -1)
     ports=$(docker ps --filter "name=$CONTAINER" --format '{{.Ports}}' 2>/dev/null | head -1)
-    image=$(docker ps --filter "name=$CONTAINER" --format '{{.Image}}' 2>/dev/null | head -1)
+    # The reference it was started from (docker ps shows a digest-pinned one as its short id)
+    image=$(docker inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || true)
     # Digest + OCI labels (load-bearing when tag is rolling, e.g. llama.cpp
     # `:server-cuda`). Without these, a bug report can't reproduce the bytes.
     image_digest=$(docker inspect "$CONTAINER" --format '{{.Image}}' 2>/dev/null | head -1)
@@ -1085,6 +1156,19 @@ else
     image_source=$(docker inspect "$CONTAINER" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' 2>/dev/null)
     echo "- **Name:** \`$CONTAINER\`"
     echo "- **Engine:** \`${ENGINE_KIND}\`"
+    # #1542: on exl3 CPU-MoE, whether the experts sit on 2 MiB pages is ~19% of decode, and the
+    # THP lines under "CPU + RAM" can't tell (system AnonHugePages is the parent's heap; the
+    # default arena is anonymous, not Shmem). Read the arena's own workers instead.
+    if [[ "$ENGINE_KIND" == "exllamav3" ]]; then
+      # shellcheck source=lib/exl3-arena.sh
+      . "${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}/lib/exl3-arena.sh" 2>/dev/null || true
+      if declare -F exl3_arena_state >/dev/null 2>&1; then
+        _arena="$(exl3_arena_state "$CONTAINER" || true)"
+        if [[ -n "$_arena" && "$_arena" != *verdict=none* ]]; then
+          echo "- **exl3 expert arena:** \`${_arena}\` — $(exl3_arena_explain "$_arena")"
+        fi
+      fi
+    fi
     echo "- **Status:** ${status:-unknown}"
     echo "- **Ports:** ${ports:-unknown}"
     echo "- **Image:** \`${image:-unknown}\`"
@@ -1128,8 +1212,29 @@ else
         echo
       fi
 
-      # llama.cpp doesn't have Genesis / vLLM SpecDecoding metrics. Skip
-      # those grep patterns. Capture warnings/errors only.
+      # Speculative decoding: the drafter on llama-server's command line and what it
+      # accepted since start (scripts/lib/llamacpp-spec.sh). llama.cpp has no vLLM
+      # SpecDecoding block; it prints a "draft acceptance = …" line per request.
+      spec_cfg="$(llamacpp_spec_args "$CONTAINER")"
+      spec_lines="$(docker logs "$CONTAINER" 2>&1 | command grep -E 'draft acceptance = ' || true)"
+      echo "**Speculative decoding:**"
+      if [[ -z "$spec_cfg" && -z "$spec_lines" ]]; then
+        echo "- no drafter on llama-server's command line"
+      else
+        echo "- drafter: \`${spec_cfg:-none found on the llama-server command line}\`"
+        if [[ -n "$spec_lines" ]]; then
+          read -r spec_rate spec_acc spec_gen spec_n <<<"$(printf '%s\n' "$spec_lines" | llamacpp_draft_rate)"
+          echo "- draft acceptance since start: ${spec_acc}/${spec_gen} (${spec_rate}) over ${spec_n} request(s). Last 3:"
+          echo '```'
+          printf '%s\n' "$spec_lines" | tail -3
+          echo '```'
+        else
+          echo "- no drafts since start (no requests yet, or the drafter is not drafting: verify-full step 9 tells which)"
+        fi
+      fi
+      echo
+
+      # Genesis is vLLM-only. Capture warnings/errors only.
       boot_errors=$(docker logs "$CONTAINER" 2>&1 | command grep -iE '^(warn|error|fatal|abort)|panic|core dumped' | tail -5)
       if [[ -n "$boot_errors" ]]; then
         echo "**Recent warnings/errors (last 5):**"
@@ -1142,26 +1247,69 @@ else
     subsection "Full boot log (first 200 lines)"
     docker logs "$CONTAINER" 2>&1 | head -200 | redact | details "First 200 lines of docker logs"
 
+  elif [[ "$ENGINE_KIND" == "strata" ]]; then
+    # ---- Strata probe set ----
+    # docker logs holds setup.py's output; the engine itself writes to a log file inside
+    # the container, and its live numbers are in GET /metrics (scripts/lib/strata_metrics.py).
+    subsection "Container engine state (Strata)"
+    {
+      # the endpoint: URL / ENDPOINT when given, else the host port mapped to Strata's 8080
+      _strata_url="${URL:-${ENDPOINT:-}}"
+      if [[ -z "$_strata_url" ]]; then
+        _strata_map="$(docker port "$CONTAINER" 8080/tcp 2>/dev/null | head -1 || true)"
+        _strata_url="http://localhost:${_strata_map##*:}"
+      fi
+      echo '```'
+      # Project Maya (strata-maya) counts its drafts only in its engine log: the reader needs the container
+      python3 "${REPO_ROOT}/scripts/lib/strata_metrics.py" recent "${_strata_url%/}" --container "$CONTAINER" 2>&1 || true
+      echo '```'
+    } | redact
+    subsection "Setup log (docker logs, first 200 lines)"
+    docker logs "$CONTAINER" 2>&1 | head -200 | redact | details "First 200 lines of docker logs"
+    subsection "Engine log (last 200 lines)"
+    _maya_log="$(strata_maya_log_path "$CONTAINER")"
+    if [[ -n "$_maya_log" ]]; then
+      { echo "(${_maya_log})"; docker exec "$CONTAINER" tail -200 "$_maya_log" 2>&1; } | redact | details "Last 200 lines of the engine log inside the container"
+    else
+      docker exec "$CONTAINER" sh -c 'tail -200 /data/state/strata/launch/*.engine.log /opt/strata/strata-*.log 2>/dev/null' 2>&1 | redact | details "Last 200 lines of the engine log inside the container"
+    fi
+
   else
-  # ---- vLLM probe set (default for engine=vllm or unknown) ----
+  # ---- vLLM probe set (engine=vllm, sglang, qengine or unknown) ----
+  # QEngine runs it for the interconnect line below and adds its own blocks at the end (#2103); its
+  # vLLM- and SGLang-specific greps find nothing in a QEngine log and print nothing.
   subsection "Container Python / CUDA versions"
   {
     # vLLM version + Torch CUDA build vs host driver mismatch is one of the
     # rare failure modes that image SHA pinning doesn't catch. Quick docker
     # exec to surface what the container actually sees.
-    py_versions=$(docker exec "$CONTAINER" python3 -c \
-      'import torch, sys; print(f"torch={torch.__version__} torch_cuda_build={torch.version.cuda} cudnn={torch.backends.cudnn.version()}")' \
-      2>&1)
-    if [[ -n "$py_versions" ]] && [[ "$py_versions" != *"Error"* ]] && [[ "$py_versions" != *"error"* ]]; then
+    # The interpreter is the SERVING process's own (its command line's first word, when that is a
+    # python): an image can keep its engine in a venv that isn't on PATH (HyperQwen:
+    # /app/venv/bin/python3), and a python3 on PATH can be one without the engine's packages.
+    # python3 / python on PATH are the fallback. Success is the exit code, not the text: "exec:
+    # python3: executable file not found" carries no "error" and used to print as a version.
+    py_bin=$(docker exec "$CONTAINER" sh -c '
+      for c in /proc/[0-9]*/cmdline; do
+        a=$(tr "\0" "\n" < "$c" 2>/dev/null | head -1)
+        case "$a" in */python|*/python3|*/python3.[0-9]*) [ -x "$a" ] && { echo "$a"; exit 0; } ;; esac
+      done
+      for c in python3 python; do command -v "$c" 2>/dev/null && exit 0; done
+      exit 1' 2>/dev/null) || py_bin=""
+    py_bin="${py_bin%%$'\n'*}"
+    if [[ -z "$py_bin" ]]; then
+      echo "- **PyTorch:** (no Python interpreter found in the container)"
+    elif py_versions=$(docker exec "$CONTAINER" "$py_bin" -c \
+        'import torch, sys; print(f"torch={torch.__version__} torch_cuda_build={torch.version.cuda} cudnn={torch.backends.cudnn.version()}")' \
+        2>/dev/null) && [[ -n "$py_versions" ]]; then
       echo "- **PyTorch:** \`${py_versions}\`"
     else
-      echo "- **PyTorch:** (could not query — \`docker exec\` failed or torch not importable)"
+      echo "- **PyTorch:** (not importable by \`${py_bin}\`)"
     fi
 
-    vllm_ver=$(docker exec "$CONTAINER" python3 -c 'import vllm; print(vllm.__version__)' 2>&1)
-    if [[ -n "$vllm_ver" ]] && [[ "$vllm_ver" != *"Error"* ]] && [[ "$vllm_ver" != *"error"* ]]; then
+    if [[ -n "$py_bin" ]] && vllm_ver=$(docker exec "$CONTAINER" "$py_bin" -c 'import vllm; print(vllm.__version__)' 2>/dev/null) \
+       && [[ -n "$vllm_ver" ]]; then
       echo "- **vLLM:** \`${vllm_ver}\`"
-    else
+    elif [[ "${ENGINE_KIND:-}" == "vllm" ]]; then
       echo "- **vLLM:** (could not query)"
     fi
 
@@ -1193,9 +1341,14 @@ else
     _p2p_class_stream="$(docker logs "$CONTAINER" 2>&1 | p2p_engine_log_evidence || true)"
     nvlink_boot="$(printf '%s\n' "$_p2p_class_stream" | command grep -F '[nvlink]' | tail -8)"
     p2p_env="$(docker exec "$CONTAINER" env 2>/dev/null | command grep -E '^(NCCL_P2P|NVLINK_MODE|NCCL_CUMEM)=' | sort)"
-    engine_ar_runtime="$(printf '%s\n' "$_p2p_class_stream" | command grep -E 'Custom allreduce is disabled|CustomAllreduce is disabled|CustomAllReduceV2 is disabled|disable_custom_all_reduce=True|\[sglang\]|sglang is using nccl==|All Reduce config:' || true)"
+    engine_ar_runtime="$(printf '%s\n' "$_p2p_class_stream" | command grep -E 'Custom allreduce is disabled|CustomAllreduce is disabled|CustomAllReduceV2 is disabled|disable_custom_all_reduce=True|\[sglang\]|sglang is using nccl==|All Reduce config:|Setup Custom allreduce failed| cuda graph addresses|\[vllm\] AR group=' || true)"
     echo "**Interconnect / P2P engagement:**"
-    if [[ -n "$nvlink_boot" || -n "$p2p_env" || -n "$engine_ar_runtime" ]]; then
+    if [[ "$ENGINE_KIND" == "qengine" ]]; then
+      # QEngine runs its own collectives and links no NCCL, so none of the lines above exist in its
+      # log and the fallback below would call P2P undetermined while QEngine says what it chose.
+      # Read it with bench.sh's reader (#1862).
+      echo "QEngine runs its own collectives (no NCCL). Its log: $(docker logs "$CONTAINER" 2>&1 | p2p_qengine_transport)."
+    elif [[ -n "$nvlink_boot" || -n "$p2p_env" || -n "$engine_ar_runtime" ]]; then
       echo '```'
       [[ -n "$nvlink_boot" ]] && echo "$nvlink_boot"
       [[ -n "$engine_ar_runtime" ]] && { echo "# engine runtime:"; echo "$engine_ar_runtime"; }
@@ -1211,9 +1364,15 @@ else
     if [[ "$ENGINE_KIND" == "exllamav3" ]]; then
       echo
       echo "**Interconnect verdict:** ℹ driver P2P capability is reported above; ExLlamaV3 layer-split transport does not use NCCL/custom all-reduce, so the shared engagement verdict is not applicable."
+    elif [[ "$ENGINE_KIND" == "strata" ]]; then
+      echo
+      echo "**Interconnect verdict:** ℹ driver P2P capability is reported above; Strata and Project Maya copy activations between cards themselves (no NCCL/custom all-reduce), so the shared engagement verdict is not applicable."
+    elif [[ "$ENGINE_KIND" == "qengine" ]]; then
+      echo
+      echo "**Interconnect verdict:** ℹ driver P2P capability is reported above; QEngine runs its own collectives (no NCCL/custom all-reduce), so the shared engagement verdict is not applicable. Its own transport is the line above."
     else
       _p2p_verdict_line="$(p2p_verdict "$(p2p_gpu_count)" "$(p2p_host_capability)" \
-        "$(printf '%s\n%s' "$_p2p_class_stream" "$p2p_env" | p2p_classify_engagement)")"
+        "$(printf '%s\n%s' "$_p2p_class_stream" "$p2p_env" | p2p_classify_engagement)" "${ENGINE_KIND:-}")"
       [[ -n "$_p2p_verdict_line" ]] && { echo; echo "**Interconnect verdict:** ${_p2p_verdict_line}"; }
     fi
     # Kernel-module flavor — the WHY behind a P2P result on GeForce cards. A
@@ -1332,8 +1491,54 @@ else
     fi
   } | redact
 
+  if [[ "$ENGINE_KIND" == "qengine" ]]; then
+    # ---- QEngine (#2103): what it is doing now, from the last 200 log lines, read by
+    # lib/qengine-log.sh (health.sh's reader). Its boot facts (pool, host-RAM split, parallel mode,
+    # thinking budget) are under "Engine configuration (resolved)".
+    subsection "Container engine state (QEngine)"
+    {
+      _qe_logs="$(docker logs --tail 200 "$CONTAINER" 2>&1 || true)"
+      _qe_spec="$(printf '%s\n' "$_qe_logs" | qengine_spec_lines)"
+      if [[ -n "$_qe_spec" ]]; then
+        _qe_al="$(printf '%s\n' "$_qe_spec" | qengine_spec_al)"
+        _qe_split="$(printf '%s\n' "$_qe_spec" | qengine_spec_split)"
+        echo "- **Spec-decode (MTP + lookup):** mean acceptance length ${_qe_al} over the last $(printf '%s\n' "$_qe_spec" | wc -l | tr -d ' ') multi-step line(s)${_qe_split:+; latest split ${_qe_split}}"
+      else
+        echo "- **Spec-decode:** no acceptance line in the last 200 log lines (no request since boot, or drafting off)"
+      fi
+      _qe_ec="$(printf '%s\n' "$_qe_logs" | qengine_expert_cache)"
+      if [[ -n "$_qe_ec" ]]; then
+        echo "- **Expert cache:** ${_qe_ec}"
+      else
+        echo "- **Expert cache:** no hit-rate line in the last 200 log lines (the 27B has no expert cache)"
+      fi
+      _qe_chat="$(printf '%s\n' "$_qe_logs" | qengine_request_lines 3)"
+      if [[ -n "$_qe_chat" ]]; then
+        echo "- **Recent requests (last 3):**"
+        echo '```'
+        echo "$_qe_chat"
+        echo '```'
+      else
+        echo "- **Recent requests:** none in the last 200 log lines"
+      fi
+    } | redact
+
+    # A QEngine boot is 55-65 lines, so "the first 200" was mostly per-request lines: the bulk
+    # #2103's reporter had to trim to fit GitHub's issue size limit. The boot block stops at the
+    # graph warm-up; what came after is the runtime tail, without the per-request lines above.
+    subsection "Boot log (up to QEngine's graph warm-up)"
+    docker logs "$CONTAINER" 2>&1 | qengine_boot_block 200 | redact | details "Boot log, up to the graph warm-up line (at most 200 lines)"
+    subsection "Engine log since boot (last 40 lines, per-request and [stats] lines left out)"
+    _qe_tail="$(docker logs "$CONTAINER" 2>&1 | qengine_runtime_tail 40)"
+    if [[ -n "$_qe_tail" ]]; then
+      printf '%s\n' "$_qe_tail" | redact | details "Last 40 lines since boot, without the per-request and [stats] lines"
+    else
+      echo "_Nothing logged after the boot besides per-request lines (or the boot never reached its graph warm-up, and the boot log above holds everything)._"
+    fi
+  else
   subsection "Full boot log (first 200 lines)"
   docker logs "$CONTAINER" 2>&1 | head -200 | redact | details "First 200 lines of docker logs"
+  fi
   fi  # end of vLLM/llamacpp engine branch
 fi  # end of "if no container running"
 
@@ -1382,7 +1587,14 @@ fi
 # diagnostic data for boot-failure scenarios — without this, contributors hit
 # "no container running" and have to manually paste docker logs ad-hoc.
 # Engine-agnostic: matches both vllm-* and llama-cpp-* container patterns.
-
+#
+# Exit code 0 is NOT a failed boot, and used to be reported as one (#1525):
+# one-shot setup steps exit 0 by design once their job is done (the FA2 fp8-KV
+# kernel check is a `restart: "no"` service the engine waits on), and an engine
+# that was stopped exits 0 too. Those go in a short "exited cleanly" list,
+# without logs; every non-zero exit is reported exactly as before. A function
+# so scripts/tests/test-report-recent-exits.sh can run it against stub docker.
+report_recent_exits() {
 section "Recent failed boot attempts"
 if ! have docker; then
   echo "_docker not available — skipping._"
@@ -1399,7 +1611,8 @@ else
   if [[ -z "$exited_lines" ]]; then
     echo "_No recently-exited vLLM or llama.cpp containers found._"
   else
-    found_recent=0
+    found_recent=0 found_failed=0
+    local -a clean_exits=()
     while IFS=$'\t' read -r ex_name ex_image ex_status ex_id; do
       [[ -z "$ex_name" ]] && continue
       # Cutoff: last 24h. docker inspect gives ISO-8601 FinishedAt.
@@ -1424,6 +1637,19 @@ else
         relative_label="${hrs_ago}h ${rem_mins}min ago"
       fi
 
+      if [[ "$exit_code" == "0" ]]; then
+        local policy what
+        policy=$(docker inspect "$ex_id" --format '{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || echo "")
+        if [[ "$policy" == "no" ]]; then
+          what="one-shot setup step (\`restart: no\`), finished"
+        else
+          what="stopped${policy:+ (restart policy \`$policy\`)}"
+        fi
+        clean_exits+=("- \`$ex_name\` — exited $relative_label, code 0: $what")
+        continue
+      fi
+
+      found_failed=1
       subsection "\`$ex_name\` — exited $relative_label (code $exit_code)"
       {
         echo "- **Name:** \`$ex_name\`"
@@ -1438,9 +1664,17 @@ else
 
     if [[ "$found_recent" == "0" ]]; then
       echo "_Exited vLLM/llama.cpp containers exist but all >24h old — likely not relevant to current investigation._"
+    elif [[ "$found_failed" == "0" ]]; then
+      echo "_No failed boots in the last 24h._"
+    fi
+    if [[ ${#clean_exits[@]} -gt 0 ]]; then
+      subsection "Exited cleanly (code 0) — not boot failures"
+      printf '%s\n' "${clean_exits[@]}" | redact
     fi
   fi
 fi
+}
+report_recent_exits
 
 # ---------------------------------------------------------------------------
 # Stage gating + engine liveness (#830)
@@ -1493,8 +1727,9 @@ LAST_STAGE_RUN=""
 #
 # The advisory classifier reads the stage's own output rather than its exit
 # code, because verify-stress exits with the COUNT of failed checks and does not
-# distinguish the classes. `✗` is emitted only by fail(); the margin advisory
-# prints `⚠ VRAM margin thin at ceiling`. So: nonzero exit + no `✗` + a margin
+# distinguish the classes. `✗` marks a failed check only (fail(), and the
+# summary's `✗ failed:` lines); the margin advisory prints `⚠ VRAM margin thin at
+# ceiling`, and `⚠ advisory:` in the summary. So: nonzero exit + no `✗` + a margin
 # line == advisory-only. Read from the RAW output, before redaction.
 STAGE_ROWS=()
 STAGE_WORST=0         # 0 clean · 2 advisory · 1 hard
@@ -1514,6 +1749,16 @@ stage_record() {
   local key="$1" rc="$2" raw="${3:-}" verdict detail advisory=0 hard=0
   if [[ "$rc" -eq 0 ]]; then
     verdict="PASS"; detail="—"
+    # A check the stage could not run (verify-stress's `skipped (not run):` lines,
+    # #1826) is named here, so a PASS that left the ceiling ladder unrun says so.
+    # It doesn't change the verdict or the exit code: what ran, passed.
+    if [[ -n "$raw" && -f "$raw" ]]; then
+      local not_run
+      not_run="$(sed -E 's/\x1b\[[0-9;]*[mK]//g' "$raw" | command grep 'skipped (not run):' \
+        | sed -E 's/^.*skipped \(not run\):[[:space:]]*//' | head -3 | paste -sd';' - \
+        | sed -E 's/;/ · /g')" || true
+      [[ -z "$not_run" ]] || detail="did not run: ${not_run}"
+    fi
   else
     if [[ -n "$raw" && -f "$raw" ]]; then
       hard="$(command grep -c '✗' "$raw" 2>/dev/null || true)"
@@ -1557,6 +1802,7 @@ stage_label() {
     soak)    echo "soak-test.sh" ;;
     bench)   echo "bench.sh" ;;
     agentic) echo "bench-agentic.sh" ;;
+    kv_agentic) echo "kv-offload-agentic-probe.py" ;;
     *)       echo "$1" ;;
   esac
 }
@@ -1564,14 +1810,15 @@ stage_label() {
 # Resolve the engine endpoint the same way preflight.sh / soak-test.sh do: by
 # the container's ENGINE-INTERNAL port mapping (vLLM 8000 / llama.cpp 8080 /
 # sglang 30000 / TabbyAPI 5000), never a model-name allowlist. Mirrors, rather than sources,
-# preflight.sh — that file executes checks at source time.
+# preflight.sh — that file executes checks at source time. The port set is the shared
+# CLUB_ENGINE_PORTS_ANY (club-containers.sh), probed in its order.
 resolve_stage_endpoint() {
   if [[ -n "${URL:-}" ]]; then printf '%s\n' "${URL%/}"; return 0; fi
   if [[ -n "${ENDPOINT:-}" ]]; then printf '%s\n' "${ENDPOINT%/}"; return 0; fi
   have docker || return 0
   [[ -n "$CONTAINER" ]] || return 0
   local internal mapped port
-  for internal in 8000 8080 30000 5000; do   # 5000 = TabbyAPI (exllamav3), #1360
+  for internal in ${CLUB_ENGINE_PORTS_ANY//|/ }; do
     mapped="$(docker port "$CONTAINER" "${internal}/tcp" 2>/dev/null | head -1 || true)"
     if [[ -n "$mapped" ]]; then
       port="${mapped##*:}"
@@ -1664,7 +1911,9 @@ if [[ $DO_SOAK -eq 1 ]]; then
   if [[ ! -f scripts/soak-test.sh ]]; then
     echo "_scripts/soak-test.sh not found_"
   elif stage_guard soak; then
-    soak_run_dir="results/report-soak-$(date +%Y%m%d-%H%M%S)"
+    # Resolved here, not inside soak-test.sh, so the summary below is read from where it went: a
+    # results/ this account can't write falls back to the data dir (#2006).
+    soak_run_dir="$(club_results_dir "results/report-soak-$(date +%Y%m%d-%H%M%S)" "$REPO_ROOT")" || true
     SOAK_MODE=continuous SOAK_SESSIONS=5 SOAK_TURNS=5 SOAK_OUTPUT="$soak_run_dir" \
       SOAK_TIMEOUT_S="${SOAK_TIMEOUT_S:-1800}" \
       bash scripts/soak-test.sh 2>&1 | tee "${STAGE_RAW_DIR}/soak" | redact | details "soak-test stdout (5-session × 5-turn ramping conversation, ~25 min)"
@@ -1729,6 +1978,20 @@ if [[ $DO_AGENTIC -eq 1 ]]; then
   fi
 fi
 
+# KV-offload agentic probe (--kv-agentic, #1419) — the "real agent workload with the tier on":
+# several long agentic conversations switched between, evicted, then proven to come back warm
+# from the tier. The slug must be booted with KV_OFFLOAD_GB for this to mean anything; without
+# the tier on, expect FAIL — that IS the signal the tier is off.
+if [[ $DO_KV_AGENTIC -eq 1 ]]; then
+  section "kv-offload-agentic-probe output"
+  if [[ ! -f scripts/kv-offload-agentic-probe.py ]]; then
+    echo "_scripts/kv-offload-agentic-probe.py not found_"
+  elif stage_guard kv_agentic; then
+    python3 scripts/kv-offload-agentic-probe.py 2>&1 | tee "${STAGE_RAW_DIR}/kv_agentic" | redact | details "agentic KV offload probe (3 conversations x 15 turns, switched between, RAM mode; ~15 min on 2x 3090 dual-fast)"
+    stage_record kv_agentic "${PIPESTATUS[0]}" "${STAGE_RAW_DIR}/kv_agentic"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # AI Studio container logs (--studio) — opt-in: the ComfyUI / director / orchestrator
 # log tails that diagnose an image/video/audio GENERATION failure (e.g. a "ComfyUI
@@ -1741,12 +2004,13 @@ if [[ $DO_STUDIO -eq 1 ]]; then
   _studio_found=0
   # ComfyUI first (the generation engine — longest tail), then the studio sidecars.
   for c in comfyui studio-director studio-orchestrator studio-image-shim studio-tts studio-step-voice studio-gallery; do
-    if docker ps -a --format '{{.Names}}' 2>/dev/null | command grep -qx "$c"; then
+    if { _studio_names="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" \
+         && command grep -qx "$c" <<<"$_studio_names"; }; then
       _studio_found=1
       _tail=200; [[ "$c" == comfyui ]] && _tail=400
       _running=$(docker ps --filter "name=^${c}$" --format '{{.Status}}' 2>/dev/null | head -1)
-      # strip ANSI colour codes (ComfyUI logs are coloured) so the pasted block reads cleanly
-      docker logs --tail "$_tail" "$c" 2>&1 | sed -E 's/\x1b\[[0-9;]*[mK]//g' | redact \
+      # ComfyUI logs are coloured; redact() strips the codes (strip_ansi)
+      docker logs --tail "$_tail" "$c" 2>&1 | redact \
         | details "$c — ${_running:-not running} (last $_tail lines)"
     fi
   done
@@ -1820,7 +2084,34 @@ cat <<'EOF'
 
 ---
 
-_Generated by `bash scripts/report.sh`. Flags: `--verify` (verify-full), `--stress` (verify-stress 7/7 incl. Cliff 2 needles), `--soak` (SOAK_MODE=continuous, catches Cliff 2b), `--bench` (canonical TPS), `--agentic` (multi-turn TTFT/decode curve-shape, ~8 min estimate), `--studio` (AI Studio / ComfyUI container log tails — for generation bugs), `--full` (all five, ~43 min estimate). Use `--no-redact` to disable redaction (internal sharing only). Exit code: 0 all-clear · 2 advisory-only · 1 hard failure._
+_Generated by `bash scripts/report.sh`. Flags: `--verify` (verify-full), `--stress` (verify-stress, incl. the Cliff 2 needles), `--soak` (SOAK_MODE=continuous, catches Cliff 2b), `--bench` (canonical TPS), `--agentic` (multi-turn TTFT/decode curve-shape, ~8 min estimate), `--kv-agentic` (real agent workload for the KV offload tier — needs a slug booted with KV_OFFLOAD_GB, ~15 min estimate on 2x 3090 dual-fast, RAM mode), `--studio` (AI Studio / ComfyUI container log tails — for generation bugs), `--full` (all five, ~43 min estimate). Use `--no-redact` to disable redaction (internal sharing only). Exit code: 0 all-clear · 2 advisory-only · 1 hard failure._
 EOF
+
+# ---------------------------------------------------------------------------
+# Size notice (#2103) — on stderr, so it never lands in the saved report
+# ---------------------------------------------------------------------------
+# GitHub refuses an issue or comment over 65,536 characters, so a long paste gets cut to fit, by the
+# reporter or by the form. When stdout is a file (`> my-rig.md`) its length is known: warn when it is
+# over, and on a --full run say how long it is. When stdout is a terminal or a pipe, nothing can be
+# measured: say the rule on a --full run. REPORT_ISSUE_LIMIT exists for the test.
+REPORT_ISSUE_LIMIT="${REPORT_ISSUE_LIMIT:-65536}"
+_rep_commas() { printf '%s' "$1" | sed -E ':a;s/([0-9])([0-9]{3})($|,)/\1,\2\3/;ta'; }
+_rep_how="drag it into the comment box; GitHub takes .md and .txt files"
+_rep_out="$(readlink -f "/proc/$$/fd/1" 2>/dev/null || true)"
+if [[ -n "$_rep_out" && -f "$_rep_out" ]]; then
+  _rep_chars="$(wc -m < "$_rep_out" 2>/dev/null | tr -d ' ' || true)"
+  if [[ "${_rep_chars:-}" =~ ^[0-9]+$ ]]; then
+    if (( _rep_chars > REPORT_ISSUE_LIMIT )); then
+      printf '\n[report] ⚠ %s is %s characters, more than GitHub takes in one issue or comment (%s), so a paste of all of it gets cut. Attach the file to the issue (%s) and paste the parts you want to discuss.\n' \
+        "${_rep_out##*/}" "$(_rep_commas "$_rep_chars")" "$(_rep_commas "$REPORT_ISSUE_LIMIT")" "$_rep_how" >&2
+    elif [[ $DO_FULL -eq 1 ]]; then
+      printf "\n[report] %s is %s characters, within GitHub's %s-character limit for an issue or comment. Attach the file to the issue as well as pasting it (%s): if anything gets trimmed, the file still has it all.\n" \
+        "${_rep_out##*/}" "$(_rep_commas "$_rep_chars")" "$(_rep_commas "$REPORT_ISSUE_LIMIT")" "$_rep_how" >&2
+    fi
+  fi
+elif [[ $DO_FULL -eq 1 ]]; then
+  printf "\n[report] A --full report can run past GitHub's %s-character limit for an issue or comment, and a paste of it then gets cut. Save it with \`bash scripts/report.sh --full > my-rig.md\` and attach the file to the issue as well as pasting it (%s).\n" \
+    "$(_rep_commas "$REPORT_ISSUE_LIMIT")" "$_rep_how" >&2
+fi
 
 exit "$STAGE_WORST"

@@ -57,10 +57,10 @@
 # Env (advanced — flags above cover the common cases):
 #   CONTAINER              Running container. Default: the first vllm-/llama-cpp-/
 #                          ik-llama-/beellama-/sglang- container with an engine-port
-#                          mapping (8000/8080/30000) from `docker ps` — model-agnostic.
+#                          mapping (8000/8080/30000/5000) from `docker ps` — model-agnostic.
 #   ENDPOINT / URL         OpenAI endpoint. Default: mapped container port for
 #                          8000/tcp, falling back to http://localhost:8020.
-#   MODEL                  Served model. Default: first id from /v1/models.
+#   MODEL                  Served model. Default: the served model (scripts/lib/served-model.sh).
 #   SOAK_MODE              "fresh" (default) — each turn is an independent
 #                          conversation; tests raw VRAM accretion across
 #                          requests. "continuous" — each session is one
@@ -83,6 +83,10 @@
 #                          LABELS it, instead of printing decode_tps=0.0 (#809).
 #                          "auto" detects the signature and latches; "canvas"
 #                          forces it; "autoregressive" restores the old zeroing.
+#                          A reply whose output arrives in ONE chunk of several
+#                          (an engine that sends a tool call whole, QEngine) is
+#                          not a canvas: it takes the engine counter, else n/a,
+#                          and never latches (#1897).
 #   SOAK_ENGINE_COUNTER    auto (default) | off. "auto" reads the ENGINE's own
 #                          decode counter when one is reachable — vLLM/SGLang
 #                          `<engine>:time_per_output_token_seconds` on
@@ -135,6 +139,9 @@
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 set -euo pipefail
 
@@ -161,12 +168,12 @@ OPTIONS
 ENV (advanced — auto-detected by default)
   CONTAINER         Running container. Default: the first vllm-/llama-cpp-/
                     ik-llama-/beellama-/sglang- container with an engine-port
-                    mapping (8000/8080/30000) from docker ps — model-agnostic.
+                    mapping (8000/8080/30000/5000) from docker ps — model-agnostic.
                     Use CONTAINER=none for host-mode engines (e.g. llama.cpp
                     host build).
   ENDPOINT / URL    OpenAI endpoint. Default: mapped container port → fallback
                     http://localhost:8020.
-  MODEL             Served model. Default: first id from /v1/models.
+  MODEL             Served model. Default: the served model (scripts/lib/served-model.sh).
   SOAK_SESSIONS     Override session count.
   SOAK_TURNS        Override turn count.
   SOAK_MAX_GROWTH_MIB   VRAM-growth fail threshold. Default: 200.
@@ -293,7 +300,7 @@ fi
 
 auto_container() {
   # Detect a running inference container by its ENGINE-INTERNAL port mapping
-  # (vLLM 8000 / llama.cpp 8080 / sglang 30000), NOT a hardcoded model-name
+  # (vLLM 8000 / llama.cpp 8080 / sglang 30000 / TabbyAPI 5000), NOT a hardcoded model-name
   # allowlist — so ANY shipped compose is found regardless of model
   # (diffusiongemma-26b-a4b, gemma-4-26b-a4b, gemma-4-12b, a BYO container, …).
   # Re-syncs with the canonical preflight.sh::preflight_autodetect_endpoint, which
@@ -307,7 +314,9 @@ auto_container() {
   # was never the PREFERRED match — it was only ever picked up by the
   # take-the-first fallback below, i.e. by luck rather than by recognition.
   local lines name
-  lines=$(docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null \
+  # The image rides along: an 8080 / 5000 container counts only with evidence it
+  # is an engine (#1584 — SearXNG on 8088→8080 was "the inference container").
+  lines=$(docker ps --format '{{.Names}}|{{.Ports}}|{{.Image}}' 2>/dev/null \
     | club_engine_port_lines || true)
   [[ -z "$lines" ]] && return 0
   name=$(printf '%s\n' "$lines" \
@@ -321,7 +330,8 @@ endpoint_from_container() {
   local mapped port internal
   # vllm maps internal 8000, llama.cpp / ik_llama map 8080, sglang maps 30000,
   # TabbyAPI (exllamav3) maps 5000 (#1360). The container is already chosen here.
-  for internal in 8000 8080 30000 5000; do
+  # The set is the shared CLUB_ENGINE_PORTS_ANY (club-containers.sh), in its order.
+  for internal in ${CLUB_ENGINE_PORTS_ANY//|/ }; do
     mapped="$(docker port "$container" "${internal}/tcp" 2>/dev/null | head -1 || true)"
     if [[ -n "$mapped" ]]; then
       port="${mapped##*:}"
@@ -365,12 +375,24 @@ finish() {
 trap finish EXIT
 trap 'log "interrupted"; exit 2' INT TERM
 
+# #1584: an endpoint you named decides the container — the one publishing it on
+# this host, else host mode. auto_container (the first engine container) made a
+# soak against another machine scrape this container's logs and VRAM.
+_soak_url="${ENDPOINT:-${URL:-}}"
+if [[ "$HOST_MODE" == "0" && -z "${CONTAINER:-}" && -n "$_soak_url" ]]; then
+  CONTAINER="$(club_container_for_url "$_soak_url")"
+  if [[ -z "$CONTAINER" ]]; then
+    log "no running container publishes ${_soak_url} on an engine port here"
+    HOST_MODE=1
+  fi
+fi
+
 if [[ "$HOST_MODE" == "1" ]]; then
   log "host mode: CONTAINER=none — skipping docker checks (URL must be set or auto-detected)"
   CONTAINER="none"
 else
   CONTAINER="${CONTAINER:-$(auto_container)}"
-  [[ -n "$CONTAINER" ]] || die "no running club-3090 inference container found (looked for an engine-port mapping 8000/8080/30000 on a vllm-/llama-cpp-/ik-llama-/beellama-/sglang- container); set CONTAINER=... or CONTAINER=none for host engines"
+  [[ -n "$CONTAINER" ]] || die "no running club-3090 inference container found (looked for an engine-port mapping 8000/8080/30000/5000 on a recognised engine container (scripts/lib/club-containers.sh)); set CONTAINER=... or CONTAINER=none for host engines"
   docker inspect "$CONTAINER" >/dev/null 2>&1 || die "container '$CONTAINER' not found (use CONTAINER=none for host engine builds)"
   [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)" == "true" ]] \
     || die "container '$CONTAINER' is not running"
@@ -383,11 +405,26 @@ if [[ "$HOST_MODE" == "1" ]]; then
 else
   ENDPOINT="${ENDPOINT:-${URL:-$(endpoint_from_container "$CONTAINER")}}"
 fi
+# The engine's API key (Strata 0.2+), read back from the container (scripts/lib/engine-auth.sh):
+# the /v1/models probe below and the helper's requests need it. CONTAINER=none (host mode) is a
+# no-op; an ENGINE_API_KEY the caller set wins.
+# shellcheck source=lib/engine-auth.sh
+source "${REPO_ROOT}/scripts/lib/engine-auth.sh"
+club_engine_auth_enable "${CONTAINER:-}"
+# A checkout whose results/ this account can't write (another user's, or read-only) used to stop
+# here with "mkdir: cannot create directory" and no soak at all (#2006): fall back to the data dir.
+# shellcheck source=lib/results-dir.sh
+source "${REPO_ROOT}/scripts/lib/results-dir.sh"
+SOAK_OUTPUT="$(club_results_dir "$SOAK_OUTPUT" "$REPO_ROOT")" || true
 mkdir -p "$SOAK_OUTPUT"
 
 MODELS_JSON="${SOAK_OUTPUT}/models.json"
 curl -sf -m 10 "${ENDPOINT}/v1/models" -o "$MODELS_JSON" \
   || die "no response from ${ENDPOINT}/v1/models"
+# served-model.sh: TabbyAPI lists every model folder in /v1/models, so the first entry can be the wrong one (#1360)
+# shellcheck source=lib/served-model.sh
+source "${REPO_ROOT}/scripts/lib/served-model.sh"
+MODEL="${MODEL:-$(club_served_model_id "$ENDPOINT")}"
 MODEL="${MODEL:-$(python3 "$HELPER" model "$MODELS_JSON")}"
 
 # Which request field turns reasoning off is model-specific, and an unrecognised
@@ -415,7 +452,7 @@ RESPONSE_DIR="${SOAK_OUTPUT}/responses"
 STATE_DIR="${SOAK_OUTPUT}/states"
 mkdir -p "$REQUEST_DIR" "$RESPONSE_DIR" "$STATE_DIR"
 
-printf 'session_id,turn_id,t_ms,vram_mib,ttft_ms,decode_tps,completion_tokens,status,error,decode_basis,decode_source\n' > "$TURN_LOG"
+printf 'session_id,turn_id,t_ms,vram_mib,ttft_ms,decode_tps,completion_tokens,status,error,decode_basis,decode_source,whole_reply\n' > "$TURN_LOG"
 printf 'session_id,turn_id,gpu_index,memory_used_mib,utilization_gpu_pct\n' > "$GPU_LOG"
 
 capture_state "baseline"
@@ -428,6 +465,19 @@ python3 "$HELPER" baseline "$SOAK_OUTPUT" "$CONTAINER" "$ENDPOINT" "$MODEL" \
 # probe asks the endpoint/container what it can answer — it does NOT classify
 # the engine (the canonical resolver is club-3090#1282; a private classifier
 # here would be its own defect).
+# Which engine wrote the log lines, from the one resolver (#1282): QEngine logs its per-request rate
+# in llama.cpp's "eval time" format, so the line alone named it llama.cpp (#2006, #2011). The
+# container name first, then its image (a container started by hand can be named anything).
+# shellcheck source=lib/engine-kind.sh
+source "${REPO_ROOT}/scripts/lib/engine-kind.sh"
+SOAK_ENGINE_KIND="unknown"
+if [[ -n "${CONTAINER:-}" && "$CONTAINER" != "none" ]]; then
+  SOAK_ENGINE_KIND="$(engine_kind_from_container "$CONTAINER")"
+  if [[ "$SOAK_ENGINE_KIND" == "unknown" ]] && command -v docker >/dev/null 2>&1; then
+    SOAK_ENGINE_KIND="$(engine_kind_from_image "$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)")"
+  fi
+fi
+export SOAK_ENGINE_KIND
 ENGINE_COUNTER_PROBE="$(python3 "$HELPER" engine-counter-probe "$ENDPOINT" "$CONTAINER" || true)"
 [[ -n "$ENGINE_COUNTER_PROBE" ]] || ENGINE_COUNTER_PROBE="none probe failed"
 SOAK_ENGINE_COUNTER_KIND="${ENGINE_COUNTER_PROBE%% *}"
@@ -520,8 +570,12 @@ for session in $(seq 1 "$SOAK_SESSIONS"); do
     # to catch reads exactly like a harmless fast turn. `n/a` + the window width
     # + the label make the two impossible to confuse. The summary's silent-empty
     # discriminator is unchanged — it keys on completion_tokens, not on this.
+    # A reply that arrived whole with no engine counter (`whole`, #1897) has no
+    # figure either.
     decode_show="$decode_tps"
-    [[ "${decode_basis:-decode}" == "unmeasurable" ]] && decode_show="n/a"
+    case "${decode_basis:-decode}" in
+      unmeasurable|whole) decode_show="n/a" ;;
+    esac
     log "  turn ${turn}/${SOAK_TURNS}: status=${status} wall=${t_ms}ms ttft=${ttft_ms}ms decode_tps=${decode_show} vram=${vram}MiB (${decode_note})"
   done
 

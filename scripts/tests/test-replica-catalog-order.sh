@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-replica-catalog-order — a replica model's slugs must appear in the SAME order as its base model's.
 #
 # WHY THIS TEST EXISTS
@@ -12,6 +13,7 @@
 # replica slug must have a twin, and the replica sequence must equal the base sequence restricted
 # to those twins.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1

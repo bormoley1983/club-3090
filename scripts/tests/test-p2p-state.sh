@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-p2p-state — the interconnect verdict matrix (scripts/lib/p2p-state.sh)
 # + a consistency guard that runs the DECIDER (detect_nvlink.sh) and the
 # AUDITOR (p2p_host_capability) against the same faked nvidia-smi and asserts
 # they agree — the two parse the same probes and must not drift.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # ⚠️ Pin the knob, like NVLINK_MODE. Nothing else scrubs it, so an operator with
 # DISABLE_CUSTOM_ALL_REDUCE exported in their shell — which our own boot warning
@@ -99,6 +101,68 @@ r="$(printf '%s\n' '[sglang] BOOT disable_custom_all_reduce=False' "CustomAllred
 unset _sgl_raw _sgl_evidence
 echo "  ✓ SGLang runtime: NCCL + custom-AR init classified; restart epoch and vetoes preserved"
 
+# ⭐ #1462: SGLang catches ANY exception while building its custom all-reduce, logs
+# one warning and falls back to NCCL — while server_args still say it is enabled.
+# There is no "All Reduce config" line on this path (that is CustomAllReduceV2's
+# success log), so before this fix the boot scored "unknown", not the failure it is.
+# Real wording, sglang/srt/distributed/parallel_state.py (v0.5.19 and v0.5.20).
+_sgl_fail=$(cat <<'EOF'
+[2026-09-27 21:10:02] server_args={'tp_size': 2, 'disable_custom_all_reduce': False}
+[2026-09-27 21:10:14 TP0] sglang is using nccl==2.30.7
+[2026-09-27 21:10:15 TP0] Setup Custom allreduce failed with invalid literal for int() with base 10: 'GPU-0e72aaaa-0000-0000-0000-000000000000'. To silence this warning, specify --disable-custom-all-reduce explicitly.
+EOF
+)
+_ev="$(printf '%s\n' "$_sgl_fail" | p2p_engine_log_evidence)"
+assert_contains "$_ev" "Setup Custom allreduce failed"
+r="$(printf '%s\n' "$_ev" | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_failed" ]] || fail "SGLang custom-AR setup failure -> nccl_only_failed (got $r)"
+# Its advice suffix names --disable-custom-all-reduce: it must NOT read as an opt-out.
+[[ "$r" != "nccl_only_operator" ]] || fail "setup-failure advice read as an operator opt-out"
+r="$(printf '%s\n' "$_sgl_fail" | p2p_classify_engagement)"   # unfiltered stream too
+[[ "$r" == "nccl_only_failed" ]] || fail "unfiltered SGLang setup failure -> nccl_only_failed (got $r)"
+# Restart epochs: a failed boot must not taint a later clean one, and vice versa.
+_ok_boot="$(printf '%s\n' "[sglang] BOOT disable_custom_all_reduce=False" "All Reduce config: symmetric_memory = 20.01 MB, local_buffer = 2.00 MB, multicast = False, pull = True")"
+r="$(printf '%s\n%s' "$_ev" "$_ok_boot" | p2p_classify_engagement)"
+[[ "$r" == "on" ]] || fail "clean restart after a failed setup -> on (got $r)"
+r="$(printf '%s\n%s' "$_ok_boot" "$_ev" | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_failed" ]] || fail "failed restart after a clean boot -> nccl_only_failed (got $r)"
+out="$(p2p_verdict 2 pcie_p2p nccl_only_failed)"; assert_contains "$out" "SETUP FAILED"
+assert_contains "$out" "#1462"
+unset _sgl_fail _ev _ok_boot
+echo "  ✓ SGLang custom-AR setup failure classified as a fallback, not an opt-out or unknown (#1462)"
+
+# ⭐ SGLang admits CustomAllReduceV2 only on full NVLink (can_use_custom_all_reduce_v2),
+# so every PCIe rig runs the V1 CustomAllreduce, which logs NOTHING when it initializes.
+# Its only success signal is the graph-buffer registration after CUDA-graph capture.
+# Before this rule a live V1 kernel scored "unknown": the classifier could never report
+# custom AR on for SGLang over PCIe. Real lines, v0.5.20, 2x3090 PCIe P2P, 2026-09-28.
+_sgl_v1=$(cat <<'EOF'
+[2026-09-28 04:36:56] server_args={'tp_size': 2, 'disable_custom_all_reduce': False}
+[2026-09-28 04:37:09 TP0] sglang is using nccl==2.30.7
+[2026-09-28 04:38:16 TP0] Registering 4352 cuda graph addresses
+[2026-09-28 04:38:20 TP0] Registering 258 cuda graph addresses
+[2026-09-28 04:38:23 TP0] Registering 6 cuda graph addresses
+EOF
+)
+_ev="$(printf '%s\n' "$_sgl_v1" | p2p_engine_log_evidence)"
+assert_contains "$_ev" "Registering 4352 cuda graph addresses"
+r="$(printf '%s\n' "$_ev" | p2p_classify_engagement)"
+[[ "$r" == "on" ]] || fail "SGLang V1 graph-buffer registration -> on (got $r)"
+r="$(printf '%s\n' "$_sgl_v1" | p2p_classify_engagement)"   # unfiltered stream too
+[[ "$r" == "on" ]] || fail "unfiltered SGLang V1 registration -> on (got $r)"
+# Positive control for the rule above: the same boot WITHOUT the registration lines
+# is still unknown — the lines, not the boot args, are what score it on.
+r="$(printf '%s\n' "$_sgl_v1" | command grep -v 'cuda graph addresses' | p2p_engine_log_evidence | p2p_classify_engagement)"
+[[ "$r" == "unknown" ]] || fail "SGLang requested-on without V1 registration -> unknown (got $r)"
+# Restart epochs: a V1-on boot must not make a later operator-disabled or failed boot read on.
+r="$(printf '%s\n%s' "$_ev" "[sglang] BOOT disable_custom_all_reduce=True" | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_operator" ]] || fail "operator restart after a V1-on boot -> nccl_only_operator (got $r)"
+r="$(printf '%s\n%s\n%s' "$_ev" "[sglang] BOOT disable_custom_all_reduce=False" "Setup Custom allreduce failed with boom. To silence this warning, specify --disable-custom-all-reduce explicitly." | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_failed" ]] || fail "failed restart after a V1-on boot -> nccl_only_failed (got $r)"
+out="$(p2p_verdict 2 pcie_p2p on)"; assert_contains "$out" "custom all-reduce ON"
+unset _sgl_v1 _ev
+echo "  ✓ SGLang V1 custom all-reduce (every PCIe rig) scored on from its graph-buffer registration"
+
 # ── 3. capability probes via faked nvidia-smi ────────────────────────────────
 mk_smi() { cat > "$TMP/nvidia-smi" <<EOF
 #!/usr/bin/env bash
@@ -132,6 +196,54 @@ r="$(PATH="$TMP:$PATH" bash -c 'source scripts/lib/p2p-state.sh; p2p_host_capabi
 mk_smi 'GPU 0: RTX 3090\n' "$TOPO_PHB" "$P2P_OK"
 r="$(PATH="$TMP:$PATH" bash -c 'source scripts/lib/p2p-state.sh; p2p_host_capability')"
 [[ "$r" == "none" ]] || fail "single GPU -> none even with p2p OK (got $r)"
+
+# ── 3b. a probe must not lose its match under `pipefail` (#1574) ──────────────
+# `nvidia-smi … | grep -q` exits on the first match, nvidia-smi takes a SIGPIPE
+# on its next write, and under `pipefail` the pipeline returns 141 — a FOUND
+# match read as a miss. bench.sh, report.sh and launch.sh all run with pipefail,
+# so a 4× 3090 rig with its NVLink bridge in use was reported as "driver P2P
+# grant: REFUSED" in 7 of 8 bench reports. The stubs above print everything in
+# one write, which never SIGPIPEs, so they could not see it: this stub pauses
+# after the line that matches, the way the real nvidia-smi writes in pieces.
+mk_smi_slow() { cat > "$TMP/nvidia-smi" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  -L) printf '%b' "$1" ;;
+  "topo -m") printf '%b' "$2"; sleep 0.3; printf 'Legend:\n\n  X    = Self\n' ;;
+  "topo -p2p r") printf '%b' "$3"; sleep 0.3; printf 'Legend:\n\n  X    = Self\n' ;;
+esac
+EOF
+chmod +x "$TMP/nvidia-smi"; }
+# His topology: 4 cards, one bridge on GPU0↔GPU3 and one on GPU1↔GPU2.
+TOPO_NV4_HIS='\tGPU0\tGPU1\tGPU2\tGPU3\nGPU0\t X \tNODE\tNODE\tNV4\nGPU1\tNODE\t X \tNV4\tNODE\nGPU2\tNODE\tNV4\t X \tNODE\nGPU3\tNV4\tNODE\tNODE\t X \n'
+P2P_GNS4=' \tGPU0\tGPU1\tGPU2\tGPU3\nGPU0\tX\tGNS\tGNS\tOK\nGPU1\tGNS\tX\tOK\tGNS\nGPU2\tGNS\tOK\tX\tGNS\nGPU3\tOK\tGNS\tGNS\tX\n'
+L4='GPU 0: RTX 3090\nGPU 1: RTX 3090\nGPU 2: RTX 3090\nGPU 3: RTX 3090\n'
+mk_smi_slow "$L4" "$TOPO_NV4_HIS" "$P2P_GNS4"
+r="$(PATH="$TMP:$PATH" bash -o pipefail -c 'source scripts/lib/p2p-state.sh; p2p_host_capability')"
+[[ "$r" == "nvlink" ]] || fail "pipefail: bridged 4-GPU rig -> nvlink (got $r)"
+# detect_nvlink.sh is sourced host-side by launch.sh, which runs under pipefail.
+d="$(PATH="$TMP:$PATH" NVLINK_MODE=auto bash -o pipefail scripts/detect_nvlink.sh -- --tensor-parallel-size 2 2>/dev/null || true)"
+assert_contains "$d" "NVLink found on GPU pairs"
+mk_smi_slow "$L2" "$TOPO_PHB" "$P2P_CNS"
+PATH="$TMP:$PATH" bash -o pipefail -c 'source scripts/lib/p2p-state.sh; p2p_reports_cns' \
+  || fail "pipefail: CNS in topo -p2p -> p2p_reports_cns true"
+echo "  ✓ #1574: NVLink and CNS probes keep their match under pipefail (slow-writing nvidia-smi)"
+
+# ── 3c. CNS is read from the matrix, never from the legend ────────────────────
+# The real `topo -p2p r` prints a legend under the matrix that always contains
+# "CNS  = Chipset not supported", so a whole-output match was true on every rig.
+# The fixtures above carry no legend, which is why that never showed.
+P2P_LEGEND='\nLegend:\n\n  X    = Self\n  OK   = Status Ok\n  CNS  = Chipset not supported\n  GNS  = GPU not supported\n  TNS  = Topology not supported\n  NS   = Not supported\n'
+mk_smi "$L2" "$TOPO_PHB" "${P2P_OK}${P2P_LEGEND}"
+! PATH="$TMP:$PATH" bash -c 'source scripts/lib/p2p-state.sh; p2p_reports_cns' \
+  || fail "legend only: all-OK matrix + legend -> p2p_reports_cns false"
+mk_smi "$L2" "$TOPO_PHB" ' \tGPU0\tGPU1\nGPU0\tX\tGNS\nGPU1\tGNS\tX\n'"${P2P_LEGEND}"
+! PATH="$TMP:$PATH" bash -c 'source scripts/lib/p2p-state.sh; p2p_reports_cns' \
+  || fail "legend only: GNS matrix + legend -> p2p_reports_cns false"
+mk_smi "$L2" "$TOPO_PHB" "${P2P_CNS}${P2P_LEGEND}"
+PATH="$TMP:$PATH" bash -c 'source scripts/lib/p2p-state.sh; p2p_reports_cns' \
+  || fail "CNS matrix + legend -> p2p_reports_cns true"
+echo "  ✓ p2p_reports_cns reads the matrix cells, not the legend's 'CNS = Chipset not supported'"
 
 # ── 4. decider↔auditor consistency: detect_nvlink.sh on the same fixtures ────
 # ⚠️ Passes a TP width. The decider derives `gate=` (its prediction that vLLM will
@@ -409,6 +521,9 @@ S_OFF="$(NVLINK_MODE=force_off PATH="$TMP:$PATH" bash -c 'source scripts/detect_
 [ -n "$S_OFF" ] || fail "the decider emits NO STATE line on a transport-off boot — the transport=off arm would be dead"
 case "$S_OFF" in *"transport=off"*) ;; *) fail "force_off boot must report transport=off, got: $S_OFF" ;; esac
 V_FAIL='Custom allreduce is disabled because your platform lacks GPU P2P capability or P2P test failed.'
+# #1462 on the STATE path too: our config said kernel=on, the engine's setup threw.
+r="$(printf '%s\n%s' "$S_ON" "Setup Custom allreduce failed with boom. To silence this warning, specify --disable-custom-all-reduce explicitly." | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_failed" ]] || fail "STATE kernel=on + engine setup failure -> nccl_only_failed (got $r)"
 # ⚠️ vLLM's REAL text, advice sentence included. Without it this fixture scored
 # `gated` even with the operator arm mis-ordered ahead of the catch-all, so it
 # passed against a mutation that genuinely misclassifies this exact line.
@@ -532,5 +647,60 @@ r="$(printf '%s' '[nvlink] STATE v=1 transport=pcie_p2p kernel=off cause=somethi
 r="$(printf '%s\n%s' '[nvlink] STATE v=2 transport=off kernel=off' '[nvlink] P2P ENABLED — custom all-reduce ON' | p2p_classify_engagement)"
 [[ "$r" == "on" ]] || fail "a v=2 STATE line must fall through to legacy (got $r)"
 echo "  ✓ STATE: emitted exactly once on every boot mode, epoch sliced, veto catch-all, legacy fallback intact"
+
+# #2008: a bridged SGLang stack read as "the bridge is idle" while NCCL_DEBUG=INFO showed `type NVL`
+# and `via P2P/IPC`: SGLang prints none of the lines the classifier reads. With the resolver's answer
+# passed in, "no signal" on SGLang says it can't tell and how to check; vLLM and an unknown engine keep
+# the WARN (the positive controls: vLLM DOES print the lines, so silence there is a real signal).
+out="$(p2p_verdict 2 nvlink unknown sglang)"
+assert_contains "$out" "can't tell whether the bridge is in use"
+assert_contains "$out" "NCCL_DEBUG=INFO"
+[[ "$out" != *"the bridge is idle"* ]] || fail "SGLang with no readable signal must not be called idle (#2008): $out"
+out="$(p2p_verdict 2 nvlink unknown vllm)";  assert_contains "$out" "the bridge is idle"
+out="$(p2p_verdict 2 nvlink unknown)";       assert_contains "$out" "the bridge is idle"
+out="$(p2p_verdict 2 nvlink off sglang)";    assert_contains "$out" "⚠ interconnect WARN"   # a real off signal still warns
+echo "  ✓ SGLang with no readable engagement signal: can't tell, not idle (#2008)"
+
+# Current vLLM logs nothing when its custom all-reduce comes up; what it prints is one
+# backend line per process group. Real lines (TP=2, MoE model, 2x3090 + NVLink): with the
+# kernel live, 'tp:0' lists CUSTOM and 'ep:0', printed LAST, lists PYNCCL alone. Read as
+# no signal, a live NVLink boot got "the bridge is idle"; read as the last line, it got off.
+VB_TP_ON="(Worker pid=227) INFO 12-06 15:07:00 [cuda_communicator.py:380] Using ['CUSTOM', 'PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL']."
+VB_TP_OFF="(Worker pid=227) INFO 12-05 18:48:35 [cuda_communicator.py:380] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL']."
+VB_EP="(Worker pid=227) INFO 12-06 15:07:00 [cuda_communicator.py:380] Using ['PYNCCL'] all-reduce backends (in dispatch order) for group 'ep:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL']."
+VB_ETP="(Worker pid=227) INFO 12-06 15:07:00 [cuda_communicator.py:380] Using ['CUSTOM', 'PYNCCL'] all-reduce backends (in dispatch order) for group 'etp:0' out of potential backends: ['CUSTOM', 'PYNCCL']."
+# A fork's wording of the same line (other file, an extra potential backend).
+VB_FORK="(Worker pid=721) INFO 11-14 21:19:16 [communicator.py:330] Using ['CUSTOM', 'PYNCCL'] all-reduce backends (in dispatch order) for group 'tp:0' out of potential backends: ['FLASHINFER_PCIE_IPC', 'FLASHINFER', 'NCCL_SYMM_MEM', 'QUICK_REDUCE', 'AITER_CUSTOM', 'HOSTSHM', 'CUSTOM', 'SYMM_MEM', 'PYNCCL']."
+VB_OP_ARGS="(EngineCore pid=135) INFO 12-05 18:48:27 [core.py:156] Initializing a V1 LLM engine (v0.1.dev26393+gf247de72b) with config: model='/models/model', disable_custom_all_reduce=True, quantization=compressed-tensors"
+vb() { printf '%s\n' "$@" | p2p_engine_log_evidence | p2p_classify_engagement; }
+
+# The reader reduces each line to group + live backends; the "potential" list, which names
+# CUSTOM on every line, must not leak into it.
+_ev="$(printf '%s\n' "$VB_TP_ON" "$VB_EP" | p2p_engine_log_evidence)"
+[[ "$_ev" == $'[vllm] AR group=tp:0 backends=CUSTOM,PYNCCL\n[vllm] AR group=ep:0 backends=PYNCCL' ]] || fail "backend lines not reduced to group + live backends: $_ev"
+[[ "$(printf '%s\n' "$VB_FORK" | p2p_engine_log_evidence)" == "[vllm] AR group=tp:0 backends=CUSTOM,PYNCCL" ]] || fail "fork wording of the backend line not read"
+
+r="$(vb "$VB_TP_ON" "$VB_EP")";            [[ "$r" == "on" ]] || fail "tp:0 lists CUSTOM, ep:0 last with PYNCCL -> on (got $r)"
+r="$(vb "$VB_FORK")";                      [[ "$r" == "on" ]] || fail "fork wording, tp:0 lists CUSTOM -> on (got $r)"
+r="$(vb "$VB_OP_ARGS" "$VB_TP_OFF" "$VB_EP")"; [[ "$r" == "nccl_only_operator" ]] || fail "--disable-custom-all-reduce, tp:0 PYNCCL -> nccl_only_operator (got $r)"
+r="$(vb "$VB_ETP")";                       [[ "$r" == "unknown" ]] || fail "'etp:0' is not the TP group; alone it says nothing (got $r)"
+r="$(vb "$VB_TP_OFF" "$VB_ETP")";          [[ "$r" == "nccl_only_gated" ]] || fail "tp:0 without CUSTOM, no cause, must not read on via etp:0 (got $r)"
+# Several boots in one log: the last tp line is the running one.
+r="$(vb "$VB_TP_ON" "$VB_EP" "$VB_TP_OFF" "$VB_EP")"; [[ "$r" == "nccl_only_gated" ]] || fail "last boot has no CUSTOM -> not on (got $r)"
+r="$(vb "$VB_TP_OFF" "$VB_EP" "$VB_TP_ON" "$VB_EP")"; [[ "$r" == "on" ]] || fail "last boot lists CUSTOM -> on (got $r)"
+# A veto from another group or an earlier boot does not outvote the TP group's own line.
+r="$(vb "$V_WORLD" "$VB_TP_ON")";          [[ "$r" == "on" ]] || fail "tp:0 lists CUSTOM beside another group's veto -> on (got $r)"
+# Against our STATE line: the engine's answer wins, and the cause comes from where it is stated.
+r="$(printf '%s\n%s' "$S_ON" "$(printf '%s\n' "$VB_TP_OFF" | p2p_engine_log_evidence)" | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_gated" ]] || fail "STATE kernel=on but tp:0 without CUSTOM -> not on (got $r)"
+r="$(printf '%s\n%s' "$S_OP" "$(printf '%s\n' "$VB_TP_OFF" | p2p_engine_log_evidence)" | p2p_classify_engagement)"
+[[ "$r" == "nccl_only_operator" ]] || fail "STATE cause=operator, tp:0 without CUSTOM -> nccl_only_operator (got $r)"
+r="$(printf '%s\n%s' "${S_ON/gate=none/gate=expected_veto}" "$(printf '%s\n' "$VB_TP_ON" | p2p_engine_log_evidence)" | p2p_classify_engagement)"
+[[ "$r" == "on" ]] || fail "a predicted veto that did not happen (tp:0 lists CUSTOM) -> on (got $r)"
+r="$(printf '%s\n%s' "$S_OFF" "$(printf '%s\n' "$VB_TP_ON" | p2p_engine_log_evidence)" | p2p_classify_engagement)"
+[[ "$r" == "off" ]] || fail "STATE transport=off still decides off (got $r)"
+out="$(p2p_verdict 2 nvlink "$(vb "$VB_TP_ON" "$VB_EP")" vllm)"
+assert_contains "$out" "✓ interconnect: NVLink engaged (custom all-reduce ON)"
+echo "  ✓ vLLM's per-group backend line: the TP group decides, ep/etp and the potential list don't"
 
 echo "test-p2p-state: ok"

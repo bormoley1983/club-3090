@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Guard: scripts/catalog.sh is the front door to the LOCAL layer (#1202 P4).
 #
 # Pins the four properties that make it safe to hand a stranger:
@@ -12,6 +13,7 @@
 #   3. register -> unregister is a clean round trip in a throwaway root;
 #   4. `unregister` cannot reach the curated catalog.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ROOT="$PWD"
@@ -83,9 +85,35 @@ else
   echo "  FAIL unknown engine lineage was guessed rather than refused"; rc=1
 fi
 
+# 2d. --dry-run writes NOTHING, the new engine profile included. catalog.sh used to
+#     write engines.d/<engine>.yml itself BEFORE promote ran, so every dry run above
+#     left one behind while promote printed "dry-run — nothing written" (and the
+#     round trip below then passed on that leaked file). Now promote writes it, after
+#     its plan / dry-run exit / confirm, and the plan names it.
+EP0="$TMP/scripts/lib/profiles-local/engines.d/their-engine.yml"
+if [[ -e "$EP0" ]]; then
+  echo "  FAIL --dry-run left engines.d/their-engine.yml behind"; rc=1
+else
+  echo "  ok   --dry-run wrote no engine profile"
+fi
+out="$(scripts/catalog.sh register --compose "$C" --engine their-engine --engine-type llama.cpp --weights "$W" --root "$TMP" --dry-run -y 2>&1)"
+if [[ "$out" == *"engines.d/their-engine.yml (new local ENGINE profile)"* ]]; then
+  echo "  ok   the dry-run plan lists the engine profile it would write"
+else
+  echo "  FAIL the dry-run plan does not list the engine profile"; rc=1
+fi
+[[ -e "$EP0" ]] && { echo "  FAIL a second --dry-run wrote the engine profile"; rc=1; }
+
 # 3. round trip
-if scripts/catalog.sh register --compose "$C" --engine their-engine --engine-type llama.cpp --weights "$W" --root "$TMP" -y >/dev/null 2>&1; then
+if reg_out="$(scripts/catalog.sh register --compose "$C" --engine their-engine --engine-type llama.cpp --weights "$W" --root "$TMP" -y 2>&1)"; then
   REG="$TMP/scripts/lib/profiles-local/registry.local.json"
+  # register runs the catalog rules as ADVISORY: they print (this compose breaks
+  # several, e.g. it has no container_name) and the register still succeeds.
+  if [[ "$reg_out" == *"[catalog-rules] their-engine/byo-probe:"* && "$reg_out" == *"container-family"* ]]; then
+    echo "  ok   register reported the catalog rules and still succeeded (advisory)"
+  else
+    echo "  FAIL register did not report the catalog rules for the new slug"; rc=1
+  fi
   # A registry entry alone proves little: `register` DERIVES the compose path and
   # model id, so a derivation bug can write an entry pointing at files that were
   # never created. Assert the artifacts exist and that the entry is USABLE.
@@ -121,6 +149,15 @@ raise SystemExit(0 if 'their-engine/byo-probe' in get_registry('.') else 1)") 2>
       echo "  ok   engine profile written with evidenced type + kv format"
     else
       echo "  FAIL engine profile missing declared lineage or the compose's kv format"; rc=1
+    fi
+    # The image the catalog's checks read: `method: docker_image` and one unquoted
+    # spec token. It wrote `method: docker` and a quoted spec, which the anonymous-
+    # pull rule passed without pulling and engine-pin-bump.sh could not parse.
+    if command grep -qx "  method: docker_image" "$EP" \
+        && command grep -qx "  spec: ghcr.io/someone/their-own-engine:v1" "$EP"; then
+      echo "  ok   engine profile pins the compose's image as an unquoted docker_image spec"
+    else
+      echo "  FAIL engine profile install block is not method docker_image + unquoted spec"; rc=1
     fi
     if command grep -qE "^(supported_drafters|features|supported_model_families):" "$EP"; then
       echo "  FAIL engine profile claims capabilities the compose does not evidence"; rc=1
@@ -202,13 +239,31 @@ CORE="$(python3 -c "
 import sys; sys.path.insert(0,'.')
 from scripts.lib.profiles.compose_registry import COMPOSE_REGISTRY
 print(next(iter(COMPOSE_REGISTRY)))")"
-before="$(find scripts/lib/profiles -type f | sort | xargs -r md5sum | md5sum)"
+# Byte-compiled caches are left out: a test running in parallel can write a .pyc under
+# scripts/lib/profiles between the two hashes, which failed this check on CI (2026-12-03)
+# though nothing in the catalog changed.
+catalog_hash() {  # <dir>
+  find "$1" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -print0 \
+    | sort -z | xargs -0 -r md5sum | md5sum
+}
+# Controls for catalog_hash on a fixture: a new .pyc leaves it unchanged; an edit changes it.
+mkdir -p "$TMP/hashfx/sub"
+echo "a: 1" > "$TMP/hashfx/sub/a.yml"
+h0="$(catalog_hash "$TMP/hashfx")"
+mkdir -p "$TMP/hashfx/sub/__pycache__"; : > "$TMP/hashfx/sub/__pycache__/m.cpython-312.pyc"
+[[ "$(catalog_hash "$TMP/hashfx")" == "$h0" ]] \
+  && echo "  ok   catalog hash ignores a new .pyc" || { echo "  FAIL catalog hash counted a .pyc"; rc=1; }
+echo "a: 2" > "$TMP/hashfx/sub/a.yml"
+[[ "$(catalog_hash "$TMP/hashfx")" != "$h0" ]] \
+  && echo "  ok   catalog hash sees an edited file" || { echo "  FAIL catalog hash missed an edit"; rc=1; }
+
+before="$(catalog_hash scripts/lib/profiles)"
 if scripts/catalog.sh unregister --slug "$CORE" -y >/dev/null 2>&1; then
   echo "  FAIL catalog.sh unregister ACCEPTED the curated slug $CORE"; rc=1
 else
   echo "  ok   curated slug refused through the front door"
 fi
-[[ "$before" == "$(find scripts/lib/profiles -type f | sort | xargs -r md5sum | md5sum)" ]] \
+[[ "$before" == "$(catalog_hash scripts/lib/profiles)" ]] \
   || { echo "  FAIL the curated catalog changed"; rc=1; }
 
 [[ "$rc" == "0" ]] && echo "PASS: catalog.sh registers, unregisters, and cannot reach core" \

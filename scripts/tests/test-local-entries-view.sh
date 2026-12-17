@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Guard: `local_entries()` is a MANAGEMENT view of the local layer (#1153).
 #
 # Distinct from get_registry() on purpose. get_registry is the LOOKUP view, where
@@ -10,6 +11,7 @@
 # It must also never raise. A management view that takes the cockpit down when
 # the layer is malformed is worse than one that shows nothing.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 rc=0

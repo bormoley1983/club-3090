@@ -31,7 +31,7 @@
 #   max-num-seqs, else 2) · ROUNDS (5; --sweep defaults to 3) ·
 #   PROMPT_TOKENS (16000) · GEN_TOKENS (256) ·
 #   VRAM_GROWTH_MB (200) · REQ_TIMEOUT (600).
-#   Validation knobs: VALIDATE (0) · TARGET_CTX (auto from --max-model-len) ·
+#   Validation knobs: VALIDATE (0) · TARGET_CTX (auto: the served context length) ·
 #   TPS_FLOOR (0 = report-only) · RETENTION_MIN (0.98) ·
 #   SWEEP ("" = single-N) · SLUG (required for SWEEP) · SWEEP_DRY (0) ·
 #   BOOT_TIMEOUT (360).
@@ -52,6 +52,9 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PROBE_PY="$ROOT_DIR/scripts/lib/concurrency_probe.py"
 
@@ -81,18 +84,6 @@ EOF
 
 MATRIX=0
 N_LIST_EXPLICIT=0
-# Default endpoint follows the registry's curated DEFAULTS walk for qwen3.6-27b
-# — the SAME source bench/verify derive their defaults from — instead of this
-# probe's lone :8010 literal. The trailing literal is only a last resort when
-# the registry can't be consulted.
-_DEFAULT_ENDPOINT_PORT=""
-if [[ -f "${ROOT_DIR}/scripts/lib/registry-lookup.sh" ]]; then
-  # shellcheck source=lib/registry-lookup.sh
-  source "${ROOT_DIR}/scripts/lib/registry-lookup.sh"
-  REGISTRY_LOOKUP_ROOT="${ROOT_DIR}"
-  _DEFAULT_ENDPOINT_PORT="$(registry_lookup_default_port qwen3.6-27b 2>/dev/null || true)"
-fi
-URL="${URL:-http://localhost:${_DEFAULT_ENDPOINT_PORT:-8020}}"
 PROMPT_TOKENS="${PROMPT_TOKENS:-16000}"
 GEN_TOKENS="${GEN_TOKENS:-256}"
 # Sampler, names matching bench.sh. Default GREEDY -- unchanged probe behaviour and
@@ -149,6 +140,56 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Same endpoint autodetect as bench.sh / rebench-full.sh: the running container
+# wins over the registry default, so a rig serving a non-default slug (any
+# engine, any port) is probed without hand-passing URL= (#1584's preflight seam).
+# Explicit URL=/CONTAINER= are honored by preflight itself; PREFLIGHT_NO_AUTODETECT=1 skips.
+# RESOLVED AFTER THE ARG LOOP, never before: --url sets URL here, and preflight
+# treats an env URL as explicit — autodetecting first would bind CONTAINER to a
+# locally running engine that doesn't serve the --url server (the #1590 class:
+# slots, VRAM scope, API key and logs read from the wrong container through the
+# flag). Same reason --help must not print an [autodetect] line first.
+# What the caller pinned (env, or --url above) is never re-resolved, here or after a SWEEP boot.
+URL_PINNED="${URL:+1}"
+CONTAINER_PINNED="${CONTAINER:+1}"
+if [[ -f "${ROOT_DIR}/scripts/lib/registry-lookup.sh" ]]; then
+  # shellcheck source=lib/registry-lookup.sh
+  source "${ROOT_DIR}/scripts/lib/registry-lookup.sh"
+  REGISTRY_LOOKUP_ROOT="${ROOT_DIR}"
+fi
+if [[ -n "$SWEEP" && -n "$SLUG" ]]; then
+  # SWEEP= + SLUG= reboots SLUG once per N, so the endpoint is SLUG's own port, not whatever runs now:
+  # switch.sh tears that down at the first boot. Autodetect used to bind it, or the default port
+  # stood, and every N then waited on, probed and measured an endpoint the sweep never booted. The
+  # container and its published port are re-read after each boot (below).
+  if [[ -z "${URL:-}" ]] && declare -F registry_lookup_port >/dev/null; then
+    _slug_port="$(registry_lookup_port "$SLUG" 2>/dev/null || true)"
+    [[ -n "$_slug_port" ]] && URL="http://localhost:${_slug_port}"
+  fi
+elif [[ -f "${ROOT_DIR}/scripts/preflight.sh" ]]; then
+  # shellcheck source=preflight.sh
+  source "${ROOT_DIR}/scripts/preflight.sh"
+  preflight_autodetect_endpoint || true
+fi
+# Default endpoint follows the registry's curated DEFAULTS walk for qwen3.6-27b
+# — the SAME source bench/verify derive their defaults from — instead of this
+# probe's lone :8010 literal. The trailing literal is only a last resort when
+# the registry can't be consulted.
+_DEFAULT_ENDPOINT_PORT=""
+if declare -F registry_lookup_default_port >/dev/null; then
+  _DEFAULT_ENDPOINT_PORT="$(registry_lookup_default_port qwen3.6-27b 2>/dev/null || true)"
+fi
+# CONTAINER= with no URL=: the URL is that container's own port (#1584), as preflight's autodetect
+# gives the other serving scripts. This used to fall back to the default port below, so a probe
+# told CONTAINER=<another slug> measured whatever answered on that port, or nothing.
+if [[ -z "${URL:-}" && -n "${CONTAINER:-}" && "${CONTAINER}" != none ]]; then
+  # shellcheck source=lib/club-containers.sh
+  source "${ROOT_DIR}/scripts/lib/club-containers.sh"
+  URL="$(club_url_for_container "$CONTAINER")"
+  if [[ -n "$URL" ]]; then echo "[concurrency-probe] URL=${URL} (the port ${CONTAINER} publishes; set URL= to choose)" >&2; fi
+fi
+URL="${URL:-http://localhost:${_DEFAULT_ENDPOINT_PORT:-8020}}"
+
 if [[ "$MATRIX" == "1" && "$VALIDATE" == "1" ]]; then
   echo "[concurrency-probe] --sweep and --validate / VALIDATE=1 cannot combine" \
        "(VALIDATE is cache-cold fit at target_ctx; --sweep is the live matrix)" >&2
@@ -189,60 +230,108 @@ if [[ -n "$SWEEP" && -z "$SLUG" ]]; then
   echo "SWEEP needs SLUG=<compose slug> — vLLM can't hot-change max-num-seqs, so each N is a reboot." >&2
   exit 2
 fi
+# The slot setting SLUG's own compose reads, so each N's boot really has N slots. The sweep used to set
+# MAX_NUM_SEQS for every engine; SGLang (MAX_RUNNING_REQUESTS), llama.cpp (NP / NPARALLEL) and QEngine
+# (QE_MAX_SEQS on the 27B, FLASH_MAX_SEQS on Flash-Next) never read it, so every N booted the same server
+# and the "knee" compared it with itself (#1931: QEngine logged 32 slots at N=1 and N=2). Read from the
+# compose (slot_setting_for_compose, scripts/lib/served-slots.sh), not a list of engines.
+SWEEP_SEQ_KNOB=""
+if [[ -n "$SWEEP" ]]; then
+  # shellcheck source=lib/served-slots.sh
+  source "${ROOT_DIR}/scripts/lib/served-slots.sh"
+  _slug_compose="$(registry_lookup_compose_path "$SLUG" 2>/dev/null || true)"
+  [[ -n "$_slug_compose" && "$_slug_compose" != /* ]] && _slug_compose="$ROOT_DIR/$_slug_compose"
+  SWEEP_SEQ_KNOB="$(slot_setting_for_compose "$_slug_compose")"
+  if [[ -z "$SWEEP_SEQ_KNOB" ]]; then
+    echo "SWEEP: ${SLUG}'s compose reads none of the slot settings the sweep sets (${SLOT_SETTINGS// /, })," \
+         "so every N would boot the same server. Set its slot count by hand per boot and probe each with" \
+         "CONCURRENCY=N instead." >&2
+    exit 2
+  fi
+fi
 
 # Remember whether the caller pinned MODEL — SWEEP re-resolves after each boot
 # and must not clobber an explicit pin.
 MODEL_PINNED="${MODEL:+1}"
-MODEL="${MODEL:-$(curl -s -m 5 "${URL}/v1/models" 2>/dev/null \
-  | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null || echo qwen3.6-27b)}"
-# best-effort container for VRAM + cmd introspection (name heuristic)
-CONTAINER="${CONTAINER:-$(docker ps --format '{{.Names}}' 2>/dev/null | command grep -m1 -E 'vllm-(qwen|gemma)' || true)}"
+# Container for VRAM, GPU label, slot count and flag introspection: the one that publishes URL on
+# THIS host through an engine port — club_container_for_url, the answer preflight's autodetect
+# and soak-test.sh use too (#1584). #1537 had replaced a `vllm-(qwen|gemma)` name heuristic with a
+# port match, but that match ignored the host, so URL=http://<another machine>:8020 still bound
+# the local :8020 container (and read ITS --max-num-seqs as the remote server's slot count), and
+# the name heuristic stayed behind as a fallback that bound one whenever nothing matched.
+# shellcheck source=lib/club-containers.sh
+source "${ROOT_DIR}/scripts/lib/club-containers.sh"
+# An explicit CONTAINER= is trusted, and CONTAINER=none (host-only — rebench-full.sh --url sets
+# it) means no container and no lookup; the Python helpers spell that as empty. Only an unset
+# CONTAINER is resolved. None found stays empty, silently: the slot detector then names "no
+# container flag", and the card's GPU scope says "rig-wide: no container to scope to" (the first
+# output line is the sweep header, which callers read).
+if [[ "${CONTAINER:-}" == "none" ]]; then
+  CONTAINER=""
+elif [[ -z "${CONTAINER:-}" ]]; then
+  CONTAINER="$(club_container_for_url "$URL")"
+fi
+# The engine's API key (Strata 0.2+), read back from the container (scripts/lib/engine-auth.sh) —
+# resolved BEFORE the model probe below, which needs it. Exports CLUB_ENGINE_API_KEY for the
+# python helper and wraps this shell's curl.
+# shellcheck source=lib/engine-auth.sh
+source "${ROOT_DIR}/scripts/lib/engine-auth.sh"
+club_engine_auth_enable "${CONTAINER:-}"
+# The served model, the same way every serving script resolves it (scripts/lib/served-model.sh): TabbyAPI
+# answers /v1/models with every folder in its model directory, so the first entry can be the wrong one (#1360)
+# shellcheck source=lib/served-model.sh
+source "${ROOT_DIR}/scripts/lib/served-model.sh"
+MODEL="${MODEL:-$(club_served_model_id "$URL")}"
+MODEL="${MODEL:-qwen3.6-27b}"
+# A remote endpoint: no local container AND the URL is not this machine. This rig's GPUs are then
+# not the server's, so their VRAM and names must not land on its card — they used to, as
+# "2× GeForce RTX 3090" and a VRAM curve of whatever this host happened to be doing. A host-process
+# server (CONTAINER=none, localhost URL) is still measured rig-wide: its GPUs ARE these.
+# shellcheck source=lib/listen-scope.sh
+source "${ROOT_DIR}/scripts/lib/listen-scope.sh"
+CP_REMOTE=0
+if [[ -z "$CONTAINER" ]] && ! url_on_this_host "$URL"; then CP_REMOTE=1; fi
+export CP_REMOTE
 
 _container_cmd() { docker inspect "$CONTAINER" --format '{{join .Config.Cmd " "}}' 2>/dev/null || true; }
-_served_seqs()   { _container_cmd | command grep -oE 'max-num-seqs [0-9]+'  | command grep -oE '[0-9]+' | head -1; }
-_served_np()     { _container_cmd | command grep -oE '\-np +[0-9]+'         | command grep -oE '[0-9]+' | head -1; }
-_served_ctx()    { _container_cmd | command grep -oE 'max-model-len [0-9]+' | command grep -oE '[0-9]+' | head -1; }
-# SGLang names the same knob --max-running-requests. Without this the detector fell
-# through vLLM's --max-num-seqs, llama.cpp's -np and /props (none of which SGLang has)
-# and hit the #818 FATAL — so concurrency-probe could not run against ANY sgl/ slug.
-_served_max_running() { _container_cmd | command grep -oE 'max-running-requests [0-9]+' | command grep -oE '[0-9]+' | head -1; }
-# llama.cpp-family servers report the slot count as total_slots on /props.
-_props_slots()   { curl -s -m 3 "${URL}/props" 2>/dev/null \
-  | python3 -c 'import json,sys; v=json.load(sys.stdin).get("total_slots",""); print(v if isinstance(v,int) else "")' 2>/dev/null; }
-# SGLang exposes it on /get_server_info (flat, top-level). Used when the compose set
-# it via env rather than a literal flag in the container cmd.
-_sgl_max_running() { curl -s -m 3 "${URL}/get_server_info" 2>/dev/null \
-  | python3 -c 'import json,sys; v=json.load(sys.stdin).get("max_running_requests",""); print(v if isinstance(v,int) else "")' 2>/dev/null; }
-
-_detect_slots() {
+# The served context: what the ENGINE reports first (SGLang server info, vLLM /v1/models, vLLM's
+# boot line), the container's literal --max-model-len only as the fallback. #1537: the flag grep
+# read "?" for vLLM auto-fit (--max-model-len -1) and for every SGLang compose.
+_served_ctx()    {
   local n
-  n="$(_served_seqs || true)"; [[ -n "$n" ]] && { echo "$n"; return; }
-  n="$(_served_np || true)";   [[ -n "$n" ]] && { echo "$n"; return; }
-  n="$(_served_max_running || true)"; [[ -n "$n" ]] && { echo "$n"; return; }
-  n="$(_sgl_max_running || true)";    [[ -n "$n" ]] && { echo "$n"; return; }
-  n="$(_props_slots || true)"; [[ -n "$n" ]] && { echo "$n"; return; }
-  echo ""
+  n="$(URL="$URL" CONTAINER="$CONTAINER" python3 "$PROBE_PY" --served-max-len 2>/dev/null || true)"
+  if [[ -n "$n" ]]; then echo "$n"; return; fi
+  _container_cmd | command grep -oE 'max-model-len [0-9]+' | command grep -oE '[0-9]+' | head -1
 }
+# The slot count + its source come from the ONE detector rebench-full.sh also uses
+# (scripts/lib/served-slots.sh, #1577) — same order as before: container
+# --max-num-seqs, -np, --max-running-requests, then SGLang /get_server_info, /props.
+source "${ROOT_DIR}/scripts/lib/served-slots.sh"
+_detect_slots() { local hit; hit="$(served_slots "$URL" "$CONTAINER")"; echo "${hit%%$'\t'*}"; }
 
+# The GPUs the probed container sees, not every GPU on the host (#1502): a container pinned to the one
+# RTX 3060 of a 3090 + 3060 rig was labelled "4× RTX 3090". Falls back to every GPU when unresolvable.
 _gpu_fp() {
-  local names n first
-  names="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null \
-    | sed 's/^NVIDIA //' || true)"
-  [[ -z "$names" ]] && { echo "? GPU"; return; }
-  n="$(printf '%s\n' "$names" | wc -l | tr -d ' ')"
-  first="$(printf '%s\n' "$names" | head -1)"
-  if [[ "$n" == "1" ]]; then echo "1× ${first}"
-  else echo "${n}× ${first}"
-  fi
+  if [[ "$CP_REMOTE" == "1" ]]; then echo "remote GPUs n/a"; return; fi
+  CONTAINER="$CONTAINER" python3 "$PROBE_PY" --gpu-label 2>/dev/null || echo "? GPU"
 }
 
+# The drafter the ENGINE reports (vLLM's engine-config log line / SGLang's server info) wins. The
+# container's flags are only the fallback: composes that build --speculative-config in their
+# entrypoint script from SPEC_N have no spec flag in Cmd, so a Cmd grep read "spec off" with MTP
+# n=4 running (#1537). When the entrypoint itself mentions spec flags, "no flag in Cmd" proves
+# nothing, so it says "spec ?" rather than guess "spec off".
 _spec_fp() {
-  local cmd
+  local s cmd ep
+  s="$(CONTAINER="$CONTAINER" URL="$URL" python3 "$PROBE_PY" --spec-label 2>/dev/null || true)"
+  if [[ -n "$s" ]]; then echo "$s"; return; fi
   cmd="$(_container_cmd)"
   if [[ -z "$cmd" ]]; then echo "spec ?"; return; fi
-  if printf '%s' "$cmd" | command grep -qiE 'dflash|spec-dflash'; then echo "DFlash"; return; fi
-  if printf '%s' "$cmd" | command grep -qiE 'num-speculative|speculative-config|--speculative'; then echo "MTP"; return; fi
-  if printf '%s' "$cmd" | command grep -qiE 'ngram'; then echo "ngram"; return; fi
+  if command grep -qiE 'dflash|spec-dflash' <<<"$cmd"; then echo "DFlash"; return; fi
+  if command grep -qiE 'num-speculative|speculative-config|--speculative' <<<"$cmd"; then echo "MTP"; return; fi
+  if command grep -qiE 'ngram' <<<"$cmd"; then echo "ngram"; return; fi
+  ep="$(docker inspect "$CONTAINER" --format '{{join .Config.Entrypoint " "}}' 2>/dev/null || true)"
+  if command grep -qiE 'speculative|dflash|ngram|model-draft' <<<"$ep"; then echo "spec ?"; return; fi
   echo "spec off"
 }
 
@@ -313,14 +402,12 @@ PY
 if [[ -n "$SWEEP" || "$MATRIX" == "1" ]]; then
   : # per-arm CONCURRENCY comes from the sweep / matrix loop
 elif [[ -z "${CONCURRENCY:-}" ]]; then
-  _conc_src="container max-num-seqs"; CONCURRENCY="$(_served_seqs || true)"
-  if [[ -z "$CONCURRENCY" ]]; then _conc_src="container -np";          CONCURRENCY="$(_served_np || true)"; fi
-  if [[ -z "$CONCURRENCY" ]]; then _conc_src="container max-running-requests"; CONCURRENCY="$(_served_max_running || true)"; fi
-  if [[ -z "$CONCURRENCY" ]]; then _conc_src="server /props total_slots"; CONCURRENCY="$(_props_slots || true)"; fi
-  if [[ -z "$CONCURRENCY" ]]; then _conc_src="server /get_server_info max_running_requests"; CONCURRENCY="$(_sgl_max_running || true)"; fi
-  if [[ -z "$CONCURRENCY" ]]; then
+  _slots_hit="$(served_slots "$URL" "$CONTAINER")"
+  CONCURRENCY="${_slots_hit%%$'\t'*}"; _conc_src="${_slots_hit#*$'\t'}"
+  if [[ -z "$_slots_hit" ]]; then
     echo "[concurrency-probe] FATAL: cannot detect the served slot count" \
-         "(container cmd and ${URL}/props both failed) — pass CONCURRENCY=N explicitly" >&2
+         "(no container flag, no ${URL}/get_server_info or /props slot count — vLLM reports none over HTTP)" \
+         "— pass CONCURRENCY=N explicitly" >&2
     exit 2
   fi
   echo "[concurrency-probe] CONCURRENCY=$CONCURRENCY (detected: $_conc_src)"
@@ -381,8 +468,7 @@ warmup_gate() {
   # Re-resolve the served model now that the server answers (skip if pinned).
   if [[ -z "$MODEL_PINNED" ]]; then
     local det
-    det="$(curl -s -m 5 "${URL}/v1/models" 2>/dev/null \
-      | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null || true)"
+    det="$(club_served_model_id "$URL")"
     if [[ -n "$det" && "$det" != "$MODEL" ]]; then
       echo "[sweep] WARMUP: served model re-resolved: $det (was: $MODEL)" >&2
       MODEL="$det"
@@ -403,15 +489,13 @@ warmup_gate() {
 # --- --sweep: live N×ctx matrix, no reboot ------------------------------------
 if [[ "$MATRIX" == "1" ]]; then
   if [[ "$SWEEP_DRY" != "1" ]]; then warmup_gate || exit 1; fi
-  slots="$(_detect_slots || true)"
-  slots_src="undetected"
-  if [[ -n "$(_served_seqs || true)" ]]; then slots_src="container max-num-seqs"
-  elif [[ -n "$(_served_np || true)" ]]; then slots_src="container -np"
-  elif [[ -n "$(_props_slots || true)" ]]; then slots_src="server /props total_slots"
-  fi
+  _slots_hit="$(served_slots "$URL" "$CONTAINER")"
+  slots="${_slots_hit%%$'\t'*}"
+  slots_src="${_slots_hit#*$'\t'}"
+  [[ -n "$_slots_hit" ]] || { slots=""; slots_src="undetected"; }
   max_len="$(_served_ctx || true)"
   if [[ -z "$KV_TOKENS" || "$KV_TOKENS" == "0" ]]; then
-    KV_TOKENS="$(CONTAINER="$CONTAINER" python3 "$PROBE_PY" --detect-kv || true)"
+    KV_TOKENS="$(CONTAINER="$CONTAINER" URL="$URL" python3 "$PROBE_PY" --detect-kv || true)"
   fi
 
   if [[ "$SWEEP_DRY" != "1" && -z "$slots" && "$N_LIST_EXPLICIT" != "1" ]]; then
@@ -431,8 +515,13 @@ if [[ "$MATRIX" == "1" ]]; then
       echo "[concurrency-probe] WARNING: server has ${slots} slot(s) (${slots_src}) but N goes up to ${_max_n}." >&2
       echo "[concurrency-probe]   Streams beyond ${slots} QUEUE rather than batch — the curve above N=${slots}" >&2
       echo "[concurrency-probe]   measures queuing, NOT concurrency." >&2
-      echo "[concurrency-probe]   Fix: reboot the compose with NPARALLEL=${_max_n}. Note -np splits -c into" >&2
-      echo "[concurrency-probe]   ctx/N per slot, so pool and compute buffer change — re-measure, do not reuse rows." >&2
+      if [[ "${slots_src:-}" == "container log (QEngine)" ]]; then   # its slot knob is per model (#1846)
+        echo "[concurrency-probe]   Fix: restart with more slots: QE_MAX_SEQS (27B, up to 32) or FLASH_MAX_SEQS" >&2
+        echo "[concurrency-probe]   (Flash-Next, 1-16). Slots share VRAM with the KV pool and expert cache — re-measure." >&2
+      else
+        echo "[concurrency-probe]   Fix: reboot the compose with NPARALLEL=${_max_n}. Note -np splits -c into" >&2
+        echo "[concurrency-probe]   ctx/N per slot, so pool and compute buffer change — re-measure, do not reuse rows." >&2
+      fi
     fi
   fi
 
@@ -456,14 +545,17 @@ if [[ "$MATRIX" == "1" ]]; then
   t0_matrix=$(date +%s)
   budget_hit=0
   declare -A ROW_DEAD=()
+  declare -A ROW_QUEUED=()   # clean rungs the engine under-admitted — an envelope, not a fault
   cells_jsonl="$(mktemp /tmp/cprobe-cells.XXXXXX)"
   trap 'rm -f "$cells_jsonl"' EXIT
 
+  # emit_row <json>: append one skipped cell. The row is an ARGUMENT: `python3 -` reads its program
+  # from stdin, so a row piped in was swallowed by the heredoc, json.loads("") raised, and set -e
+  # killed the sweep at its first skipped cell, before the card and results were written (#1502).
   emit_row() {
-    python3 - "$cells_jsonl" <<'PY'
+    python3 - "$cells_jsonl" "$1" <<'PY'
 import json, sys
-path = sys.argv[1]
-row = json.loads(sys.stdin.read())
+path, row = sys.argv[1], json.loads(sys.argv[2])
 with open(path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 PY
@@ -473,17 +565,33 @@ PY
     [[ -z "${action:-}" ]] && continue
     if [[ "$budget_hit" == "1" ]]; then
       echo "[sweep] ${ctx} tok  N=${n}: skip (budget)"
-      printf '%s\n' "{\"ctx\":$ctx,\"n\":$n,\"skip\":\"budget\"}" | emit_row
+      emit_row "{\"ctx\":$ctx,\"n\":$n,\"skip\":\"budget\"}"
       continue
     fi
     if [[ "$action" == "skip" ]]; then
       echo "[sweep] ${ctx} tok  N=${n}: skip (${reason})"
-      printf '%s\n' "$(python3 -c 'import json,sys; print(json.dumps({"ctx":int(sys.argv[1]),"n":int(sys.argv[2]),"skip":sys.argv[3]}))' "$ctx" "$n" "${reason:-clipped}")" | emit_row
+      emit_row "$(python3 -c 'import json,sys; print(json.dumps({"ctx":int(sys.argv[1]),"n":int(sys.argv[2]),"skip":sys.argv[3]}))' "$ctx" "$n" "${reason:-clipped}")"
       continue
     fi
+    # ★ The same stop, the honest name. A rung that completed everything while the engine
+    # admitted fewer streams than asked is the concurrency ENVELOPE, not a failure — so the
+    # higher N values are still skipped (they would measure queueing), but the card and the
+    # JSONL say which of the two happened and quote the admitted peak. The verdict rule above
+    # is unchanged; only the record is. (Our 2- and 3-card Inkling-2-Mini rows both stopped at
+    # the same place with `clean=1`, and the filed cell could only read as "not run".)
+    # One emit_row call site for both kinds on purpose: the count of skip paths is pinned by
+    # scripts/tests/test-concurrency-probe.sh (#1502 — a row piped into emit_row is swallowed
+    # by the heredoc, so every skip path must pass its row as an ARGUMENT).
+    _stop_row=""
     if [[ "$EARLY_STOP" == "1" && -n "${ROW_DEAD[$ctx]:-}" ]]; then
       echo "[sweep] ${ctx} tok  N=${n}: skip (early-stop — N=${ROW_DEAD[$ctx]} failed)"
-      printf '%s\n' "$(python3 -c 'import json,sys; print(json.dumps({"ctx":int(sys.argv[1]),"n":int(sys.argv[2]),"skip":"early-stop"}))' "$ctx" "$n")" | emit_row
+      _stop_row="$(python3 -c 'import json,sys; print(json.dumps({"ctx":int(sys.argv[1]),"n":int(sys.argv[2]),"skip":"early-stop"}))' "$ctx" "$n")"
+    elif [[ "$EARLY_STOP" == "1" && -n "${ROW_QUEUED[$ctx]:-}" ]]; then
+      echo "[sweep] ${ctx} tok  N=${n}: skip (ceiling — ${ROW_QUEUED[$ctx]}; nothing failed)"
+      _stop_row="$(python3 -c 'import json,sys; print(json.dumps({"ctx":int(sys.argv[1]),"n":int(sys.argv[2]),"skip":"ceiling","stop_detail":sys.argv[3]}))' "$ctx" "$n" "${ROW_QUEUED[$ctx]}")"
+    fi
+    if [[ -n "$_stop_row" ]]; then
+      emit_row "$_stop_row"
       continue
     fi
     echo
@@ -527,7 +635,16 @@ row = {
     "ttft_s": (fnum("ttft_ms") / 1000.0) if fnum("ttft_ms") is not None else None,
     "vram_gb": (fnum("vram_peak") / 1024.0) if fnum("vram_peak") not in (None, -1.0) else None,
     "running": fields.get("running", "-"),
+    "queued": fields.get("queued", "-"),
     "waiting": fields.get("waiting", "-"),
+    # ★ The PEAKS, not only the last samples. The sweep's early-stop below judges the rung on
+    # running_max/waiting_max (#1212, #1782) — and until now those two numbers were parsed,
+    # acted on, and thrown away, so a card that stopped at N=4 carried no evidence of WHY.
+    # A filed row then has to say "not run", when what happened is a measurement: the engine
+    # admitted 3 of 4 at this depth. (Seen on a 2/3/4-card Inkling-2-Mini pass: the same three
+    # N=8 rungs early-stopped at both widths, every rung that ran clean.)
+    "running_max": fields.get("running_max", "-"),
+    "waiting_max": fields.get("waiting_max", "-"),
     "result": line,
 }
 with open(path, "a", encoding="utf-8") as fh:
@@ -544,9 +661,25 @@ PY
     # finished reads running=0 and used to fail the rung AND early-stop the
     # ladder — silently truncating the very measurement the sweep exists to
     # produce. (From @voiceagentscc's #1212.)
-    if [[ "$running_max" =~ ^[0-9]+$ && "$running_max" -lt "$n" ]]; then
-      fail=1
-      echo "[sweep] admitted peak ${running_max}/${n} (waiting ${waiting_max:-?}) — treating as fail for early-stop"
+    # And only when something WAITED: a peak below n with Waiting at 0 is a stream
+    # that had already finished, not one the engine refused (#1782; admission_ok()).
+    if [[ "$running_max" =~ ^[0-9]+$ && "$running_max" -lt "$n" \
+          && "$waiting_max" =~ ^[0-9]+$ && "$waiting_max" -gt 0 ]]; then
+      # ★ A CLEAN rung that the engine under-admitted is not a failed rung. Every request
+      # completed (`clean=1`, `rc=0`); the engine ran fewer streams at once than were asked
+      # and held the rest in Waiting. That is a measurement — the concurrency envelope at
+      # this depth — and the single-shot verdict in this same script already calls it QUEUED
+      # and refuses to treat it as a knee (#2096, `admission_ok()`). The early-stop itself is
+      # kept: rungs above the envelope measure queueing, not concurrency (the script's own
+      # WARNING at the slot check says so). What changes is the RECORD — the row carries the
+      # peak, and the line says what happened instead of "failed".
+      if [[ "$rc" == "0" && "$clean" == "1" ]]; then
+        ROW_QUEUED[$ctx]="N=${n}: admitted ${running_max}/${n}, ${waiting_max} waiting"
+        echo "[sweep] ${ctx} tok  N=${n}: QUEUED — clean, but the engine admitted ${running_max} of ${n} (${waiting_max} waiting); stopping the ladder above the envelope, not above a failure"
+      else
+        fail=1
+        echo "[sweep] admitted peak ${running_max}/${n} (waiting ${waiting_max:-?}) — treating as fail for early-stop"
+      fi
     fi
     if [[ "$fail" == "1" && "$EARLY_STOP" == "1" ]]; then
       ROW_DEAD[$ctx]="$n"
@@ -561,11 +694,19 @@ PY
   rec_json="$(mktemp /tmp/cprobe-rec.XXXXXX)"
   if [[ "$slots_src" == "container -np" ]]; then engine="llamacpp"
   elif [[ "$slots_src" == "container max-num-seqs" ]]; then engine="vllm"
+  elif [[ "$slots_src" == "container max-running-requests" || "$slots_src" == "server max_running_requests" ]]; then engine="sglang"
+  elif [[ "$slots_src" == "container log (QEngine)" ]]; then engine="qengine"
   else engine=""
+  fi
+  # QEngine's slot setting is per model: FLASH_MAX_SEQS on Flash-Next (its log lines start "[qflash]"),
+  # QE_MAX_SEQS on the 27B. MAX_NUM_SEQS reaches neither.
+  seq_knob=""
+  if [[ "$engine" == "qengine" ]]; then
+    if docker logs "$CONTAINER" 2>&1 | command grep -c '^\[qflash' >/dev/null; then seq_knob="FLASH_MAX_SEQS"; else seq_knob="QE_MAX_SEQS"; fi
   fi
   MODEL="$MODEL" SLUG="${SLUG:-}" SPEC="$(_spec_fp)" GPUS="$(_gpu_fp)" \
   KV_TOKENS="${KV_TOKENS:-}" SLOTS="${slots:-}" GEN_TOKENS="$GEN_TOKENS" \
-  CACHE_LABEL="$cache_label" ENGINE="$engine" SERVED_MAX_LEN="${max_len:-}" \
+  CACHE_LABEL="$cache_label" ENGINE="$engine" SEQ_KNOB="$seq_knob" SERVED_MAX_LEN="${max_len:-}" \
   PROBE_LIBDIR="$ROOT_DIR/scripts/lib" \
   python3 - "$cells_jsonl" "$rec_json" <<'PY'
 import json, os, sys
@@ -589,6 +730,7 @@ rec = {
     "slots": int(slots) if slots and str(slots).isdigit() else None,
     "served_max_len": int(served) if served and str(served).isdigit() else None,
     "engine": os.environ.get("ENGINE") or "",
+    "seq_knob": os.environ.get("SEQ_KNOB") or "",
     "gen_tokens": int(os.environ.get("GEN_TOKENS") or 256),
     "cache": os.environ.get("CACHE_LABEL") or "cold",
     "command": "bash scripts/concurrency-probe.sh --sweep",
@@ -603,7 +745,10 @@ PY
   echo
   python3 "$PROBE_PY" --card < "$rec_json"
 
-  out_dir="$ROOT_DIR/results"
+  # A results/ this account can't write (D#2002) falls back to the data dir rather than losing the card.
+  # shellcheck source=lib/results-dir.sh
+  source "${ROOT_DIR}/scripts/lib/results-dir.sh"
+  out_dir="$(club_results_dir "$ROOT_DIR/results" "$ROOT_DIR")" || true
   mkdir -p "$out_dir"
   stamp="$(date +%Y%m%d-%H%M%S)"
   safe_model="$(printf '%s' "$MODEL" | tr '/ :' '___')"
@@ -620,7 +765,7 @@ fi
 # --- SWEEP: reboot per N, probe, find the throughput knee ----------------------
 if [[ -n "$SWEEP" ]]; then
   # SLUG presence already validated up top, before environment probing.
-  echo "[sweep] slug=$SLUG N in { $SWEEP } · floor=${TPS_FLOOR} tok/s/stream · reboots the server per N"
+  echo "[sweep] slug=$SLUG url=$URL N in { $SWEEP } · floor=${TPS_FLOOR} tok/s/stream · reboots the server per N"
   knee=""; knee_tps=""; knee_agg=""; sweep_rows=""
   # --force: SWEEP targets the user-named SLUG, which may be status-gated
   # (experimental/incubating) — switch.sh refuses it without --force, AFTER tearing
@@ -641,12 +786,24 @@ if [[ -n "$SWEEP" ]]; then
   fi
   for N in $SWEEP; do
     if [[ "$SWEEP_DRY" == "1" ]]; then
-      echo "[sweep:dry] would: MAX_NUM_SEQS=$N switch.sh $SLUG  ->  wait ready  ->  probe N=$N"
+      echo "[sweep:dry] would: ${SWEEP_SEQ_KNOB}=$N switch.sh $SLUG  ->  wait ready  ->  probe N=$N"
       continue
     fi
-    echo "[sweep] boot $SLUG @ MAX_NUM_SEQS=$N ..."
-    if ! MAX_NUM_SEQS="$N" bash "$ROOT_DIR/scripts/switch.sh" --force "$SLUG" >/dev/null 2>&1; then
+    echo "[sweep] boot $SLUG @ ${SWEEP_SEQ_KNOB}=$N ..."
+    if ! env "${SWEEP_SEQ_KNOB}=$N" bash "$ROOT_DIR/scripts/switch.sh" --force "$SLUG" >/dev/null 2>&1; then
       echo "[sweep] N=$N: boot FAILED — skipping"; continue
+    fi
+    # The container this boot started and the port it publishes: a saved per-slug port can differ
+    # from the registry's, and CONTAINER was resolved before anything booted (slots, VRAM scope and
+    # logs read it). A pinned URL= / --url / CONTAINER= stays.
+    _slug_c="$(registry_lookup_container "$SLUG" 2>/dev/null || true)"
+    if [[ -n "$_slug_c" ]]; then
+      _slug_u="$(club_url_for_container "$_slug_c")"
+      if [[ -z "$URL_PINNED" && -n "$_slug_u" && "$_slug_u" != "$URL" ]]; then
+        echo "[sweep] url=$_slug_u (the port $_slug_c publishes; was $URL)"
+        URL="$_slug_u"
+      fi
+      [[ -n "$CONTAINER_PINNED" ]] || CONTAINER="$_slug_c"
     fi
     ready=0
     for _ in $(seq 1 $(( BOOT_TIMEOUT / 2 )) ); do
@@ -659,23 +816,31 @@ if [[ -n "$SWEEP" ]]; then
     # the default — which 404s every request against any other model (the whole
     # arm reads as errors=N). Skip when the caller pinned MODEL explicitly.
     if [[ -z "$MODEL_PINNED" ]]; then
-      det="$(curl -s -m 5 "${URL}/v1/models" 2>/dev/null \
-        | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null || true)"
+      det="$(club_served_model_id "$URL")"
       if [[ -n "$det" && "$det" != "$MODEL" ]]; then
         echo "[sweep] served model: $det (re-resolved post-boot; was: $MODEL)"
         MODEL="$det"
       fi
+    fi
+    # Did the setting reach the engine? A server with another slot count would put its own number in
+    # N's row. Nothing reported (e.g. vLLM omits max_num_seqs at its default) is no evidence either way.
+    got_slots="$(_detect_slots)"
+    if [[ -n "$got_slots" && "$got_slots" != "$N" ]]; then
+      echo "[sweep] N=$N: ⚠ the server reports $got_slots slots, not $N — ${SWEEP_SEQ_KNOB}=$N didn't reach it; skipping"
+      continue
     fi
     out="$(run_probe "$N" || true)"; echo "$out"
     line="$(printf '%s\n' "$out" | command grep -m1 '^RESULT ' || true)"
     clean="$(sed -n 's/.* clean=\([0-9]*\).*/\1/p' <<<"$line")"
     mps="$(sed -n 's/.* mps_tps=\([0-9.]*\).*/\1/p' <<<"$line")"
     agg="$(sed -n 's/.* agg_tps=\([0-9.]*\).*/\1/p' <<<"$line")"
+    queued="$(sed -n 's/.* queued=\([0-9-]*\).*/\1/p' <<<"$line")"
     sweep_rows="${sweep_rows:-}
-  N=$N  per-stream=${mps:-?} tok/s  aggregate=${agg:-?} tok/s  clean=${clean:-?}"
-    # knee = largest N that is fit-clean AND (floor off OR per-stream TPS >= floor)
+  N=$N  per-stream=${mps:-?} tok/s  aggregate=${agg:-?} tok/s  clean=${clean:-?}$([[ "$queued" == "1" ]] && echo "  QUEUED")"
+    # knee = largest N that is fit-clean AND (floor off OR per-stream TPS >= floor) AND
+    # not queued (#2096: a rung where requests waited measured fewer streams than N)
     above="$(awk -v t="$mps" -v f="$TPS_FLOOR" 'BEGIN{print (f<=0 || t>=f)?1:0}')"
-    if [[ "$clean" == "1" && "$above" == "1" ]]; then knee="$N"; knee_tps="$mps"; knee_agg="$agg"; fi
+    if [[ "$clean" == "1" && "$above" == "1" && "$queued" != "1" ]]; then knee="$N"; knee_tps="$mps"; knee_agg="$agg"; fi
   done
   echo ""
   echo "=== sweep summary (per-stream vs aggregate) ==="
@@ -683,7 +848,7 @@ if [[ -n "$SWEEP" ]]; then
   echo ""
   echo "=== sweep knee ==="
   if [[ -n "$knee" ]]; then
-    echo "  largest clean N at/above floor: N=$knee (${knee_tps} tok/s/stream · ${knee_agg:-?} tok/s aggregate)"
+    echo "  largest clean, unqueued N at/above floor: N=$knee (${knee_tps} tok/s/stream · ${knee_agg:-?} tok/s aggregate)"
     echo "  -> validate the envelope row at max_num_seqs: $knee"
   else
     echo "  no N met the bar — lower the sweep range or the target_ctx, or check the floor."

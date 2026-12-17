@@ -24,6 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from scripts.lib.profiles import promote  # noqa: E402
+from scripts.tests.lib_fixture_tree import copy_trees  # noqa: E402
 
 # Everything the post-write checks need: the compose_registry import and
 # registry-emit.sh both resolve against the tmp root, so the copy has to carry
@@ -33,25 +34,23 @@ _COPY_TREES = ("scripts/lib", "tools/tui-core", "models")
 
 @pytest.fixture()
 def root(tmp_path):
-    for rel in _COPY_TREES:
-        shutil.copytree(
-            REPO / rel,
-            tmp_path / rel,
-            # #1142: `models/` accumulates ROOT-OWNED torch_compile caches written
-            # by containers, and copytree dies on them with Permission denied —
-            # taking every test in this file down on any rig that has served a
-            # model. They are pure build artifact (1 tracked file under those
-            # paths), so skip them.
-            #
-            # ⚠️⚠️ `profiles-local` is skipped for a DIFFERENT and sharper reason
-            # (#1316 follow-up): it is the REAL local layer of whoever is running
-            # the suite. Copying it in makes these tests inherit that machine's
-            # promoted models — so they pass on a clean checkout and fail on any
-            # rig that has ever run `promote.py --layer local`, which is the very
-            # feature under test. promote.py creates the layer it needs; the real
-            # one must never be visible.
-            ignore=shutil.ignore_patterns("__pycache__", "cache", "profiles-local"),
-        )
+    # Only what git lists (tracked + untracked-not-ignored): not the gitignored engine data and state
+    # a rig keeps under models/, which copytree copied once per case (#1983; lib_fixture_tree.py).
+    # Never copied either, whatever git lists:
+    # #1142: `models/` accumulates ROOT-OWNED torch_compile caches written
+    # by containers, and copytree dies on them with Permission denied —
+    # taking every test in this file down on any rig that has served a
+    # model. They are pure build artifact (1 tracked file under those
+    # paths), so skip them.
+    #
+    # ⚠️⚠️ `profiles-local` is skipped for a DIFFERENT and sharper reason
+    # (#1316 follow-up): it is the REAL local layer of whoever is running
+    # the suite. Copying it in makes these tests inherit that machine's
+    # promoted models — so they pass on a clean checkout and fail on any
+    # rig that has ever run `promote.py --layer local`, which is the very
+    # feature under test. promote.py creates the layer it needs; the real
+    # one must never be visible.
+    copy_trees(REPO, tmp_path, _COPY_TREES)
     return tmp_path
 
 
@@ -458,3 +457,135 @@ def _write_spec(root):
     f = root / "spec.json"
     f.write_text(json.dumps(_spec()), encoding="utf-8")
     return f
+
+
+# ---------------------------------------------------------------------------
+# spec.local_engine_profile — a NEW local engine profile written by promote with
+# the rest of the plan (catalog.sh used to write it itself, before --dry-run /
+# the confirm could stop it).
+# ---------------------------------------------------------------------------
+ENGINE_YAML = (
+    "schema_version: 1\n"
+    "id: my-engine\n"
+    "display_name: my-engine (local, registered from a compose)\n"
+    "type: llama.cpp\n"
+    "stability: experimental\n"
+    "min_sm: 7.5\n"
+)
+ENGINE_REL = "scripts/lib/profiles-local/engines.d/my-engine.yml"
+
+
+def _spec_with_engine(**kw):
+    spec = _spec(**kw)
+    spec["local_engine_profile"] = {"id": "my-engine", "yaml": ENGINE_YAML}
+    return spec
+
+
+class TestLocalEngineProfile:
+    def test_dry_run_writes_no_engine_profile_but_plans_it(self, root):
+        res = _run_cli(root, _spec_with_engine(), "--layer", "local", "--dry-run")
+        assert res.returncode == 0, res.stderr
+        assert not (root / ENGINE_REL).exists()
+        assert "engines.d/my-engine.yml (new local ENGINE profile)" in (res.stdout + res.stderr)
+
+    def test_real_write_lands_the_engine_profile(self, root):
+        res = _run_cli(root, _spec_with_engine(), "--layer", "local")
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert (root / ENGINE_REL).read_text(encoding="utf-8") == ENGINE_YAML
+        for rel in LOCAL_ARTIFACTS:
+            assert (root / rel).exists(), rel
+
+    def test_existing_engine_profile_is_never_overwritten(self, root):
+        p = root / ENGINE_REL
+        p.parent.mkdir(parents=True, exist_ok=True)
+        mine = ENGINE_YAML.replace("min_sm: 7.5", "min_sm: 8.6")
+        p.write_text(mine, encoding="utf-8")
+        res = _run_cli(root, _spec_with_engine(), "--layer", "local")
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert p.read_text(encoding="utf-8") == mine
+        assert "already exists — not overwritten" in (res.stdout + res.stderr)
+
+    def test_unsafe_engine_id_is_refused_before_any_write(self, root):
+        spec = _spec_with_engine()
+        spec["local_engine_profile"]["id"] = "../escape"
+        res = _run_cli(root, spec, "--layer", "local")
+        assert res.returncode == 3, res.stderr + res.stdout
+        assert "not a safe engine id" in res.stderr
+        for rel in LOCAL_ARTIFACTS:
+            assert not (root / rel).exists(), rel
+
+    def test_core_layer_refuses_a_local_engine_profile(self, root):
+        res = _run_cli(root, _spec_with_engine(layer_local=False), "--layer", "core",
+                       env_extra={"C3_ALLOW_CORE_PROMOTE": "1"})
+        assert res.returncode == 3, res.stderr + res.stdout
+        assert "LOCAL-layer only" in res.stderr
+        assert not (root / "scripts/lib/profiles/models/my-model.yml").exists()
+
+
+# ── core writes regenerate the card pages' slug tables ───────────────────────
+# test-docs-slug-tables fails CI on a stale table, and a new model adds rows, so a
+# core write regenerates them itself (as deprecate-slug and export --apply do).
+
+CARD_PAGES = ("docs/SINGLE_CARD.md", "docs/DUAL_CARD.md", "docs/MULTI_CARD.md")
+CORE_SLUG = "vllm/my-model-dual-autoround-int4"
+
+
+@pytest.fixture()
+def root_with_tables(root):
+    (root / "tools/docs").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "tools/docs/slug_tables.py", root / "tools/docs/slug_tables.py")
+    (root / "docs").mkdir(exist_ok=True)
+    for rel in CARD_PAGES:
+        shutil.copy2(REPO / rel, root / rel)
+    return root
+
+
+def _dual_table(root):
+    text = (root / "docs/DUAL_CARD.md").read_text(encoding="utf-8")
+    a = text.index("<!-- BEGIN GENERATED: slug-table dual -->")
+    return text[a:text.index("<!-- END GENERATED: slug-table dual -->", a)]
+
+
+class TestCoreSlugTables:
+    def test_core_write_regenerates_the_slug_tables(self, root_with_tables):
+        root = root_with_tables
+        assert f"`{CORE_SLUG}`" not in _dual_table(root)
+        res = _run_cli(root, _spec(layer_local=False), "--layer", "core",
+                       env_extra={"C3_ALLOW_CORE_PROMOTE": "1"})
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert "regenerated the slug table in docs/DUAL_CARD.md" in res.stdout, res.stdout
+        assert f"`{CORE_SLUG}`" in _dual_table(root)
+        chk = subprocess.run([sys.executable, "tools/docs/slug_tables.py", "--check"],
+                             cwd=str(root), capture_output=True, text=True)
+        assert chk.returncode == 0, chk.stdout + chk.stderr
+
+    def test_core_dry_run_plans_the_tables_and_writes_nothing(self, root_with_tables):
+        root = root_with_tables
+        before = (root / "docs/DUAL_CARD.md").read_bytes()
+        res = _run_cli(root, _spec(layer_local=False), "--layer", "core", "--dry-run",
+                       env_extra={"C3_ALLOW_CORE_PROMOTE": "1"})
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert "regenerate the card pages' slug tables" in res.stdout, res.stdout
+        assert (root / "docs/DUAL_CARD.md").read_bytes() == before
+        assert not (root / "scripts/lib/profiles/models/my-model.yml").exists()
+
+    def test_core_refuses_tables_already_stale(self, root_with_tables):
+        root = root_with_tables
+        page = root / "docs/DUAL_CARD.md"
+        text = page.read_text(encoding="utf-8")
+        end = "<!-- END GENERATED: slug-table dual -->"
+        page.write_text(text.replace(end, "| stale | row |\n" + end, 1), encoding="utf-8")
+        stale = page.read_bytes()
+        res = _run_cli(root, _spec(layer_local=False), "--layer", "core",
+                       env_extra={"C3_ALLOW_CORE_PROMOTE": "1"})
+        assert res.returncode == 3, res.stderr + res.stdout
+        assert "already out of date" in res.stderr
+        assert page.read_bytes() == stale
+        assert not (root / "scripts/lib/profiles/models/my-model.yml").exists()
+
+    def test_local_layer_leaves_the_tables_alone(self, root_with_tables):
+        root = root_with_tables
+        before = {rel: (root / rel).read_bytes() for rel in CARD_PAGES}
+        res = _run_cli(root, _spec(), "--layer", "local")
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert {rel: (root / rel).read_bytes() for rel in CARD_PAGES} == before

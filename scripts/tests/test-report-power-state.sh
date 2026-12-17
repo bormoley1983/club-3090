@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-report-power-state — a shared report must say what power envelope it was
 # taken under, and must never let "power was not read" look like "power is fine".
 #
@@ -29,6 +30,7 @@
 #   - a present-but-unreadable query says "NOT READ" explicitly;
 #   - a machine with no nvidia-smi at all still produces a report.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 

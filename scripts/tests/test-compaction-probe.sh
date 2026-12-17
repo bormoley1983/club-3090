@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # Guard: scripts/compaction-probe.sh — the ONE thing we ship that measures what
 # happens AFTER a context compaction at depth (#1052's reported shape).
 #
@@ -13,6 +14,7 @@
 #      number that #1096 turned out to be;
 #   4. it refuses cleanly when nothing is serving.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"

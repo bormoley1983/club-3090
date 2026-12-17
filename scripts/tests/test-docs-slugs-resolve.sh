@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Every slug named in a DOCUMENTED COMMAND must exist in the registry, and
 # non-functional slugs must be shown with --force.
 #
@@ -35,6 +36,7 @@
 # are resolved by model_default_target(), documented in FAQ.md.
 
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs — repo
 # docs are full of unicode (— × → ⚠) and a non-UTF-8, non-C locale otherwise
@@ -63,11 +65,15 @@ ENGINES = sorted({k.split("/", 1)[0] for k in COMPOSE_REGISTRY})
 MODELS = sorted({e["model"] for e in COMPOSE_REGISTRY.values() if e.get("model")})
 
 # Which docs a user actually follows. Contributor-track and diagnostics prose are
-# out of scope on purpose; those aren't copy-paste onboarding paths.
+# out of scope on purpose; those aren't copy-paste onboarding paths. The engine
+# guides (docs/engines/) are in: each one's slug list and launch commands are what
+# a user copies to start that engine. Until 2026-11-20 only docs/*.md was read, so
+# a bad slug in an engine guide passed.
 TARGETS = [
     "README.md",
     "CONTRIBUTING.md",
     *sorted(str(p.relative_to(root)) for p in (root / "docs").glob("*.md")),
+    *sorted(str(p.relative_to(root)) for p in (root / "docs" / "engines").glob("*.md")),
 ]
 
 # Match a launcher invocation and capture only what sits in ARGUMENT position.

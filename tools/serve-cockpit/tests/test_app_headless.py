@@ -1092,7 +1092,7 @@ class TestNavNodesExist:
         assert cap._act8_env_prefix() == []
         cap._act8_on = True
         inj = cap._with_act8_env(cap._plan.cmd, cap._act8_env_prefix())
-        assert inj[:2] == ["env", "VLLM_MARLIN_INPUT_DTYPE=int8"]
+        assert inj[:2] == ["env", "W4A8=1"]
         assert cap._with_act8_env(inj, cap._act8_env_prefix()) == inj  # idempotent
 
         # NON-capable slug → no knob at all
@@ -1118,8 +1118,8 @@ class TestNavNodesExist:
         from club3090_cockpit.data import ActionPlan, CatalogEntry
         from club3090_cockpit.services import _variant_row_from_dict
 
-        GATED = "# comment\n- W4A8=${W4A8:-1}\n- VLLM_MARLIN_INPUT_DTYPE\n"
-        HARDCODED = "- VLLM_MARLIN_INPUT_DTYPE=int8\n"
+        GATED = "# comment\n- W4A8=${W4A8:-1}\n- VLLM_HUMMING_INPUT_QUANT_CONFIG\n"
+        HARDCODED = "- 'VLLM_HUMMING_INPUT_QUANT_CONFIG={\"dtype\":\"int8\"}'\n"
 
         def modal(compose):
             d = tmp_path / "models" / "m"
@@ -1326,41 +1326,50 @@ class TestNavNodesExist:
 
     def test_thinking_persist_writes_pin_and_upserts(self, tmp_path):
         """#1014 follow-up: [T] persists the CURRENT choice as
-        CLUB3090_THINKING_<MODEL> in <repo>/.env through the --set-default
-        write semantics (upsert — any existing assignment for the key, with or
-        without an `export` prefix, is replaced; every other line survives),
-        and the card's persisted line reads the value back."""
+        CLUB3090_THINKING_<MODEL> in the club-3090 settings (club3090.env, the
+        one writer — #1466: upsert, any existing assignment for the key, with or
+        without an `export` prefix, is replaced; every other line survives), and
+        the card's persisted line reads the value back.  The repo .env is never
+        written."""
+        import os
+
+        store = Path(os.environ["CLUB3090_CONFIG_DIR"]) / "club3090.env"
+        store.parent.mkdir(parents=True, exist_ok=True)
         m = self._thinking_modal(tmp_path=tmp_path)
-        (tmp_path / ".env").write_text("FOO=bar\nKEEP=1\n", encoding="utf-8")
+        store.write_text("FOO=bar\nKEEP=1\n", encoding="utf-8")
         assert m.check_action("persist_thinking", ()) is False   # inherit: nothing to save
         m.action_cycle_thinking()                                # → on
         assert m.check_action("persist_thinking", ()) is True
         m.action_persist_thinking()
-        text = (tmp_path / ".env").read_text(encoding="utf-8")
+        text = store.read_text(encoding="utf-8")
         assert "FOO=bar\n" in text and "KEEP=1\n" in text
         assert "CLUB3090_THINKING_QWEN3_8_27B=on\n" in text, text
-        assert "persisted default: on (CLUB3090_THINKING_QWEN3_8_27B)" \
+        assert "persisted default: on (CLUB3090_THINKING_QWEN3_8_27B) from club3090.env" \
             in "\n".join(m._thinking_card_lines())
+        assert not (tmp_path / ".env").exists()
 
         # Re-persist at a different state → upsert, never duplicate lines.
         m.action_cycle_thinking()                                # → off
         m.action_persist_thinking()
-        text = (tmp_path / ".env").read_text(encoding="utf-8")
+        text = store.read_text(encoding="utf-8")
         assert text.count("CLUB3090_THINKING_QWEN3_8_27B=") == 1
         assert "CLUB3090_THINKING_QWEN3_8_27B=off\n" in text, text
 
-        # An `export `-prefixed pin (switch.sh loader tolerance) is replaced too.
-        (tmp_path / ".env").write_text(
+        # An `export `-prefixed pin (loader tolerance) is replaced too.
+        store.write_text(
             "export CLUB3090_THINKING_QWEN3_8_27B=on\nKEEP=1\n", encoding="utf-8"
         )
         m.action_persist_thinking()                              # still off
-        text = (tmp_path / ".env").read_text(encoding="utf-8")
+        text = store.read_text(encoding="utf-8")
         assert "export CLUB3090_THINKING" not in text
         assert "CLUB3090_THINKING_QWEN3_8_27B=off" in text and "KEEP=1" in text
 
     def test_thinking_persist_inherit_neither_writes_nor_removes(self, tmp_path):
         """#1014 follow-up acceptance: at inherit the persist action writes
-        nothing AND removes nothing — .env stays byte-identical."""
+        nothing AND removes nothing — the repo .env stays byte-identical and no
+        settings file is created."""
+        import os
+
         m = self._thinking_modal(tmp_path=tmp_path)
         envf = tmp_path / ".env"
         envf.write_text("export CLUB3090_THINKING_QWEN3_8_27B=on\nKEEP=1\n", encoding="utf-8")
@@ -1369,6 +1378,7 @@ class TestNavNodesExist:
         assert m.check_action("persist_thinking", ()) is False
         m.action_persist_thinking()          # gated no-op
         assert envf.read_text(encoding="utf-8") == before
+        assert not (Path(os.environ["CLUB3090_CONFIG_DIR"]) / "club3090.env").exists()
 
     def test_thinking_persist_gates_and_card_surfaces_pin(self, tmp_path):
         """[T] is offered only where [t] is AND a choice exists (start + profile
@@ -1634,8 +1644,15 @@ class TestCatalogWired:
                 [present, absent, partial, unknown, downloading, dep_absent], None
             )
 
-            # OFF by default — the catalog still answers "what COULD I run?".
-            assert pane._downloaded_only is False
+            # ON by default since 2026-10-05 (no saved pref on a directly-
+            # constructed app) — only the known-missing row goes.
+            assert pane._downloaded_only is True
+            got = {e.slug for e in pane._filtered_entries()}
+            assert got == {"v/present", "v/partial", "v/unknown", "v/downloading"}
+            assert pane._absent_hidden_count() == 1
+
+            # OFF — the catalog answers "what COULD I run?" again...
+            pane.toggle_downloaded_only()
             assert "v/absent" in {e.slug for e in pane._filtered_entries()}
             assert pane._absent_hidden_count() == 0
             # ...but the count is still reported while OFF, because that is what
@@ -1644,7 +1661,7 @@ class TestCatalogWired:
             # [w] with nothing on screen cannot be learned about at all.
             assert pane._absent_count_in_pool() == 1   # v/absent (dep-absent is [h]-hidden)
 
-            # ON — only the known-missing row goes.
+            # back ON — only the known-missing row goes.
             pane.toggle_downloaded_only()
             got = {e.slug for e in pane._filtered_entries()}
             assert got == {"v/present", "v/partial", "v/unknown", "v/downloading"}
@@ -1667,6 +1684,151 @@ class TestCatalogWired:
             assert len(pane._filtered_entries()) == 5   # dep-absent hidden by [h]
             assert pane._absent_hidden_count() == 0     # hiding nothing again
             assert pane._absent_count_in_pool() == 1    # ...but still advertised
+
+    @staticmethod
+    def _topo_entry(slug: str, topo: str, *, weights: str = "present", status: str = "production"):
+        from club3090_cockpit.data import CatalogEntry as _CE
+        from club3090_tui_core import VariantRow as _VR
+
+        cp = f"models/m/vllm/compose/{topo}/q/base.yml"
+        return _CE(
+            row=_VR(
+                slug=slug, switch_engine="vllm", launch_engine="vllm",
+                compose_dir=cp.rsplit("/", 1)[0], file="base.yml", port=8000,
+                model="m", engine="vllm-stable", kvcalc_key="m:x",
+                container="c", compose_path=cp, status=status,
+                ctx_label="262K", status_note="",
+            ),
+            weights_state=weights,
+        )
+
+    @pytest.mark.asyncio
+    async def test_catalog_downloaded_only_nothing_on_disk_shows_all(self):
+        """[w] defaults ON, but a rig with NOTHING downloaded (a fresh install)
+        must not open on an empty catalog: everything shows, nothing counts as
+        hidden, and the status line says why."""
+        from club3090_cockpit.data import WEIGHTS_ABSENT
+
+        a = self._topo_entry("v/a", "dual", weights=WEIGHTS_ABSENT)
+        b = self._topo_entry("v/b", "single", weights=WEIGHTS_ABSENT)
+        app, _, _ = make_app()
+        async with app.run_test(size=(160, 40)) as pilot:
+            await _settle(pilot)
+            pane = app.query_one("#catalog-pane", CatalogPane)
+            pane.populate([a, b], None)
+            assert pane._downloaded_only is True
+            assert pane._downloaded_fallback() is True
+            assert {e.slug for e in pane._filtered_entries()} == {"v/a", "v/b"}
+            assert pane._absent_hidden_count() == 0
+            pane._render_rows()
+            status = str(app.query_one("#catalog-status", Label).render())
+            assert "nothing downloaded yet" in status
+            # One downloaded slug is enough: the filter applies again.
+            from club3090_cockpit.data import WEIGHTS_PRESENT
+            c = self._topo_entry("v/c", "dual", weights=WEIGHTS_PRESENT)
+            pane.populate([a, b, c], None)
+            assert pane._downloaded_fallback() is False
+            assert {e.slug for e in pane._filtered_entries()} == {"v/c"}
+
+    @pytest.mark.asyncio
+    async def test_catalog_downloaded_only_persists(self):
+        """[w] saves "catalog_downloaded_only" to c3-settings.json and the next
+        launch opens with it; an absent or malformed value means ON."""
+        from club3090_cockpit import __main__ as M
+
+        app, _, _ = make_app()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            pane = app.query_one("#catalog-pane", CatalogPane)
+            assert pane._downloaded_only is True
+            pane.toggle_downloaded_only()
+        assert M.load_settings()["catalog_downloaded_only"] is False
+
+        app2, _, _ = make_app()
+        M.apply_persisted_settings(app2, {})
+        async with app2.run_test(size=(120, 40)):
+            assert app2.query_one("#catalog-pane", CatalogPane)._downloaded_only is False
+
+        s = M.load_settings()
+        s["catalog_downloaded_only"] = "yes"   # not a bool → ignored → default ON
+        M.save_settings(s)
+        app3, _, _ = make_app()
+        M.apply_persisted_settings(app3, {})
+        async with app3.run_test(size=(120, 40)):
+            assert app3.query_one("#catalog-pane", CatalogPane)._downloaded_only is True
+
+    @pytest.mark.asyncio
+    async def test_catalog_hides_slugs_needing_more_gpus(self, monkeypatch):
+        """On a 2-GPU rig, multi4 / multi8 slugs join the [h] bucket — hidden by
+        default (as `switch.sh --list` does), counted in the hint, revealed by
+        [h]. An unknown GPU count hides nothing (never hide on a guess)."""
+        single = self._topo_entry("v/single", "single")
+        dual = self._topo_entry("v/dual", "dual")
+        m4 = self._topo_entry("v/m4", "multi4")
+        m8 = self._topo_entry("v/m8", "multi8")
+        m4_dep = self._topo_entry("v/m4-dep", "multi4", status="deprecated")
+        app, _, _ = make_app()
+        async with app.run_test(size=(160, 40)) as pilot:
+            await _settle(pilot)
+            pane = app.query_one("#catalog-pane", CatalogPane)
+            pane.populate([single, dual, m4, m8, m4_dep], None)
+
+            monkeypatch.setattr(app, "_known_gpu_count", lambda: None)
+            assert {e.slug for e in pane._filtered_entries()} == {"v/single", "v/dual", "v/m4", "v/m8"}
+            assert pane._gpu_hidden_count() == 0
+
+            monkeypatch.setattr(app, "_known_gpu_count", lambda: 2)
+            assert {e.slug for e in pane._filtered_entries()} == {"v/single", "v/dual"}
+            # the deprecated multi4 is counted ONCE, as deprecated
+            assert pane._gpu_hidden_count() == 2
+            assert pane._deprecated_hidden_count() == 1
+            pane._render_rows()
+            status = str(app.query_one("#catalog-status", Label).render())
+            assert "+2 need more GPUs" in status
+
+            pane.toggle_deprecated()   # [h] reveals the whole bucket
+            assert {e.slug for e in pane._filtered_entries()} == {
+                "v/single", "v/dual", "v/m4", "v/m8", "v/m4-dep"}
+            assert pane._gpu_hidden_count() == 0
+
+            pane.toggle_deprecated()
+            monkeypatch.setattr(app, "_known_gpu_count", lambda: 8)
+            assert {e.slug for e in pane._filtered_entries()} == {"v/single", "v/dual", "v/m4", "v/m8"}
+
+    @pytest.mark.asyncio
+    async def test_catalog_gpu_count_from_fast_read_before_estate_poll(self):
+        """#1552 follow-up: the first estate poll lands ~20 s after launch, and the
+        needs-more-GPUs filter waited for it — a 2-GPU rig showed every multi4/8
+        slug for those 20 s (measured on the reference rig: 42 rows until t+22 s).
+        The fast docker-free nvidia-smi read (_refresh_gpu_bars) must supply the
+        count on its own, with NO estate state, and re-render the catalog."""
+        from club3090_tui_core.detect import GpuInfo
+
+        single = self._topo_entry("v/single", "single")
+        dual = self._topo_entry("v/dual", "dual")
+        m4 = self._topo_entry("v/m4", "multi4")
+        app, _, _ = make_app()
+
+        async def _two_gpus():
+            return [GpuInfo(index=0), GpuInfo(index=1)]
+
+        async with app.run_test(size=(160, 40)) as pilot:
+            await _settle(pilot)
+            pane = app.query_one("#catalog-pane", CatalogPane)
+            app._last_estate_state = None          # the estate poll has not landed
+            app._fast_gpu_count = None
+            app._catalog_gpu_count_seen = None
+            app._data._get_gpu_info = _two_gpus
+            pane.populate([single, dual, m4], None)
+            assert "v/m4" in {e.slug for e in pane._filtered_entries()}   # count unknown yet
+
+            app._refresh_gpu_bars()
+            for _ in range(5):
+                await pilot.pause()
+            assert app._last_estate_state is None
+            assert app._known_gpu_count() == 2
+            assert app._catalog_gpu_count_seen == 2
+            assert {e.slug for e in pane._filtered_entries()} == {"v/single", "v/dual"}
 
     @pytest.mark.asyncio
     async def test_catalog_multiword_filter_is_and(self):
@@ -2013,6 +2175,41 @@ class TestCatalogWired:
             nv.fit = FitVerdict(verdict="fits-clean", card="rtx-5090")
             text2 = ConfirmActionScreen._download_card_text(screen, nv)
             assert "no compatible hardware" not in text2
+
+    @pytest.mark.asyncio
+    async def test_supported_sm_miss_is_hidden_and_named(self):
+        """A slug whose supported_sm list leaves this card out (kv-calc gives
+        incompatible-hw with `supported_sm`, e.g. an sm_80-only slug on a 3090)
+        hides like a required_sm miss, and the warnings name the SMs it runs on
+        rather than asking for a newer GPU."""
+        from club3090_cockpit.data import FitVerdict
+
+        fv = FitVerdict.from_dict({
+            "verdict": "incompatible-hw", "supported_sm": [8.0], "card_sm": 8.6,
+            "error": "runs only on sm 8.0 (this card is sm_8.6)",
+        }, card="rtx-3090")
+        assert fv.supported_sm == [8.0] and fv.required_sm is None
+        assert fv.hw_requirement() == "runs only on sm 8.0"
+        assert FitVerdict(verdict="incompatible-hw", required_sm=9.0).hw_requirement() \
+            == "requires sm ≥ 9 (Hopper/Blackwell class)"
+
+        ok = self._label_entry("autoround-int4")
+        sm80 = self._label_entry("nvfp4")
+        sm80.fit = fv
+        app, _, _ = make_app()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            pane = app.query_one("#catalog-pane", CatalogPane)
+            pane.populate([ok, sm80], None)
+            assert [e.slug for e in pane._filtered_entries()] == ["x/autoround-int4"]
+            assert pane._incompatible_hidden_count() == 1
+
+            screen = ConfirmActionScreen.__new__(ConfirmActionScreen)
+            screen._serve_ctx = None
+            text = ConfirmActionScreen._download_card_text(screen, sm80)
+            assert "no compatible hardware detected" in text
+            assert "runs only on sm 8.0" in text and "sm_8.6" in text
+            assert "Hopper/Blackwell" not in text and "sm ≥" not in text
 
     @pytest.mark.asyncio
     async def test_catalog_hides_deprecated_by_default_and_h_reveals(self):
@@ -3688,7 +3885,9 @@ class TestBatch1OperateServingPanel:
             screen.query_one("#cc-slug", Select).value = "vllm/dual"
             screen.action_save()
             await pilot.pause()
-            assert captured["result"] == {"name": "coder", "slug": "vllm/dual", "gpus": "1,2"}
+            # #1939 §4: port (blank = the app picks a free one) and boot (False: [N] creates only).
+            assert captured["result"] == {"name": "coder", "slug": "vllm/dual", "gpus": "1,2",
+                                          "port": "", "boot": False}
 
         # The plan builder: a file write, no reconcile, correct cmd.
         plan = app._data.pod_create_plan("coder", "1,2", "vllm/dual")
@@ -3699,9 +3898,10 @@ class TestBatch1OperateServingPanel:
 
     @pytest.mark.asyncio
     async def test_pod_view_groups_gpus_with_placement_badge(self):
-        """C1 (#610 Phase C): the pod-view groups estate instances with
-        their GPUs stacked and a placement health badge fed by the D3 verdict —
-        ✓ placed / ⚠ MISMATCH — and lists free GPUs. Empty when no pods."""
+        """C1 (#610 Phase C), now the #1939 models list: each pod is a row with
+        its GPUs, port and a placement health badge fed by the D3 verdict —
+        ✓ placed / ⚠ MISMATCH — and the header names the free GPUs. With nothing
+        on the rig the create key still shows."""
         app, _, _ = make_app(target=ServingTarget())
         async with app.run_test(size=(120, 40)) as pilot:
             await _enter_operate(pilot)
@@ -3712,6 +3912,7 @@ class TestBatch1OperateServingPanel:
             orch._populate_pods(EstateState(gpus=[GpuInfo(index=0, mem_used_mib=1)]))
             empty = str(app.query_one("#pod-view", Static).render())
             assert "none yet" in empty and "N" in empty
+            assert app.query_one("#models-table", DataTable).display is False
 
             # Two pods on a 3-GPU rig: one placed-ok, one placement-mismatch;
             # GPU 2 free.
@@ -3726,13 +3927,525 @@ class TestBatch1OperateServingPanel:
             )
             orch._populate_pods(state)
             view = str(app.query_one("#pod-view", Static).render())
-            assert "Pods" in view
-            assert "chat" in view and "coder" in view          # both pod headers
-            assert "vllm/minimal" in view and ":8020" in view   # slug + port
-            assert "GPU0" in view and "GPU1" in view            # GPUs stacked under pods
-            assert "✓ placed" in view                           # ok badge (chat)
-            assert "MISMATCH" in view                           # ⚠ badge (coder)
+            assert "Models" in view and "2 pods" in view
             assert "free: GPU2" in view                         # GPU 2 unassigned
+            table = app.query_one("#models-table", DataTable)
+            assert table.display is True and table.row_count == 2
+            rows = [" ".join(str(c) for c in table.get_row_at(i)) for i in range(2)]
+            assert "chat" in rows[0] and "vllm/minimal" in rows[0] and ":8020" in rows[0]
+            assert "GPU0" in rows[0] and "GPU1" in rows[1]      # each pod's GPUs
+            assert "✓ placed" in rows[0]                        # ok badge (chat)
+            assert "MISMATCH" in rows[1]                        # ⚠ badge (coder)
+
+
+def _models_state() -> EstateState:
+    """#1939 fixture: 3 cards — pod alpha up on card 0 (answering), pod beta
+    down (card 2), and vllm-qwen started with switch.sh (not a pod) on card 1."""
+    return EstateState(
+        gpus=[GpuInfo(index=i, mem_used_mib=20000 if i < 2 else 3) for i in range(3)],
+        containers=[
+            ContainerInfo(name="club3090-alpha", kind="estate", host_port=8041),
+            ContainerInfo(name="vllm-qwen", kind="engine", host_port=8020, slug="vllm/dual"),
+        ],
+        estate_report={"active_estate": {"present": True, "instances": [
+            {"name": "alpha", "compose": "vllm/minimal", "gpus": [0], "port": 8041,
+             "running": True, "placement": {"placement": "ok"}},
+            {"name": "beta", "compose": "vllm/minimal", "gpus": [2], "port": 8042,
+             "running": False},
+        ]}},
+        model_ready={"club3090-alpha": "qwen3.8-4b"},
+    )
+
+
+def _qwen_on_card1() -> EstateTelemetry:
+    return EstateTelemetry(gpu_apps={1: [GpuCompApp(pid=1, used_mib=20000,
+                                                   container="vllm-qwen", gpu_index=1)]})
+
+
+class TestModelsView1939:
+    """#1939: every model on the rig in one list, a card per model, and one
+    selected target for the verbs that act on "the model"."""
+
+    @pytest.mark.asyncio
+    async def test_lists_pods_and_a_switch_model_on_its_card(self):
+        app, _, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            orch = app.query_one("#operate-orch-pane", OperateOrchPane)
+            orch._last_telemetry = _qwen_on_card1()
+            orch._populate_pods(_models_state())
+            table = app.query_one("#models-table", DataTable)
+            rows = [" ".join(str(c) for c in table.get_row_at(i)) for i in range(table.row_count)]
+            assert len(rows) == 3
+            assert "alpha" in rows[0] and "serving" in rows[0]
+            assert "beta" in rows[1] and "down" in rows[1]
+            assert "vllm-qwen" in rows[2] and "not a pod" in rows[2] and "GPU1" in rows[2]
+            # Free cards mean free: card 1 is held by the switch.sh model.
+            view = str(app.query_one("#pod-view", Static).render())
+            assert "free: (none)" in view
+
+    @pytest.mark.asyncio
+    async def test_free_gpu_hint_counts_cards_any_model_holds(self):
+        app, _, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            app._last_estate_state = _models_state()
+            assert app._pod_free_gpus() == [1]           # card map not read yet
+            app.query_one("#operate-orch-pane", OperateOrchPane)._last_telemetry = _qwen_on_card1()
+            assert app._pod_free_gpus() == []            # qwen holds card 1
+
+    @pytest.mark.asyncio
+    async def test_enter_on_a_row_opens_its_card_with_its_verbs(self):
+        from club3090_cockpit.app import ModelActionScreen
+        app, _, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            app._last_estate_state = st
+            app._apply_target(st)
+            orch = app.query_one("#operate-orch-pane", OperateOrchPane)
+            orch._populate_pods(st)
+            table = app.query_one("#models-table", DataTable)
+            table.focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelActionScreen)
+            assert app.screen.verbs() == ["down", "restart", "logs", "target"]
+            await pilot.press("escape")
+            await pilot.pause()
+            table.move_cursor(row=1)                      # beta, down
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelActionScreen)
+            assert app.screen.verbs() == ["up", "rm"]
+
+    @pytest.mark.asyncio
+    async def test_several_up_none_picked_k_refuses_with_a_hint(self):
+        app, _, wr = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            app._last_estate_state = st
+            app._apply_target(st)
+            assert app._target_container == "" and app._several_up()
+            app._serving_write("stop")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmActionScreen)
+
+    @pytest.mark.asyncio
+    async def test_several_up_none_picked_doctor_does_not_autodetect(self):
+        """With several models up and no target, Doctor must not show (or run) a
+        script's own pick: no plain health.sh / verify.sh, and the card says how
+        to pick a target."""
+        app, runner, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            st.model_ready = {"club3090-alpha": "qwen3.8-4b", "vllm-qwen": "qwen3.8-27b"}
+            app._last_estate_state = st
+            app._apply_target(st)
+            assert app._needs_pick()
+            before = len(runner.calls)
+            app.load_doctor()
+            await _settle(pilot)
+            app.query_one("#operate-tabs", TabbedContent).active = "tab-doctor"
+            await pilot.pause()
+            app.action_doctor_verify()
+            app.action_doctor_verify_full()
+            await _settle(pilot)
+            new = [" ".join(c) for c in runner.calls[before:]]
+            assert not any(c.endswith(("scripts/health.sh", "scripts/verify.sh",
+                                       "scripts/verify-full.sh")) for c in new), new
+            body = str(app.query_one("#doctor-health-body", Static).render())
+            assert "several models are up" in body
+
+    @pytest.mark.asyncio
+    async def test_picked_target_drives_k_b_doctor(self):
+        app, runner, wr = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            app._last_estate_state = st
+            app._apply_target(st)
+            alpha = next(r for r in app._model_rows if r.name == "alpha")
+            app._on_model_card(alpha, "target")
+            await pilot.pause()
+            assert app._target_container == "club3090-alpha"
+            assert app._target_url == "http://localhost:8041"
+            assert app._target_model == "qwen3.8-4b"
+            assert getattr(app._target_obj, "container", "") == "club3090-alpha"
+            # k on a pod target is pod.sh down, through the confirm gate.
+            app._serving_write("stop")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            assert app.screen._plan.cmd == ["bash", "scripts/pod.sh", "down", "alpha"]
+            app.pop_screen()
+            app._serving_write("restart")
+            await pilot.pause()
+            assert app.screen._plan.cmd == ["docker", "restart", "club3090-alpha"]
+            app.pop_screen()
+            await _settle(pilot)
+            # Doctor names the target: URL + CONTAINER, never autodetect.
+            assert any(c[:3] == ["env", "URL=http://localhost:8041", "CONTAINER=club3090-alpha"]
+                       and c[-1] == "scripts/health.sh" for c in runner.calls)
+            assert wr.started == []                       # nothing auto-fired
+
+    @pytest.mark.asyncio
+    async def test_card_up_is_gated_on_the_pods_cards(self):
+        app, _, wr = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            app._last_estate_state = st
+            app._apply_target(st)
+            beta = next(r for r in app._model_rows if r.name == "beta")
+            app._on_model_card(beta, "up")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            plan = app.screen._plan
+            assert plan.cmd == ["bash", "scripts/pod.sh", "up", "beta"] and plan.gpus == [2]
+            assert wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_force_keeps_the_plans_cards_and_target(self):
+        """The Force re-issue used to build a fresh ActionPlan, dropping the
+        plan's cards and target: a forced pod up then gated on EVERY card and its
+        teardown stopped every model on the rig."""
+        from club3090_cockpit.data import ReconcileResult
+        app, _, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            sent = []
+            app.dispatch_action = lambda plan: sent.append(plan)
+            for plan in (app._data.pod_up_plan("beta", [2]),
+                         app._data.pod_down_plan("beta")):
+                screen = ConfirmActionScreen(plan)
+                app.push_screen(screen)
+                await pilot.pause()
+                screen.set_reconcile(ReconcileResult(safe=False, action="x"))
+                screen.action_force()
+                await pilot.pause()
+            assert [(p.force, p.gpus, p.target) for p in sent] == [
+                (True, [2], ""), (True, None, "club3090-beta")]
+
+    @pytest.mark.asyncio
+    async def test_one_model_up_is_the_target_automatically(self):
+        app, _, _ = make_app(target=ServingTarget())
+        async with app.run_test(size=(140, 44)) as pilot:
+            await _enter_operate(pilot)
+            st = _models_state()
+            st.containers = [c for c in st.containers if c.name != "vllm-qwen"]
+            app._last_estate_state = st
+            app._apply_target(st)
+            assert app._target_container == "club3090-alpha"
+            assert app._target_url == "http://localhost:8041"
+
+
+def _addpod_state(pods=True) -> EstateState:
+    """#1939 §4 fixture: 4 cards. Pod alpha up on card 0 (port 8041); vllm-qwen,
+    a switch.sh model of vllm/minimal (not a pod) on card 1 at 8020, the slug's
+    default port; cards 2 and 3 free. pods=False drops alpha."""
+    instances = [{"name": "alpha", "compose": "vllm/minimal", "gpus": [0], "port": 8041,
+                  "running": True, "placement": {"placement": "ok"}}] if pods else []
+    containers = [ContainerInfo(name="vllm-qwen", kind="engine", host_port=8020,
+                                slug="vllm/minimal")]
+    if pods:
+        containers.insert(0, ContainerInfo(name="club3090-alpha", kind="estate", host_port=8041))
+    return EstateState(
+        gpus=[GpuInfo(index=i, mem_used_mib=20000 if i < 2 else 3) for i in range(4)],
+        containers=containers,
+        estate_report={"active_estate": {"present": bool(pods), "instances": instances}},
+        model_ready={"club3090-alpha": "qwen3.8-4b"} if pods else {},
+    )
+
+
+def _addpod_entry(slug="vllm/minimal", engine="vllm-stable", port=8020, container="c"):
+    from club3090_cockpit.data import CatalogEntry
+    from club3090_tui_core.registry import VariantRow
+    return CatalogEntry(row=VariantRow(
+        slug=slug, switch_engine="vllm", launch_engine="vllm", compose_dir="x",
+        file="mtp.yml", port=port, model="m", engine=engine, kvcalc_key="SKIP",
+        container=container, compose_path=f"models/m/vllm/compose/single/x/mtp.yml",
+        status="experimental", ctx_label="262K", status_note=""))
+
+
+class TestCatalogStartNamesCards1939:
+    """#1939: next to running models, a Catalog Start names its cards (as many as
+    the slug's TP, free or held by the Catalog model it replaces), so the gate and
+    switch.sh's preflight check only those; with nothing else running it names
+    none and checks every card, as before."""
+
+    async def _setup(self, app, pilot, state, entries):
+        await _enter_operate(pilot)
+        app.query_one("#operate-orch-pane", OperateOrchPane)._last_telemetry = _qwen_on_card1()
+        app._last_estate_state = state
+        app._variants = [e.row for e in entries]
+
+    @staticmethod
+    def _entries(target="llamacpp/mimo9b-single-vision", engine="llama-cpp-local"):
+        # vllm-qwen (card 1) is the switch.sh model of vllm/minimal: its row names it.
+        return (_addpod_entry(target, engine=engine, port=8094),
+                _addpod_entry("vllm/minimal", container="vllm-qwen"))
+
+    @pytest.mark.asyncio
+    async def test_next_to_a_pod_start_names_a_card_and_pins_it(self):
+        app, _, wr = make_app(target=ServingTarget())
+        e, qwen = self._entries()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, _addpod_state(), (e, qwen))
+            # alpha (pod) holds 0; qwen, which Start replaces, holds 1: card 1 first.
+            assert app._start_cards_for(e).cards == (1,)
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            screen = app.screen
+            plan = screen._plan
+            assert plan.cmd == ["bash", "scripts/switch.sh", e.slug]
+            assert plan.env == {"CLUB3090_GPU": "1"} and plan.gpus == [1]
+            assert plan.replaces_catalog is True
+            assert "Start  on GPU 1" in str(screen.query_one("#confirm-body", Static).render())
+            assert wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_with_only_the_catalog_model_running_nothing_changes(self):
+        app, _, _ = make_app(target=ServingTarget())
+        e, qwen = self._entries()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, _addpod_state(pods=False), (e, qwen))
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            plan = app.screen._plan
+            assert plan.env is None and plan.gpus is None and plan.replaces_catalog is False
+            assert "Start  " not in str(app.screen.query_one("#confirm-body", Static).render())
+
+    @pytest.mark.asyncio
+    async def test_a_dual_slug_takes_a_run_of_two(self):
+        app, _, _ = make_app(target=ServingTarget())
+        e, qwen = self._entries("vllm/dual", engine="vllm-stable")
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, _addpod_state(), (e, qwen))
+            assert app._start_cards_for(e).cards == (1, 2)
+            st = _addpod_state()
+            st.gpus = st.gpus[:2]                          # two cards: alpha holds one
+            app._last_estate_state = st
+            sc = app._start_cards_for(e)
+            assert sc.cards == () and "needs 2 GPUs" in sc.note
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            assert app.screen._plan.env is None           # every card, as before
+            assert "checks every GPU" in str(app.screen.query_one("#confirm-body", Static).render())
+
+    @pytest.mark.asyncio
+    async def test_the_gemma_engines_name_no_cards(self):
+        app, _, _ = make_app(target=ServingTarget())
+        e, qwen = self._entries("vllm/gemma-12b-qat-w4a16-single", engine="vllm-gemma4-unified")
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, _addpod_state(), (e, qwen))
+            sc = app._start_cards_for(e)
+            assert sc.cards == () and "Known incompatibility" in sc.note
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            assert app.screen._plan.env is None
+
+    @pytest.mark.asyncio
+    async def test_card_and_footer_say_what_start_replaces(self):
+        from club3090_cockpit.data import ReconcileResult
+        app, _, _ = make_app(target=ServingTarget())
+        e, qwen = self._entries()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, _addpod_state(), (e, qwen))
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            screen = app.screen
+            screen.set_reconcile(ReconcileResult(
+                safe=True, pending_gpus=[1],
+                replaces=[ContainerInfo(name="vllm-qwen", kind="engine", slug="vllm/minimal", gpus="1")],
+                stays_up=[ContainerInfo(name="club3090-alpha", kind="estate", gpus="0")]))
+            await pilot.pause()
+            body = str(screen.query_one("#confirm-body", Static).render())
+            assert "replaces" in body and "vllm/minimal on GPU 1" in body
+            assert "stays up" in body and "GPU 0" in body
+            assert _serve_footer_desc(screen, "enter").endswith("(replaces vllm/minimal)")
+
+
+class TestCatalogAddAsPod1939:
+    """#1939 §4: the Catalog serve card offers "Add as pod" next to Start — the
+    slug as a pod on free cards, booted next to what's running, gated on its own
+    cards only."""
+
+    async def _setup(self, app, pilot, monkeypatch, state=None, entries=()):
+        import club3090_cockpit.data as cdata
+        monkeypatch.setattr(cdata, "host_port_free", lambda port: True)
+        await _enter_operate(pilot)
+        app.query_one("#operate-orch-pane", OperateOrchPane)._last_telemetry = _qwen_on_card1()
+        app._last_estate_state = state if state is not None else _addpod_state()
+        app._variants = [e.row for e in entries]
+
+    @pytest.mark.asyncio
+    async def test_offer_prefills_free_cards_a_free_port_and_a_name(self, monkeypatch):
+        app, _, _ = make_app(target=ServingTarget())
+        one, two = _addpod_entry(), _addpod_entry("vllm/dual", port=8010)
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(one, two))
+            off = app._pod_offer_for(one)                 # TP 1
+            assert (off.cards, off.port, off.name, off.blocked) == ((2,), 8040, "minimal", "")
+            off2 = app._pod_offer_for(two)                # TP 2: the free run 2,3
+            assert (off2.cards, off2.port, off2.tp) == ((2, 3), 8030, 2)
+
+    @pytest.mark.asyncio
+    async def test_port_steps_off_a_running_model_on_the_slugs_default(self, monkeypatch):
+        """The bug the offer fixes: with no pods, estate_cli's own default for a pod
+        of vllm/minimal is 8020 (its port + 20 x 0), which the switch.sh model of
+        the same slug already holds."""
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, state=_addpod_state(pods=False), entries=(e,))
+            assert 8020 + 20 * len(app._estate_pods()) == 8020   # estate_cli's pick: taken
+            assert app._pod_offer_for(e).port == 8021
+            import club3090_cockpit.data as cdata
+            monkeypatch.setattr(cdata, "host_port_free", lambda port: port != 8021)
+            assert app._pod_offer_for(e).port == 8022            # a port the host holds too
+
+    @pytest.mark.asyncio
+    async def test_serve_card_offers_p_with_cards_port_and_what_it_stops(self, monkeypatch):
+        app, _, wr = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(e,))
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, ConfirmActionScreen)
+            assert screen.check_action("add_as_pod", ()) is True
+            body = str(screen.query_one("#confirm-body", Static).render())
+            assert "Add as pod" in body and "GPU 2" in body and "port 8040" in body
+            assert "stops nothing" in body
+            assert wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_p_opens_the_prefilled_modal_and_builds_one_gated_write(self, monkeypatch):
+        from club3090_cockpit.app import PodCreateScreen
+        app, _, wr = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(e,))
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            app.screen.action_add_as_pod()
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, PodCreateScreen)
+            assert modal.query_one("#cc-name", Input).value == "minimal"
+            assert modal.query_one("#cc-gpus", Input).value == "2"
+            assert modal.query_one("#cc-port", Input).value == "8040"
+            assert modal.query_one("#cc-slug", Select).value == "vllm/minimal"
+            modal.action_save()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            plan = app.screen._plan
+            assert plan.kind == "pod_add" and plan.requires_reconcile is True
+            assert plan.cmd == ["bash", "scripts/pod.sh", "create", "minimal", "--gpus", "2",
+                                "--slug", "vllm/minimal", "--port", "8040", "--up"]
+            assert plan.gpus == [2]
+            assert wr.started == []                       # nothing until confirmed
+
+    @pytest.mark.asyncio
+    async def test_unavailable_on_the_uuid_incompatible_engines(self, monkeypatch):
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry("vllm/gemma-12b-qat-w4a16-single", engine="vllm-gemma4-unified", port=8039)
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(e,))
+            off = app._pod_offer_for(e)
+            assert off.blocked and "Known incompatibility" in off.blocked
+            app._serve_confirm_for(e)
+            await pilot.pause()
+            screen = app.screen
+            assert screen.check_action("add_as_pod", ()) is False
+            assert "unavailable" in str(screen.query_one("#confirm-body", Static).render())
+            screen.action_add_as_pod()                     # a no-op
+            await pilot.pause()
+            assert app.screen is screen
+
+    @pytest.mark.asyncio
+    async def test_unavailable_without_enough_free_cards(self, monkeypatch):
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry("vllm/dual", port=8010)          # TP 2
+        st = _addpod_state()
+        st.gpus = st.gpus[:3]                              # cards 0-2: only card 2 free
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, state=st, entries=(e,))
+            assert app._pod_offer_for(e).blocked == "needs 2 free GPUs; free now: 2"
+
+    @pytest.mark.asyncio
+    async def test_p_on_start_and_stop_cards_only(self, monkeypatch):
+        """Start (not serving) and stop (the serving slug: a second copy as a pod)
+        offer [p]; the download cards and the generic confirm never do."""
+        from club3090_cockpit.data import PodOffer
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        off = PodOffer(slug=e.slug, name="minimal", cards=(2,), port=8040)
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(e,))
+            for mode, want in (("start", True), ("stop", True),
+                               ("download", False), ("downloading", False)):
+                screen = ConfirmActionScreen(app._data.serve(e.slug),
+                                             serve_ctx=ServeContext(mode=mode, entry=e, pod_offer=off))
+                app.push_screen(screen)
+                await pilot.pause()
+                assert screen.check_action("add_as_pod", ()) is want, mode
+                if want:
+                    assert "Add as pod" in str(screen.query_one("#confirm-body", Static).render()), mode
+                app.pop_screen()
+                await pilot.pause()
+            legacy = ConfirmActionScreen(app._data.pod_up_plan("alpha", [0]))
+            app.push_screen(legacy)
+            await pilot.pause()
+            assert legacy.check_action("add_as_pod", ()) is False
+
+    @pytest.mark.asyncio
+    async def test_the_serving_slugs_card_offers_a_second_copy(self, monkeypatch):
+        """Found live: on the card of the slug switch.sh is serving, c3 shows Stop
+        (mode "stop"), and the first build left [p] off it, so a second copy of
+        the serving model couldn't be added as a pod."""
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, entries=(e,))
+            app._catalog_serving_slug = e.slug
+            app._catalog_container = lambda: ContainerInfo(
+                name="vllm-qwen", kind="engine", host_port=8020, slug=e.slug)
+            ctx = app._serve_context_for(e)
+            assert ctx.mode == "stop"
+            assert ctx.pod_offer is not None and ctx.pod_offer.cards == (2,)
+            assert ctx.pod_offer.port == 8040          # past alpha's 8041 and qwen's 8020
+
+    @pytest.mark.asyncio
+    async def test_new_pod_with_a_blank_port_gets_a_free_one(self, monkeypatch):
+        """[N] (create only) gets the same port fix: a blank port is picked by the
+        app, not left to estate_cli's pods-only default."""
+        app, _, _ = make_app(target=ServingTarget())
+        e = _addpod_entry()
+        async with app.run_test(size=(140, 44)) as pilot:
+            await self._setup(app, pilot, monkeypatch, state=_addpod_state(pods=False), entries=(e,))
+            app._on_pod_create({"name": "x", "slug": "vllm/minimal", "gpus": "2",
+                                "port": "", "boot": False})
+            await pilot.pause()
+            plan = app.screen._plan
+            assert plan.kind == "pod_create" and plan.requires_reconcile is False
+            assert plan.cmd[-2:] == ["--port", "8021"]
+
+
+def test_pod_incompatible_engines_match_pods_md():
+    """The engines "Add as pod" refuses are the ones docs/PODS.md's "Known
+    incompatibility" names: the list there drifted once (#1936)."""
+    import re as _re
+    from club3090_cockpit.data import POD_UUID_INCOMPATIBLE_ENGINES
+    doc = (Path(__file__).resolve().parents[3] / "docs" / "PODS.md").read_text(encoding="utf-8")
+    start = doc.index("### ⚠️ Known incompatibility")
+    end = doc.index("\n## ", start)
+    named = set(_re.findall(r"^- `(vllm-[a-z0-9-]+)`", doc[start:end], _re.M))
+    assert named == set(POD_UUID_INCOMPATIBLE_ENGINES), named
 
 
 class TestF9SlugMasquerade:
@@ -4149,6 +4862,42 @@ class TestBatch1PowerCapCard:
             assert "power:" in bar
             assert "312 / 370 W" in bar
             assert "cap 230W" in bar  # capped card annotates the active cap
+
+    @pytest.mark.asyncio
+    async def test_gpu_card_shows_sm_clock_and_throttle_tag(self):
+        """#1813 — each card shows its SM clock now / max on the line straight under
+        power:, and a busy card the driver is holding back says why; an unreported
+        field is "—"."""
+        gpus = [
+            GpuInfo(index=0, mem_used_mib=18 * 1024, mem_total_mib=24 * 1024,
+                    utilization=99, power_draw_w=230, power_limit_w=230, temp_c=83,
+                    clock_sm_mhz=1665, clock_max_sm_mhz=2115, clock_event_reasons=0x4),
+            GpuInfo(index=1, mem_used_mib=18 * 1024, mem_total_mib=24 * 1024,
+                    utilization=97, power_draw_w=180, power_limit_w=230, temp_c=91,
+                    clock_sm_mhz=555, clock_max_sm_mhz=2100, clock_event_reasons=0x40),
+            # an older driver / card that reports neither clock nor reason
+            GpuInfo(index=2, mem_used_mib=1024, mem_total_mib=24 * 1024, utilization=5),
+            # idle: sw_power_cap alone at 0 % util is a driver blip, not a cause
+            GpuInfo(index=3, mem_used_mib=1, mem_total_mib=24 * 1024, utilization=0,
+                    clock_sm_mhz=210, clock_max_sm_mhz=2100, clock_event_reasons=0x4),
+        ]
+        app, _, _ = make_app(gpus=gpus, target=ServingTarget(gpus=gpus))
+        async with app.run_test(size=(120, 60)) as pilot:
+            await _enter_operate(pilot)
+            # a second estate poll — the existing GPU repaint — fills cards 2-3,
+            # which mount (async) on the first pass
+            app._periodic_estate_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            bars = [str(app.query_one(f"#gpu{i}-bar", Static).render()) for i in range(4)]
+            lines0 = bars[0].splitlines()
+            at = next(i for i, ln in enumerate(lines0) if "power:" in ln)
+            assert lines0[at + 1] == "  clock: 1,665 / 2,115 MHz (power cap)"
+            assert "clock: 555 / 2,100 MHz (thermal)" in bars[1]
+            assert "clock: — / — MHz" in bars[2]
+            assert "(" not in bars[2].split("clock:", 1)[1]  # no tag without a reason
+            assert "clock: 210 / 2,100 MHz" in bars[3]
+            assert "power cap" not in bars[3]
 
     @pytest.mark.asyncio
     async def test_cap_write_repolls_estate(self, monkeypatch):
@@ -4742,6 +5491,18 @@ class TestCrossRigBenchmarksViaExplain:
             # carries the slug's own our-rig detail.)
             assert any(r.engine == "llamacpp" for r in screen._cross_rig)
             assert all(r.engine != "vllm" for r in screen._cross_rig)
+
+    def test_report_md_engine_family_qengine(self):
+        """A rebench REPORT.md's Container line names the engine (#1846: a QEngine run). Before
+        the classifier knew `qengine-` it resolved to 'unknown', so the run matched no bar."""
+        from club3090_cockpit.app import _bench_row_matches
+        from club3090_cockpit.data import BenchRow, _engine_family_from_report_md
+
+        meta = "- **Container:** `qengine-qwen38-flash-next-dual` (port 8198)"
+        assert _engine_family_from_report_md(meta) == "qengine"
+        row = BenchRow(model="qwen3.8-flash-next", engine="qengine", topology="dual")
+        assert _bench_row_matches(row, "qwen3.8-flash-next", "qengine") is True
+        assert _bench_row_matches(row, "qwen3.8-flash-next", "vllm-stable") is False
 
     def test_bench_row_matcher_engine_family(self):
         """The (model, engine) matcher: model exact, engine by FAMILY.
@@ -5762,23 +6523,36 @@ class TestEstateExtrasWired:
             await pilot.press("X")  # rm
             await pilot.pause()
             assert isinstance(app.screen, ConfirmActionScreen)
-            assert app.screen._plan.cmd == ["docker", "rm", "vllm-qwen36-27b-dual"]
+            # A running container: docker refuses a plain rm, so -f up front,
+            # aimed at that container only (#1939).
+            assert app.screen._plan.cmd == ["docker", "rm", "-f", "vllm-qwen36-27b-dual"]
+            assert app.screen._plan.target == "vllm-qwen36-27b-dual"
             assert app.screen._plan.requires_reconcile is True  # frees a GPU → gated
 
     @pytest.mark.asyncio
     async def test_container_rm_refused_when_unsafe(self):
-        """rm of a live container → reconcile unsafe → refused (no write)."""
+        """rm is refused while another write is in flight on its cards (the one
+        collision a single-container write still has, #1939); without one it
+        reaches the runner, and its teardown stops nothing else."""
+        import time as _t
         wr = FakeWriteRunner()
         responses = fake_responses(**{"docker ps": ok(DOCKER_PS_ENGINE)})
         gpus = [GpuInfo(index=0, mem_used_mib=22000), GpuInfo(index=1, mem_used_mib=1)]
-        app, _, _ = make_app(
+        app, runner, _ = make_app(
             responses=responses, gpus=gpus, target=ServingTarget(gpus=gpus), write_runner=wr
         )
         async with app.run_test(size=(120, 40)) as pilot:
             await _settle(pilot)
+            app._data._pending_claims["in-flight"] = (frozenset({0, 1}), _t.monotonic() + 60)
             app.dispatch_action(app._data.container_rm("vllm-qwen36-27b-dual"))
             await _settle(pilot)
             assert wr.started == []  # refused at the gate
+            app._data._pending_claims.clear()
+            app.dispatch_action(app._data.container_rm(
+                "vllm-qwen36-27b-dual", force=True, force_reason="remove it"))
+            await _settle(pilot)
+            assert [s["cmd"] for s in wr.started] == [["docker", "rm", "-f", "vllm-qwen36-27b-dual"]]
+            assert not [c for c in runner.calls if c[:2] == ["docker", "stop"]]
 
 
 # ===========================================================================
@@ -12946,9 +13720,25 @@ class TestProfileTemplateDerivation:
         except (OSError, _sp.TimeoutExpired):
             pass
         core_opts = [o for o in opts if o.slug not in _local]
-        assert len(core_opts) == 10, (
-            f"expected 10 curated reps, got {len(core_opts)}: "
+        # DERIVED, not hard-coded. This was `== 10`, bumped by hand as groups appeared
+        # (7 → 8 → 10); the SGLang tier (#1237: dual / multi4 / multi8) and the
+        # ExLlamaV3 dual slug took it to 14 and it sat red on master for weeks, so the
+        # tripwire had stopped being read. What it guards is "exactly one rep per
+        # curated (family, topology) group, none missing" — count the groups the
+        # registry actually has, with the same helpers profile_templates groups by.
+        from club3090_cockpit.app import _canon_engine_family, _variant_topology
+        curated_groups = {
+            (_canon_engine_family(v.engine) or v.engine, _variant_topology(v) or "—")
+            for v in variants if v.slug and v.slug not in _local
+        }
+        assert len(core_opts) == len(curated_groups), (
+            f"expected one curated rep per (family, topology) group "
+            f"({len(curated_groups)}: {sorted(curated_groups)}), got {len(core_opts)}: "
             f"{[o.slug for o in core_opts]} (local: {sorted(_local)})"
+        )
+        assert len(curated_groups) >= 10, (
+            f"only {len(curated_groups)} curated groups — the registry emit lost engines "
+            f"or topologies (there were 10 by 2026-08-29): {sorted(curated_groups)}"
         )
 
         # The 1-card rig default must be FUNCTIONAL + non-incubating — ideally the
@@ -13014,11 +13804,25 @@ class TestRigTopologyLadder:
         assert default_profile_template(opts, 8) == "vllm/multi8"
 
     def test_counts_without_a_topology_take_the_largest_that_fits(self):
-        """3 -> dual (no multi3 composes exist), 5-7 -> multi4, >8 -> multi8.  The
-        alternative — inventing multi3/multi5 — names slugs the registry does not
-        have."""
+        """5-7 -> multi4, >8 -> multi8.  The alternative — inventing multi5 — names
+        slugs the registry does not have.  3 cards try multi3 first (QEngine's
+        three-card slugs, in the ladder since QEngine became MIT, 2026-11-13): a
+        functional multi3 slug is the 3-card default; with none, or only a
+        non-functional one, the rig degrades to dual."""
         opts = profile_templates(self._full_ladder_rows())
         assert default_profile_template(opts, 3) == "vllm/dual"
+        with_multi3 = self._full_ladder_rows() + [
+            self._mk("qengine/qwen38-27b-multi3", "qengine",
+                     "models/q/qengine/compose/multi3/redhat-int4/mtp.yml", status="caveats"),
+        ]
+        assert (default_profile_template(profile_templates(with_multi3), 3)
+                == "qengine/qwen38-27b-multi3")
+        with_experimental_multi3 = self._full_ladder_rows() + [
+            self._mk("qengine/qwen38-27b-multi3", "qengine",
+                     "models/q/qengine/compose/multi3/redhat-int4/mtp.yml", status="experimental"),
+        ]
+        assert (default_profile_template(profile_templates(with_experimental_multi3), 3)
+                == "vllm/dual")
         for n in (5, 6, 7):
             assert default_profile_template(opts, n) == "vllm/multi4", f"{n} cards"
         assert default_profile_template(opts, 16) == "vllm/multi8"
@@ -13064,8 +13868,9 @@ class TestRigTopologyLadder:
 
         assert _topology_ladder(1) == ["single"]
         assert _topology_ladder(2) == ["dual", "single"]
-        assert _topology_ladder(4) == ["multi4", "dual", "single"]
-        assert _topology_ladder(8) == ["multi8", "multi4", "dual", "single"]
+        assert _topology_ladder(3) == ["multi3", "dual", "single"]
+        assert _topology_ladder(4) == ["multi4", "multi3", "dual", "single"]
+        assert _topology_ladder(8) == ["multi8", "multi4", "multi3", "dual", "single"]
         # Degenerate inputs must not produce an empty ladder.
         assert _topology_ladder(0) == ["single"]
 
@@ -14497,22 +15302,26 @@ class TestSettings:
 
     @pytest.mark.asyncio
     async def test_apply_settings_persists_and_applies(self):
+        """MODEL_DIR → club3090.env, HF_TOKEN → secrets.env (the settings
+        switch.sh reads, #1466); the logging switch stays c3's own."""
         import os
         from club3090_cockpit import __main__ as M
+        cfg = Path(os.environ["CLUB3090_CONFIG_DIR"])
         app, _, _ = make_app()
         async with app.run_test(size=(120, 40)) as pilot:
             await _settle(pilot)
             app.apply_settings(
-                model_dir="/tmp/my-models",
+                model_dir="/data/my-models",
                 hf_token="hf_secret123",
                 log_enabled=True,
             )
             await _settle(pilot)
-            assert app._data.weights_model_dir() == "/tmp/my-models"
+            assert app._data.weights_model_dir() == "/data/my-models"
             assert os.environ.get("HF_TOKEN") == "hf_secret123"
+            assert "MODEL_DIR=/data/my-models\n" in (cfg / "club3090.env").read_text()
+            assert "HF_TOKEN=hf_secret123\n" in (cfg / "secrets.env").read_text()
             s = M.load_settings()
-            assert s.get("model_dir") == "/tmp/my-models"
-            assert s.get("hf_token") == "hf_secret123"
+            assert "model_dir" not in s and "hf_token" not in s
             assert s.get("logging_enabled") is True
 
     @pytest.mark.asyncio
@@ -14530,22 +15339,25 @@ class TestSettings:
             assert os.environ.get("HF_TOKEN") == "hf_first"
 
     @pytest.mark.asyncio
-    async def test_director_placement_persists_to_repo_env(self, tmp_path):
+    async def test_director_placement_persists_to_the_settings(self, tmp_path):
         """Director placement (CPU/GPU0/GPU1) persists to STUDIO_DIRECTOR_DEVICE in
-        the repo .env — what gpu-mode reads on the next ai-studio start."""
+        club3090.env (#1466) — what gpu-mode reads on the next ai-studio start."""
+        import os
+        store = Path(os.environ["CLUB3090_CONFIG_DIR"]) / "club3090.env"
         app, _, _ = make_app()
         async with app.run_test(size=(120, 40)) as pilot:
             await _settle(pilot)
-            app._data.repo_root = tmp_path                 # write the .env to a temp dir
+            app._data.repo_root = tmp_path                 # a checkout with no .env
             assert app._data.director_device() == "gpu0"
             app.apply_settings(model_dir="", hf_token="", director_device="cpu")
             await _settle(pilot)
             assert app._data.director_device() == "cpu"
-            assert "STUDIO_DIRECTOR_DEVICE=cpu" in (tmp_path / ".env").read_text()
+            assert "STUDIO_DIRECTOR_DEVICE=cpu" in store.read_text()
+            assert not (tmp_path / ".env").exists()
             # re-applying the same value is a no-op (no duplicate line)
             app.apply_settings(model_dir="", hf_token="", director_device="cpu")
             await _settle(pilot)
-            assert (tmp_path / ".env").read_text().count("STUDIO_DIRECTOR_DEVICE=") == 1
+            assert store.read_text().count("STUDIO_DIRECTOR_DEVICE=") == 1
 
     @pytest.mark.asyncio
     async def test_apply_persisted_settings_on_fresh_app(self):
@@ -14874,3 +15686,296 @@ class TestCatalogSort:
         M.apply_persisted_settings(app3, {})
         async with app3.run_test(size=(120, 40)):
             assert app3.query_one("#catalog-pane", CatalogPane)._sort_mode == "model"
+
+
+# ===========================================================================
+# #1814 — Catalog · [W] a slug's weights folders, and removing them
+# ===========================================================================
+
+from club3090_cockpit.app import WeightsScreen  # noqa: E402
+
+WEIGHTS_SHOW_JSON = json.dumps({
+    "slug": "vllm/dual", "status": "production", "model_dir": "/models-fx",
+    "folders": [
+        {"path": "/models-fx/qwen-awq", "resolved": "/disk2/qwen-awq", "linked": True,
+         "role": "main", "recipes": ["qwen3.6-27b:awq"], "mounts": [], "state": "complete",
+         "size_bytes": 20 * 1024 ** 3, "file_count": 9,
+         "users": [{"slug": "vllm/dual-old", "status": "deprecated", "needs_files": True}]},
+        {"path": "/models-fx/qwen-drafter", "resolved": "/models-fx/qwen-drafter", "linked": False,
+         "role": "draft", "recipes": ["qwen3.6-27b:dflash"], "mounts": [], "state": "missing",
+         "size_bytes": 0, "file_count": 0, "users": []},
+        {"path": "/models-fx/qwen-gguf", "resolved": "/models-fx/qwen-gguf", "linked": False,
+         "role": "mmproj", "recipes": ["qwen3.6-27b:gguf_mmproj_f16"], "mounts": [], "state": "complete",
+         "size_bytes": 75 * 1024 ** 3, "file_count": 37, "recipe_bytes": 1024 ** 3, "users": []},
+    ],
+    "warnings": [],
+})
+
+
+def _weights_plan(exit_code, *, allow_shared=False, refusals=None):
+    return json.dumps({
+        "slug": "vllm/dual", "dry_run": True, "allow_shared": allow_shared,
+        "folders": ["/models-fx/qwen-awq"],
+        "targets": [
+            {"path": "/models-fx/qwen-awq/model-00001.safetensors", "resolved": "/disk2/qwen-awq/model-00001.safetensors",
+             "folder": "/models-fx/qwen-awq", "recipe": "qwen3.6-27b:awq", "bytes": 10 * 1024 ** 3,
+             "freed_bytes": 10 * 1024 ** 3, "ino": 1, "bookkeeping": False},
+            {"path": "/models-fx/qwen-awq/.cache/huggingface/download/model-00001.safetensors.metadata",
+             "resolved": "/disk2/qwen-awq/.cache/huggingface/download/model-00001.safetensors.metadata",
+             "folder": "/models-fx/qwen-awq", "recipe": "qwen3.6-27b:awq", "bytes": 4096,
+             "freed_bytes": 4096, "ino": 2, "bookkeeping": True},
+        ],
+        "dirs": [], "links": [], "total_bytes": 10 * 1024 ** 3 + 4096, "freed_bytes": 10 * 1024 ** 3 + 4096,
+        "refusals": refusals or [], "notes": [], "digest": "abc123def4567890", "exit": exit_code,
+    })
+
+
+SHARED_REFUSAL = [{"code": "shared", "overridable": True, "folder": "/models-fx/qwen-awq",
+                   "message": "1 file(s) in /models-fx/qwen-awq are needed by 1 other slug(s)",
+                   "slugs": [{"slug": "vllm/dual-old", "status": "deprecated"}]}]
+HARD_REFUSAL = [{"code": "container", "overridable": False, "folder": "/models-fx/qwen-awq",
+                 "message": "vllm-qwen is running and mounts /models-fx — stop it first"}]
+
+
+class TestCatalogWeights:
+    """[W] shows each weights folder (path, resolved path, state, size, other
+    users); [x] is a dry run that lists exactly what goes; ⏎ hands the plan,
+    pinned by its digest, to the standard confirm gate.  Refusals come from
+    weights.sh and leave no way to remove — except the explicit [A] for files
+    other slugs need."""
+
+    @staticmethod
+    def _responses(plan_json, allow_json=None):
+        r = {"weights.sh show vllm/dual --json": ok(WEIGHTS_SHOW_JSON)}
+        if allow_json is not None:
+            # more specific first: FakeRunner takes the FIRST substring match
+            r["weights.sh remove vllm/dual --dry-run --allow-shared"] = ok(allow_json)
+        r["weights.sh remove vllm/dual --dry-run"] = ok(plan_json)
+        return fake_responses(**r)
+
+    async def _open(self, app, pilot):
+        await _settle(pilot)
+        app.query_one("#catalog-table", DataTable).move_cursor(row=0)
+        await pilot.press("W")
+        await _settle(pilot)
+        assert isinstance(app.screen, WeightsScreen)
+        return str(app.screen.query_one("#weights-body", Static).render())
+
+    @pytest.mark.asyncio
+    async def test_shows_each_folder(self):
+        app, runner, wr = make_app(responses=self._responses(_weights_plan(0)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            body = await self._open(app, pilot)
+            assert "/models-fx/qwen-awq" in body and "→ /disk2/qwen-awq" in body  # symlink resolved
+            assert "complete" in body and "20.00 GiB" in body and "9 file(s)" in body
+            assert "also used by 1" in body and "vllm/dual-old" in body and "deprecated" in body
+            assert "draft" in body and "missing" in body and "no other slug uses it" in body
+            # a projector in a bucket of quants: the folder's size AND its own
+            assert "75.00 GiB" in body and "this recipe's files: 1.00 GiB" in body
+            show = [c for c in runner.calls if "weights.sh" in " ".join(c)]
+            assert show and show[0][:5] == ["bash", "scripts/weights.sh", "show", "vllm/dual", "--json"]
+            assert "--model-dir" in show[0]               # looks where the catalog looks
+            assert wr.started == []                       # a read — nothing written
+
+    @pytest.mark.asyncio
+    async def test_dry_run_lists_exactly_what_goes_then_confirm_gate(self):
+        app, runner, wr = make_app(responses=self._responses(_weights_plan(0)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await self._open(app, pilot)
+            await pilot.press("x")
+            await _settle(pilot)
+            body = str(app.screen.query_one("#weights-body", Static).render())
+            assert "dry run" in str(app.screen.query_one("#weights-title", Label).render())
+            assert "delete  model-00001.safetensors  10.00 GiB" in body
+            assert "→ /disk2/qwen-awq/model-00001.safetensors" in body
+            assert "1 bookkeeping file(s)" in body and "frees 10.00 GiB" in body
+            assert wr.started == []                       # the dry run deletes nothing
+            await pilot.press("enter")                    # → the standard confirm gate
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            plan = app.screen._plan
+            assert plan.kind == "weights_remove" and plan.requires_reconcile is False
+            assert plan.cmd[:6] == ["bash", "scripts/weights.sh", "remove", "vllm/dual", "--yes", "--digest"]
+            assert plan.cmd[6] == "abc123def4567890"      # pinned to the dry run just shown
+            assert "--allow-shared" not in plan.cmd
+            assert wr.started == []                       # still nothing until confirmed
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("enter")                    # confirm → gated executor
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(wr.started) == 1 and wr.started[0]["cmd"] == plan.cmd
+
+    @pytest.mark.asyncio
+    async def test_shared_files_refuse_until_explicitly_overridden(self):
+        app, runner, wr = make_app(responses=self._responses(
+            _weights_plan(3, refusals=SHARED_REFUSAL),
+            allow_json=_weights_plan(0, allow_shared=True, refusals=SHARED_REFUSAL)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await self._open(app, pilot)
+            await pilot.press("x")
+            await _settle(pilot)
+            screen = app.screen
+            body = str(screen.query_one("#weights-body", Static).render())
+            assert "✗ refused" in body and "[shared]" in body and "vllm/dual-old" in body
+            assert screen.check_action("remove", ()) is False   # ⏎ can't remove
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.screen is screen                         # no confirm opened
+            await pilot.press("A")                              # explicit override
+            await _settle(pilot)
+            assert any("--allow-shared" in c for c in runner.calls if "weights.sh" in " ".join(c))
+            body = str(screen.query_one("#weights-body", Static).render())
+            assert "⚠ overridden" in body
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            assert "--allow-shared" in app.screen._plan.cmd
+            assert "INCLUDING files other slugs need" in app.screen._plan.description
+            assert wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_leftover_folder_with_the_weights_gone_is_still_removable(self):
+        """The weights already gone (an older remove, a hand delete) and only empty
+        folders left: the folder still exists, so the slug reads as a partial download
+        and its card offers [x] — which must clear it, not say nothing can be removed."""
+        plan = json.loads(_weights_plan(0))
+        plan.update({"targets": [], "total_bytes": 0, "freed_bytes": 0,
+                     "dirs": ["/models-fx/qwen-awq/.cache/huggingface", "/models-fx/qwen-awq/.cache",
+                              "/models-fx/qwen-awq"],
+                     "notes": ["the weights are already gone; only the download's bookkeeping and empty "
+                               "folders are left, which keep the folder on disk"]})
+        app, _, wr = make_app(responses=self._responses(json.dumps(plan)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await self._open(app, pilot)
+            await pilot.press("x")
+            await _settle(pilot)
+            screen = app.screen
+            body = str(screen.query_one("#weights-body", Static).render())
+            assert "rmdir" in body and "already gone" in body
+            assert "nothing to delete" not in body and "Nothing can be removed" not in body
+            assert screen.check_action("remove", ()) is True
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionScreen)
+            assert app.screen._plan.cmd[6] == "abc123def4567890"
+            assert "3 empty folder(s)" in app.screen._plan.description
+            assert "no weights left to free" in app.screen._plan.description
+            assert wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_hard_refusal_leaves_no_way_to_remove(self):
+        app, _, wr = make_app(responses=self._responses(_weights_plan(4, refusals=HARD_REFUSAL)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await self._open(app, pilot)
+            await pilot.press("x")
+            await _settle(pilot)
+            screen = app.screen
+            body = str(screen.query_one("#weights-body", Static).render())
+            assert "✗ refused" in body and "[container]" in body
+            assert screen.check_action("remove", ()) is False
+            assert screen.check_action("allow_shared", ()) is False   # not overridable
+            await pilot.press("A")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.screen is screen and wr.started == []
+
+    @pytest.mark.asyncio
+    async def test_show_failure_is_reported_not_raised(self):
+        app, _, _ = make_app(responses=fake_responses(**{
+            "weights.sh show vllm/dual --json": RunResult(returncode=1, stdout="", stderr="[weights] ERROR: boom")}))
+        async with app.run_test(size=(140, 50)) as pilot:
+            body = await self._open(app, pilot)
+            assert "weights.sh show failed" in body and "boom" in body
+            assert app.screen.check_action("plan", ()) is False
+
+    # ── the ⏎ serve card: where the weights are, and [x] (#1814 follow-up) ────────
+
+    @staticmethod
+    async def _card(app, pilot, state):
+        """⏎ on catalog row 0 (vllm/dual) with its weights set to ``state`` under a
+        known model dir → the serve card and its rendered body."""
+        from club3090_cockpit.data import WeightsMeta
+        await _settle(pilot)
+        app._data._model_dir = "/models-fx"
+        pane = app.query_one("#catalog-pane", CatalogPane)
+        pane._downloaded_only = False     # [w]'s default would hide the row once it's absent
+        app.query_one("#catalog-table", DataTable).move_cursor(row=0)
+        entry = pane.selected_entry()
+        entry.weights_state = state
+        entry.weights = WeightsMeta(model=entry.model, variant="awq", subdir="qwen-awq",
+                                    hf_repo="Some/Repo", size_gb=20.0, verify_glob="*.safetensors")
+        await pilot.press("enter")
+        await _settle(pilot)
+        sc = app.screen
+        assert isinstance(sc, ConfirmActionScreen)
+        return sc, _serve_card_text(sc)
+
+    @pytest.mark.asyncio
+    async def test_serve_card_shows_the_folder_and_x_opens_the_dry_run(self):
+        from club3090_cockpit.data import WEIGHTS_PRESENT
+        app, runner, wr = make_app(responses=self._responses(_weights_plan(0)),
+                                   gpus=_FREE_GPUS, target=ServingTarget(gpus=_FREE_GPUS))
+        async with app.run_test(size=(140, 50)) as pilot:
+            sc, card = await self._card(app, pilot, WEIGHTS_PRESENT)
+            assert sc._serve_mode == "start"
+            assert "/models-fx/qwen-awq" in card and "on disk" in card and "~20 GB" in card
+            assert "[x] remove weights" in card
+            assert "x" in _serve_footer_keys(sc) and sc.check_action("remove_weights", ()) is True
+            await pilot.press("x")
+            await _settle(pilot)
+            ws = app.screen
+            assert isinstance(ws, WeightsScreen)          # the card closed first
+            assert not any(isinstance(s, ConfirmActionScreen) for s in app.screen_stack)
+            assert "dry run" in str(ws.query_one("#weights-title", Label).render())
+            assert any("remove vllm/dual --dry-run" in " ".join(c) for c in runner.calls)
+            assert wr.started == []                       # a dry run — nothing deleted
+
+    @pytest.mark.asyncio
+    async def test_partial_download_card_offers_x(self):
+        from club3090_cockpit.data import WEIGHTS_PARTIAL
+        app, _, _ = make_app(responses=self._responses(_weights_plan(0)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            sc, card = await self._card(app, pilot, WEIGHTS_PARTIAL)
+            assert sc._serve_mode == "download"
+            assert "to     /models-fx/qwen-awq" in card
+            assert "partial download on disk" in card and "[x] removes it instead" in card
+            assert sc.check_action("remove_weights", ()) is True
+
+    @pytest.mark.asyncio
+    async def test_absent_weights_show_where_they_go_and_offer_no_x(self):
+        from club3090_cockpit.data import WEIGHTS_ABSENT
+        app, runner, _ = make_app(responses=self._responses(_weights_plan(0)))
+        async with app.run_test(size=(140, 50)) as pilot:
+            sc, card = await self._card(app, pilot, WEIGHTS_ABSENT)
+            assert sc._serve_mode == "download"
+            assert "to     /models-fx/qwen-awq" in card and "[x]" not in card
+            assert sc.check_action("remove_weights", ()) is False
+            assert "x" not in _serve_footer_keys(sc)
+            await pilot.press("x")
+            await _settle(pilot)
+            assert app.screen is sc                        # nothing to remove: inert
+            assert not any("weights.sh" in " ".join(c) for c in runner.calls)
+
+    @pytest.mark.asyncio
+    async def test_serving_slug_card_says_stop_first(self):
+        from club3090_cockpit.data import WEIGHTS_PRESENT
+        target = ServingTarget(container="vllm_qwen36_27b", host_port=8010, gpus=_FREE_GPUS)
+        app, _, _ = make_app(responses=fake_responses(**{"docker ps": ok(DOCKER_PS_ENGINE)}),
+                             gpus=_FREE_GPUS, target=target)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _enter_operate(pilot)
+            app.query_one("#operate-tabs", TabbedContent).active = "tab-catalog"
+            await pilot.pause()
+            sc, card = await self._card(app, pilot, WEIGHTS_PRESENT)
+            assert sc._serve_mode == "stop"
+            assert "/models-fx/qwen-awq" in card and "stop it before removing" in card
+            assert sc.check_action("remove_weights", ()) is False
+
+    def test_weights_remove_plan_needs_a_digest(self, tmp_path):
+        data = CockpitData(tmp_path, runner=FakeRunner(), write_runner=FakeWriteRunner())
+        with pytest.raises(ValueError):
+            data.weights_remove("vllm/dual", digest="")
+        plan = data.weights_remove("vllm/dual", digest="d1", allow_shared=True)
+        assert plan.requires_confirm is True and plan.requires_reconcile is False
+        assert plan.cmd[-1] == "--allow-shared" and "--model-dir" in plan.cmd

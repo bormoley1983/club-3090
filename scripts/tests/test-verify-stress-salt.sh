@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
+# c3-test-lane: serial-net
 # Tests for the #1017 fixes in verify-stress.sh:
 #   1. build_niah_payload salts every haystack head with SESSION-<32 random
 #      alphanumerics>. — no two rungs share a byte-identical prefix, so vLLM's
@@ -13,6 +15,7 @@
 #   5. End-to-end: full script against a mock vLLM (hit counter rising every
 #      scrape) annotates each rung line with CACHE-HIT and writes the curve.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
@@ -43,7 +46,9 @@ assert_contains() {
 }
 
 tmp_dir="$(mktemp -d)"
-cleanup() { rm -rf "$tmp_dir"; }
+# Kills the mock engine too, so an interrupted run can't orphan it (`|| true`: it is usually
+# already gone, and under set -e a failing kill would abort the trap before the rm).
+cleanup() { [[ -z "${MOCK_PID:-}" ]] || kill "$MOCK_PID" 2>/dev/null || true; rm -rf "$tmp_dir"; }
 trap cleanup EXIT
 
 # ---- Extract helpers under test -------------------------------------------

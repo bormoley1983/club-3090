@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Gate: the variant `scripts/setup.sh` downloads by default for a model must be
 # a variant some registry.yaml entry can actually serve (club-3090#1303).
 #
@@ -35,6 +36,7 @@
 # What this gate rejects is a variant NO registry entry names at all — i.e. one
 # whose composes survive only under _archive/.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"

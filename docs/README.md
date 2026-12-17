@@ -31,6 +31,7 @@ Start here if you want to run a model.
 | [`PCIE_P2P.md`](PCIE_P2P.md) | PCIe-only multi-GPU — read your `topo -m`, and optionally enable P2P over PCIe without NVLink. |
 | [`GLOSSARY.md`](GLOSSARY.md) | TPS / KV / MTP / TP and the rest of the vocabulary. |
 | [`FAQ.md`](FAQ.md) | Common setup and operational questions. |
+| [`CODING_AGENTS.md`](CODING_AGENTS.md) | Use the local models from a coding agent (omp, pi, Hermes Agent, Claude Code) through the LiteLLM gateway: one-command omp, pi and Hermes setup, the settings a local GPU needs (effort per role, compaction, concurrency, timeouts), and which slug to serve for agent work. |
 | [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) | Generate a paste-ready report (`report.sh`), and boot a compose directly when the launcher won't. |
 | [`COMPARISONS.md`](COMPARISONS.md) | Self-host vs cloud APIs — cost crossover and when each wins. |
 | [`EXAMPLES.md`](EXAMPLES.md) | Worked end-to-end usage examples. |
@@ -61,7 +62,8 @@ the whole.
 |---|---|
 | [`PATCH_POLICY.md`](PATCH_POLICY.md) | When/how a patch ships, the local-overlay vs upstream rules. |
 | [`PATCH_ATTRIBUTION.md`](PATCH_ATTRIBUTION.md) | The Phase-A patch-attribution matrix — arch → engine-pin → required patches. |
-| [`ADDING_MODELS.md`](ADDING_MODELS.md) | How a new model gets added to the curated catalog. |
+| [`ADDING_MODELS.md`](ADDING_MODELS.md) | How a new model or slug gets added to the curated catalog, and which of the three slug cases a change is. |
+| [`ADDING_ENGINES.md`](ADDING_ENGINES.md) | How a new inference engine gets added: proposal, lineage, image provenance, the engine profile, and wiring it into the tooling. |
 | [`KV_MATH.md`](KV_MATH.md) | The KV-cache math the `[B]` fit verdict is computed from. |
 
 ### Stack reference & ops
@@ -70,7 +72,9 @@ the whole.
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Repo/stack architecture overview. |
 | [`UPSTREAM.md`](UPSTREAM.md) | Upstream PR / issue tracker for this stack. |
-| [`NIGHTLY_BUMP_RUNBOOK.md`](NIGHTLY_BUMP_RUNBOOK.md) | Procedure for bumping the vLLM nightly pin. |
+| [`UPSTREAM_ARCHIVE.md`](UPSTREAM_ARCHIVE.md) | Closed rows moved out of `UPSTREAM.md`: history. `deprecate-slug.sh` and `engine-pin-bump.sh` search it too. |
+| [`INCIDENTS.md`](INCIDENTS.md) | Dated stories behind rules in AGENTS.md: what happened, and where the rule it produced lives. |
+| [`NIGHTLY_BUMP_RUNBOOK.md`](NIGHTLY_BUMP_RUNBOOK.md) | Procedure for bumping an engine's image pin: one slug booted, `bench.sh` then `verify-full`, per-engine notes. |
 | [`CONTAINER_RUNTIMES.md`](CONTAINER_RUNTIMES.md) | Docker / container runtime notes. |
 
 ---
@@ -81,14 +85,14 @@ These are cross-cutting references both tracks reach for.
 
 | Doc | What it is |
 |---|---|
-| **`scripts/switch.sh --list`** *(runtime command, not a doc)* | **The authoritative compose × slug matrix.** Registry-derived from `scripts/lib/profiles/compose_registry.py`, so it's always current — every launchable slug with its topology, model, engine, KV format, and max ctx. Run this rather than trusting any hand-maintained table; the static lists in the per-topology docs are illustrative, this is the source of truth. |
-| [`engines/`](engines/) | Per-engine deep dives — [vLLM](engines/VLLM.md), [llama.cpp](engines/LLAMA_CPP.md), [ik_llama](engines/IK_LLAMA.md), [SGLang](engines/SGLANG.md), [llamacpp-club3090](engines/LLAMACPP_CLUB3090.md) 🧪 (MoE expert cache — @leloch's, unmerged upstream). |
+| **`scripts/switch.sh --list`** *(runtime command, not a doc)* | **The authoritative compose × slug matrix.** Derived from the registry (`scripts/lib/profiles/registry.yaml`, loaded by `compose_registry.py`), so it's always current — every launchable slug with its topology, model, engine, KV format, and max ctx (`--all` adds the hidden ones). The slug tables in the per-topology card pages are generated from the same registry, and `test-docs-slug-tables` keeps them in step. |
+| [`engines/`](engines/README.md) | The engine index (what each engine in the catalog is for, its profiles and image) and the per-engine deep dives — [vLLM](engines/VLLM.md), [SGLang](engines/SGLANG.md), [llama.cpp](engines/LLAMA_CPP.md), [llamacpp-club3090](engines/LLAMACPP_CLUB3090.md) 🧪 (MoE expert cache — @leloch's, unmerged upstream), [ExLlamaV3](engines/EXLLAMAV3.md) 🐣, [bucko-vllm](engines/BUCKO_VLLM.md) 🐣 (Qwen3.8-Flash-Next, DominikBucko's vLLM derivative), [Strata](engines/STRATA.md) 🐣 (Qwen3.8-Flash-Next, its own engine; we build its image), [Project Maya](engines/STRATA_MAYA.md) 🐣 (GLM-5.3-Flash, a Strata fork; we build its image), [HyperQwen](engines/HYPERQWEN.md) 🐣 (Qwen3.8-27B on one card, syv-ai's vLLM derivative), [vllm-inkling](engines/VLLM_INKLING.md) 🐣 (Inkling-2-Mini on 3090s: vLLM's Inkling image with its ops rebuilt for sm_86; we build its image), [QEngine](engines/QENGINE.md) 🐣 (Qwen3.8-27B and Qwen3.8-Flash-Next INT4 on two 3090s, its own engine; ⚠️ noncommercial license), [PrismML llama.cpp](engines/LLAMA_CPP_PRISM.md) 🧪 / 🐣 (ternary quants of Qwen3.8-27B on one card). [ik_llama](engines/IK_LLAMA.md) is kept as a reference; it's out of the catalog. |
 | [`ENGINE_FLAGS.md`](ENGINE_FLAGS.md) | **Flag inventory** — every engine flag our composes pass, what the engine's own docs say it does, how many slugs pass it and through which `${ENV:-default}`, and whether its value tracks the detected card or is a hand-tuned 24 GB constant. §2 separates the six hardware-gating mechanisms; §7 lists the flags that are hardware-dependent in reality but hard-coded in practice. |
-| [`INFERENCE_ENGINES.md`](INFERENCE_ENGINES.md) | Engine picker — which engine for which workload, and structural gaps. |
+| [`INFERENCE_ENGINES.md`](INFERENCE_ENGINES.md) | Upstream engine comparison (a 2026-05-07 snapshot) — which engine for which workload, and structural gaps. For what the catalog runs, see [`engines/`](engines/README.md). |
 | [`CLIFFS.md`](CLIFFS.md) | The accumulated-context / prefill failure modes (Cliff 2, Cliff 2b) and how to detect them. |
 | [`QUANTIZATION.md`](QUANTIZATION.md) | **Quant field guide** — GGUF ladder, the vLLM/safetensors schemes, KLD-by-fidelity (§4a), and the **fast/balanced/max tier trade-space** (§4b). The conceptual home the dtype/kernel matrices support. |
 | [`DTYPE_MATRIX.md`](DTYPE_MATRIX.md) | Supported dtype × model × engine matrix. |
-| [`KERNEL_MATRIX.md`](KERNEL_MATRIX.md) | Quant-kernel availability and alignment constraints. |
+| [`TUNING_PLAYBOOK.md`](TUNING_PLAYBOOK.md) | **Symptom-driven tuning** — symptom → probe → root cause → fix for vLLM / SGLang bring-up on sm_86, CPU-offload MoE hosts, multi-GPU interconnect, and spec-decode / sampling / effort traps, each fix citing its evidence. Replaces `KERNEL_MATRIX.md`. |
 | [`QUALITY_TEST.md`](QUALITY_TEST.md) | The quality-test harness and what it measures. |
 | [`OFFLOAD_MATRIX.md`](OFFLOAD_MATRIX.md) | Sweeping **CPU-offloaded MoE** serving configs (llama.cpp forks only) — the 8 dimensions, the order to tune them in, and the traps that produce plausible wrong numbers. |
 | [`BENCH_CARD.md`](BENCH_CARD.md) | The per-run `bench.sh` card — Snapshot (first numbers) and A/B (config change) templates, with the integrity checklist that catches plausible-but-wrong measurements. Also: which card fields `bench.sh` now auto-fills, and its capture knobs (`SERVER_LOG`, `ENDPOINT`, `STREAM_CALIB`). |

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
+# c3-test-lane: serial-results
 #
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 # test-quality-passthrough — guards the #987/#1023 contract:
@@ -14,6 +16,7 @@ export PYTHONUTF8="${PYTHONUTF8:-1}"
 #      the wrapper rejected it (#1023).
 #
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -266,19 +269,28 @@ PASS_THROUGH_OK = {
     "--enable-sandboxed-packs",          # aider pack via raw benchlocal-cli
     "--exit-on-regression",              # quality-baseline.sh passes it through
     "--extra-body",                      # benchlocal-cli; --thinking-budget composes it (#1383)
+    "--thinking-sampler",                # benchlocal-cli; the Quality: line stamps it (#1579)
+    "--retry-failed",                    # benchlocal-cli; keeps its baseline's sampler (#1579)
+    "--server-thinking-budget",          # benchlocal-cli; the wrapper forwards the server budget it reads back
 }
 # flags belonging to OTHER commands the docs mention alongside quality-test.sh
 OTHER_TOOL_OK = {
     "--with-8pack-thinking",             # rebench-full.sh
     "--reasoning-parser", "--served-model-name", "--add-host",  # vLLM / docker boot
+    "--override-generation-config",      # vLLM boot flag — where a compose's sampler lives (#1579)
     "--reasoning-budget",                # llama-server boot flag (#1383)
-    "--enable-custom-logit-processor",   # SGLang boot flag (#1383)
+    "--enable-strict-thinking",          # SGLang boot flag: enforces custom_params.thinking_budget (#1383)
     "--in-place",                        # benchlocal-cli rescore
     "--dry-run",                         # quality-baseline.sh / report.sh
-    "--clear-default", "--set-default", "--profile-like",       # switch.sh
+    "--profile-like",                    # pull.sh (AGENTS.md "Just serving")
     "--spec-file",                       # promote.py / export_pr.py (#1143)
+    "--show-secrets",                    # settings.sh show (AGENTS.md "Working on a rig")
+    "--env-file",                        # docker compose (settings.sh compose-env-file)
 }
-allowed = known | PASS_THROUGH_OK | OTHER_TOOL_OK
+# scripts/run-tests.sh's flags, read from its argument parser so they can't go stale
+RUN_TESTS_OK = set(re.findall(r"(--[a-z0-9]+(?:-[a-z0-9]+)+)[|)]",
+                              open("scripts/run-tests.sh", encoding="utf-8").read()))
+allowed = known | PASS_THROUGH_OK | OTHER_TOOL_OK | RUN_TESTS_OK
 
 flag_re = re.compile(r"--[a-z0-9]+(?:-[a-z0-9]+)+")
 link_re = re.compile(r"\]\([^)]*\)")  # strip markdown link targets (anchors)

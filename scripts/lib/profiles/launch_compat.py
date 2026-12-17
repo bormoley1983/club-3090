@@ -27,6 +27,8 @@ from scripts.lib.profiles.compat import (  # noqa: E402
     classify_hardware_topology,
     fits,
     load_profiles,
+    local_engine_schema_warnings,
+    local_engine_warning_line,
     to_compose_name,
 )
 from scripts.lib.profiles.compose_registry import get_registry  # noqa: E402
@@ -52,6 +54,13 @@ def _normalize_name(name: str) -> str:
 def _hardware_id_from_gpu(name: str, mem_mib: int, sm: float) -> str:
     normalized = _normalize_name(name)
     vram_gb = round(mem_mib / 1024)
+
+    # CMP 170HX: a GA100 (sm_8.0) mining board. Only the ~64 GB "unlocked" boards
+    # have a profile. A stock 8 GB board falls through and gets none, rather than an
+    # inflated one; and a 64 GB board must be caught HERE, before the sm_8.0
+    # fallback below would read it as an NVLink A100.
+    if "170hx" in normalized and vram_gb >= 60:
+        return "cmp-170hx-64gb"
 
     aliases = (
         # RTX PRO 6000 Blackwell reports as "RTX PRO 6000 Blackwell" -> normalizes
@@ -322,13 +331,20 @@ def _envelope_env(profiles, variant: str, gpu_spec: str,
 def _mem_util_env(profiles, variant: str, gpu_spec: str,
                   entry: dict | None = None) -> dict[str, str]:
     """Phase 2 memory-fraction safety floor. Injects GPU_MEMORY_UTILIZATION
-    DOWNWARD only — when a detected card cannot safely give the compose's default
-    fraction. Today that means unified-memory cards (DGX Spark: its LPDDR5X is
-    shared with the Grace CPU/OS, so mem_util_safe=0.85 < the 0.92 default — boot
-    at 0.92 would starve the OS). It NEVER raises above the tested compose
-    default: a bigger discrete card *could* give more, but that touches Cliff-2b
-    margin + boot-OOM, so the upward move stays a validated opt-in, not an
-    automatic bump. Empty dict = no injection (compose default stands)."""
+    DOWNWARD only — when a detected UNIFIED-MEMORY card cannot safely give the
+    compose's default fraction (DGX Spark: its LPDDR5X is shared with the Grace
+    CPU/OS, so mem_util_safe=0.85 < the 0.92 default — boot at 0.92 would starve
+    the OS). It NEVER raises above the tested compose default: a bigger discrete
+    card *could* give more, but that touches Cliff-2b margin + boot-OOM, so the
+    upward move stays a validated opt-in, not an automatic bump. Empty dict = no
+    injection (compose default stands).
+
+    Discrete cards never set the floor (#1516). The RTX 3060's 0.88 predates
+    this injector and was never measured as a boot limit, yet it fired here and
+    pulled every 0.92 slug on a 3090+3060 rig down to 0.88 — including slugs
+    that never touch the 3060, because the spec is every card in the rig, not
+    the slug's ranks. Our composes carry their own tuned fraction; a discrete
+    card's mem_util_safe stays a fit-estimate input (compat.fits)."""
     if not gpu_spec:
         return {}
     env_key = _ENGINE_TYPE_MEM_UTIL_ENV.get(_engine_type(profiles, entry))
@@ -346,9 +362,11 @@ def _mem_util_env(profiles, variant: str, gpu_spec: str,
         hardware = _parse_gpu_specs(gpu_spec, profiles)
     except LaunchCompatError:
         return {}  # unmapped card -> compose default
-    # One GMU applies across every rank, so the safe fraction is the LOWEST card's
-    # ceiling — a unified-memory card in a mixed rig forces the whole rig down.
-    ceilings = [hw.mem_util_safe for hw in hardware if hw.mem_util_safe is not None]
+    # One GMU applies across every rank, so the safe fraction is the LOWEST
+    # unified-memory card's ceiling — such a card in a mixed rig forces the whole
+    # rig down.
+    ceilings = [hw.mem_util_safe for hw in hardware
+                if hw.unified_memory and hw.mem_util_safe is not None]
     if not ceilings:
         return {}
     safe = min(ceilings)
@@ -797,6 +815,22 @@ def _standalone_recommendation(topology: TopologyClass, count: int) -> list[str]
     ]
 
 
+def command_local_engine_warnings(args: argparse.Namespace) -> int:
+    """Print the warn-first engine-schema warnings for the local engine profiles,
+    one line each, on stderr. switch.sh calls it once per launch, OUTSIDE the
+    `2>&1` KEY=VALUE capture of resolve-variant-pin: that call runs the loader at
+    log level ERROR, so it would never show them, and a stray line there would
+    break the parse. Always exits 0: a warning never stops a launch."""
+    try:
+        root = Path(args.profiles_root) if args.profiles_root else None
+        found = local_engine_schema_warnings(root) if root else local_engine_schema_warnings()
+    except Exception:  # noqa: BLE001 — the loader reports a broken file on its own
+        return 0
+    for path, _eid, problem in found:
+        print(f"[launch] {local_engine_warning_line(path, problem)}", file=sys.stderr)
+    return 0
+
+
 def command_topology(args: argparse.Namespace) -> int:
     _quiet_compat_logger()
     profiles = load_profiles()
@@ -880,6 +914,11 @@ def build_parser() -> argparse.ArgumentParser:
     # arch-aware env for pilot variants; omitted -> pin exports only.
     variant_pin.add_argument("--gpu-spec", dest="gpu_spec", default="")
     variant_pin.set_defaults(func=command_resolve_variant_pin)
+
+    local_warn = sub.add_parser("local-engine-warnings")
+    # The profiles dir whose sibling profiles-local/ is scanned; tests point it at a fixture.
+    local_warn.add_argument("--profiles-root", default="")
+    local_warn.set_defaults(func=command_local_engine_warnings)
 
     topology = sub.add_parser("topology")
     topology.add_argument("--gpu-spec", required=True)

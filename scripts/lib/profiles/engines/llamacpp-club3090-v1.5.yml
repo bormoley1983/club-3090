@@ -6,13 +6,20 @@ type: llama.cpp
 image_env: LLAMACPP_CLUB3090_IMAGE
 
 stability: experimental
+lineage:
+  relation: "fork"
+  base: "llama.cpp"
+  base_version: null
+  source: "https://github.com/noonghunna/llama.cpp"
+  source_ref: "7104d5f4eaf19870d50af015d326957347549ccd"
+  chain: []
+  delta: "moe-cache engine v1.5: MoE expert cache (leloch's moe-cache) plus our deltas"
 install:
   method: docker_image
   # Digest-pinned, not tag-pinned: tags move, digests do not (#940 precedent).
   # Built 2026-08-29 from noonghunna/buun-llama-cpp @ stack/club3090-moecachev1.5
   # (7104d5f4e), rebased onto tagged base b10675. Recipe: .devops/cuda.Dockerfile,
   # CUDA_DOCKER_ARCH="86;89;120", GGML_BACKEND_DL=ON, GGML_CPU_ALL_VARIANTS=ON.
-  # Package is PRIVATE.
   spec: ghcr.io/noonghunna/llamacpp-club3090@sha256:1c228a52b8193df26a3c7e8b497814739ca06ff34075a2a1ce02989210068210
 
 # ---------------------------------------------------------------------------
@@ -103,6 +110,34 @@ vendored_overlays: []
   # glm5next support is ggml-org/llama.cpp#27754, chosen over rival #27752 on GGUF-key
   # evidence — #27752 was evaluated and REVERTED because it caps GLM at ~32K context.
 required_genesis: false
+
+# #1951 — what this engine changes about effort (see the model profiles for
+# what the MODEL accepts; the compose keeps the DEFAULT). Same llama-server
+# request plumbing as llama-cpp-local: a top-level `none` is not passed to the
+# template (renders as the template default), the off switch is the kwargs
+# form. On GLM specifically even that fails — the model profile records the
+# forced-thinking template (models/glm-5.3-flash.yml effort/evidence).
+effort:
+  off_switch: enable-thinking-kwarg
+  evidence: >-
+    llama-server request handling shared with llama-cpp-local, measured
+    2026-10-20 on the then-pinned upstream v0.7.0 (b11669)
+    (models/qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/PROVENANCE.md);
+    the v1.5 moecache/GLM composes mount the same GGUF effort template.
+    ⚠️ STALE vs PIN: four upstream bumps since (v0.8.0 b11960, v0.9.0 b12110,
+    v1.0.0 b12359, v1.1.0 b12774 — docs/UPSTREAM.md). llama-cpp-local was
+    re-measured on v1.1.0 on 2026-11-29 and is unchanged from v0.7.0
+    (engines/llama-cpp-local.yml effort/evidence), but that ran on mainline's
+    binary, not this fork's (built at its own commit), so it does not carry
+    over; `none`'s rendering and the off-switch kwargs are not re-measured
+    on this binary. The supports_none claim measured on v0.7.0 is DROPPED from
+    this block (#2055 review it6-5): unknown stays unknown until this binary
+    is re-measured — boot a llama.cpp slug, wire-probe `none`'s rendering,
+    and re-declare it with the new citation. off_switch stays because it has
+    no wire consumer (the emit payload no longer carries the key, and the omp
+    overrides carry no off-switch field at all — their ladders are the
+    guard-pinned FAMILIES copy in omp-setup.sh), so the stale value is inert —
+    re-measure it on the same boot.
 
 notes: >
   🧪 rc0 — PUBLISHED IS NOT VALIDATED. test-moe-cache, soak-continuous and the

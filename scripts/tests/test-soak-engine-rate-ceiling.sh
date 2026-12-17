@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 #
 # Guard: the >500 tok/s ceiling is an artifact guard for CLIENT TIMING and must
 # not delete ENGINE-reported rates (club-3090#1290).
@@ -15,6 +16,7 @@
 #
 # ⚠️ Must FAIL against the pre-fix helper, or it is asserting the wrong thing.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 H="${ROOT}/scripts/soak-helper.py"

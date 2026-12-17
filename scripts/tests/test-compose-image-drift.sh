@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Drift guard (Codex review, #254/#324): every vLLM compose whose
 # `image: ${VLLM_IMAGE:-<literal>}` default is a FIXED docker image must match the
 # install.spec of the engine its registry slug resolves to. This catches the
@@ -11,6 +12,7 @@
 #     launcher-injected var, so the literal is always in step with the engine.
 #   - pip-method engines (vllm-pip-baseline) — no docker image to match.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -50,7 +52,9 @@ profiles = load_profiles()
 # Safe to take the first match per compose: verified 0 composes carry >1 FIXED image
 # literal, so there is no sidecar ambiguity. If that changes, compare the literal
 # whose registry/repo matches the engine spec, not merely the first one found.
-pat = re.compile(r'image:\s*\$\{([A-Z_]+_IMAGE):-([^}]+)\}')
+# Digits allowed in the var name: `[A-Z_]+` skipped LLAMACPP_CLUB3090_IMAGE and
+# EXLLAMAV3_IMAGE, so 30 composes went unchecked until 2026-10-12.
+pat = re.compile(r'image:\s*\$\{([A-Z][A-Z0-9_]*_IMAGE):-([^}]+)\}')
 drift, checked, pending, deprecated = [], 0, [], 0
 foreign = []
 by_var = {}
@@ -83,10 +87,10 @@ for slug, entry in COMPOSE_REGISTRY.items():
         continue  # templated (e.g. nightly-${VLLM_NIGHTLY_SHA}) — self-syncs
     # Compare only within the SAME repository. A literal from a DIFFERENT repo is a
     # deliberately different engine image, not a stale tag of this engine's image --
-    # e.g. the ik-llama/ornith* slugs carry ghcr.io/ikawrakow/ik-llama-cpp while their
-    # registry entry says engine=llama-cpp-local, because no ik-llama engine profile
-    # exists yet. Flagging those would be a false positive whose only "fix" is to point
-    # an ik-llama compose at ggml-org/llama.cpp. Reported below as a NOTE instead, so the
+    # e.g. the ik-llama/ornith* slugs, which carried ghcr.io/ikawrakow/ik-llama-cpp under
+    # engine=llama-cpp-local because ik_llama had no engine profile (they were deprecated
+    # 2026-10-12). Flagging those would have been a false positive whose only "fix" was
+    # to point an ik-llama compose at ggml-org/llama.cpp. Reported below as a NOTE instead, so the
     # registry oddity stays visible rather than silently passing. (Precedent: the docs
     # slug gate had to be narrowed after a wider scope produced ~200 false positives.)
     def _repo(ref):

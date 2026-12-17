@@ -76,7 +76,7 @@ services:
     # means no patch overlays are anchored here, so we ride stable releases.
     # Bump the tag to a newer stable after a verify-stress + soak gate.
     # Override with VLLM_IMAGE=... if you need a specific build.
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.30.0}
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.34.0}
     container_name: "${ESTATE_CONTAINER:-vllm-qwen36-27b-multi4}"
     user: "0:${DOCKER_GID:-1000}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
@@ -87,8 +87,8 @@ services:
       # torch.compile + Triton kernel caches — first boot warms (~60-90 sec);
       # subsequent boots reuse cached graphs. Pattern from Sander's PROD launch.
       # Closes club-3090 #22.
-      - ../../../cache/torch_compile:/root/.cache/vllm/torch_compile_cache
-      - ../../../cache/triton:/root/.triton/cache
+      - ${CLUB3090_ENGINE_CACHE_DIR:-../../../cache}/torch_compile:/root/.cache/vllm/torch_compile_cache
+      - ${CLUB3090_ENGINE_CACHE_DIR:-../../../cache}/triton:/root/.triton/cache
       # NOTE: vLLM source overlays (marlin-pad #40361, PR-35936 required-tool
       # fallback, PR-41800 truncate_prompt_tokens) were dropped 2026-05-25 — all
       # confirmed unnecessary on stable v0.21.0 (PR-41800 merged upstream; the
@@ -100,11 +100,6 @@ services:
       # See docs/UPSTREAM.md "Community templates / model assets" + the row at
       # https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates
       - ../../../patches/froggeric-chat-template/chat_template.jinja:/etc/qwen-froggeric-chat-template.jinja:ro
-      # W4A8 int8-activation enablement (#609) — NO-OP until VLLM_MARLIN_INPUT_DTYPE=int8
-      # is set (same autoround weights as vllm/dual; see the patch README). TP=4 boot
-      # of the knob-on path is unvalidated on the 2-card reference rig — carried from
-      # the dual proxy like the rest of this compose's numbers.
-      - ../../../patches/w4a8-int8-act:/etc/club3090/w4a8:ro
       # NVLink auto-detection — runs inside container at boot.
       - ../../../../../../scripts/detect_nvlink.sh:/etc/club3090/detect_nvlink.sh:ro
       # Vendored vllm#48375 (MambaManager drop_eagle_block) — inert under the
@@ -122,9 +117,10 @@ services:
       # actually pins cards there; on the classic runtime the UUID form is
       # renumbering-proof. Unset → absent (no masking).
       - CUDA_VISIBLE_DEVICES
-      # W4A8 knob (#609): VLLM_MARLIN_INPUT_DTYPE=int8 → int8 activations (+~50%
-      # prefill; see the w4a8 mount). Bare passthrough — unset → absent → stock W4A16.
-      - VLLM_MARLIN_INPUT_DTYPE
+      # No W4A8 (int8 activations) here since vLLM v0.34.0: Marlin's int8 path is
+      # gone (#65542), and the humming route that replaced it is unvalidated on these
+      # weights. VLLM_MARLIN_INPUT_DTYPE is no longer forwarded: v0.34.0 refuses to
+      # start if it is set at all.
       - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
       - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-${OFFLINE:-0}}
       - TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-${OFFLINE:-0}}
@@ -162,13 +158,12 @@ services:
       - bash
       - -c
       - |
+        umask 0002
         # VLLM_ENFORCE_EAGER=1 in compose/.env disables CUDA graphs — use on
         # hardware where Cliff 2 GDN activation spikes occur at runtime
         # (~50-65K active context tokens). Costs ~20-30% TPS in exchange for
         # stability. See docs/HARDWARE.md "Note for WSL2 / Windows users".
         # NVLink auto-detection (sets NCCL env vars, _NVLINK_ENABLED).
-        # W4A8 patches (#609) — no-op unless VLLM_MARLIN_INPUT_DTYPE=int8 (see mount).
-        bash /etc/club3090/w4a8/install.sh || exit 1
         source /etc/club3090/detect_nvlink.sh
         bash /etc/club3090/pr48375/install.sh || exit 1
         # -- Drafter toggle: the same contract on every club-3090 compose --------
@@ -215,6 +210,9 @@ services:
       - "${MAX_MODEL_LEN:-262144}"
       - --gpu-memory-utilization
       - "${GPU_MEMORY_UTILIZATION:-0.92}"
+      # vLLM v0.34.0's extensible KV cache holds a >=1 GiB margin on top of this
+      # fraction, so 262K no longer fits on 24 GB cards (vllm#68184, docs/UPSTREAM.md).
+      - --no-enable-extensible-kv-cache
       - --max-num-seqs
       - "2"
       - --max-num-batched-tokens

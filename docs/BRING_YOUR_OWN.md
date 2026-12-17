@@ -85,7 +85,7 @@ env MODEL_DIR=/path/to/your/models \
 **Single vs dual** is encoded in the path/key, not a flag: for vLLM the
 `--profile-like` key sets TP (`vllm/minimal` = TP=1, `vllm/dual` = TP=2); for GGUF
 engines you copy a `single/` or `dual/` compose (dual splits layers / `-ts` across
-cards). Custom all-reduce stays disabled on PCIe (no NVLink). See
+cards). Custom all-reduce is decided at boot by `detect_nvlink.sh` (off on PCIe without a P2P grant). See
 [`SINGLE_CARD.md`](SINGLE_CARD.md) / [`DUAL_CARD.md`](DUAL_CARD.md).
 
 ### C — Swap a curated model for a fine-tune / abliterated variant  →  reuse its compose
@@ -264,10 +264,20 @@ bash scripts/preflight-add-model.sh  my-llamacpp/<your-model>   # diagnose-profi
 
 `register` reads your compose and fills in what it can — engine, context, KV format,
 tensor split, port, model id, weights path — then **prints every value it resolved,
-marked `(given)` or `(derived)`, before writing anything**. `--dry-run` shows the whole
-plan and writes nothing. A compose is read mechanically: it cannot know whether your
-`-ts 1,1` means a layer split or tensor parallelism in the catalog's sense, so check the
-list rather than trusting it.
+marked `(given)` or `(derived)`, before writing anything**. A value your compose does not
+state is marked `(defaulted)`: it is a placeholder, and the line after the list names the
+`catalog.sh update --set …` that records what the model actually serves with once it is
+up (an engine that sets its context or KV format at boot states neither in the compose).
+`--dry-run` shows the whole plan and writes nothing. A compose is read mechanically: it
+cannot know whether your `-ts 1,1` means a layer split or tensor parallelism in the
+catalog's sense, so check the list rather than trusting it.
+
+The copy in your layer keeps the compose's own place when it is filed the way the repo
+files them, `…/compose/<topology>/<quant>/<serving>.yml`: registering
+`multi4/qengine-int4/mtp.yml` files it as `multi4/<variant>/mtp.yml`, and when the compose
+states no tensor-parallel size the directory supplies it (`multi4` is 4, marked
+`(from its directory)`). A compose anywhere else is filed by its tensor-parallel size, as
+`base.yml`.
 
 Three things it will **refuse** rather than guess, because guessing wrong is silent:
 
@@ -284,6 +294,34 @@ actually uses, and the compute capability of the card it demonstrably runs on. C
 blocks it cannot verify are left **empty** — the stack makes no promises on your behalf.
 Widen them once you have measured. This is exactly how our own fork is registered:
 `llamacpp-club3090` is a distinct `id` with `type: llama.cpp`.
+
+To register the engine first, from what you know rather than from one compose, use
+`register-engine`, then register its slugs with `--engine <id>`:
+
+```bash
+bash scripts/catalog.sh register-engine --id vllm-myfork --type vllm \
+     --image ghcr.io/you/vllm-myfork@sha256:… \
+     --kv-formats fp8_e5m2 --families qwen3-next-hybrid --weight-formats autoround \
+     --relation fork --base vllm --base-version 0.31.0 \
+     --source https://github.com/you/vllm-myfork --source-ref <commit>
+```
+
+- **What's required:** `--type` is what the engine behaves like (`vllm`, `llama.cpp`,
+  `sglang`, `exllamav3`), and `--image` is the image it runs.
+- **What it refuses, before writing:** an id the catalog already has, a KV format no
+  hardware profile lists, and an `--image-env` the launchers don't know. The last would
+  stop every launch of the engine's slugs.
+- **What it warns about:**
+  - Without `--kv-formats`, `--families` or `--weight-formats`, `diagnose-profile` reports
+    those checks failing for every slug on the engine.
+  - Without the lineage flags, the engine registers but can't be exported for a PR yet.
+- **Later changes:** `catalog.sh update-engine --id <id>` widens or narrows the lists once
+  you've measured (`--add kv_formats=bf16`, `--remove …`), and sets lineage, the image or
+  the display name (`--set relation=fork`, `--set image=…`). It validates the same way,
+  refuses a curated engine, and puts the file back if the profiles stop loading.
+- `unregister` keeps an engine registered this way when its last slug goes. Remove it
+  with `catalog.sh unregister-engine --id <id>`, which refuses while any local slug
+  still runs on it and names the `unregister` commands for those slugs.
 
 To remove one again:
 
@@ -310,7 +348,9 @@ ones** — the layer decides where the *files* go, not what the slug is *called*
 provenance lives in the entry's `origin` field rather than in the name. That is what
 lets you name the engine you actually run (`my-llamacpp/my-model`, not just ours),
 and it means publishing later flips a field instead of renaming a slug your scripts
-and notes already point at. A local slug whose name collides with a shipped one is
+and notes already point at. On an engine the catalog already uses, `register` takes
+the catalog's prefix and directory for it (`vllm-stable` → `vllm/<model>`, filed under
+`vllm/`), so the slug exports under the name it has. A local slug whose name collides with a shipped one is
 **shadowed** — the curated row wins the lookup and yours is marked, not deleted.
 
 > ⚠️ The old `local/<name>` namespace was removed (#1202). A `local/…` slug is now
@@ -324,7 +364,28 @@ rather than named:
 ```bash
 bash scripts/switch.sh --local          # only the models YOU registered
 bash scripts/switch.sh --list --all     # everything; yours are tagged “· local”
+bash scripts/catalog.sh list            # the whole local layer, and what in it needs attention
 ```
+
+`catalog.sh list` covers more than slugs:
+- **Contents:** engines (and whether `register-engine` or `register` wrote them), models,
+  the variants attached to curated models, and slugs.
+- **Problems:**
+  - **broken:** a missing compose, engine, model or weights variant, or a file that doesn't parse;
+  - **shadowed:** a curated slug now has your slug's name;
+  - **unused:** an engine, model, attached variant or compose nothing uses.
+- It reads the files directly, so it still answers when the layer is broken. `--json`
+  prints the same as data.
+
+`catalog.sh prune` removes what `list` reports as unused:
+- **What goes:** attached variants and extension files no slug uses, composes no entry
+  uses, engine profiles `register` wrote that no slug runs on, and local models with
+  no slugs.
+- **What stays:** an engine registered with `register-engine`, and anything broken or
+  shadowed. Those need a decision, so they're listed and left alone.
+- **Safety:** it prints every path first. Without a terminal it refuses unless `-y` is
+  given, because git can't bring these files back. If the catalog stops loading
+  afterwards, every file is put back.
 
 ```
   single   my-llamacpp/my-model    gguf/base.yml    (NA: 66K) · local
@@ -372,7 +433,16 @@ You can also edit an entry in place without re-registering:
 
 ```bash
 bash scripts/catalog.sh update --slug my-llamacpp/my-model --set workload=fast-chat --set max_ctx=32768
+bash scripts/catalog.sh update --slug my-llamacpp/my-model --set weights_variant=q8 --set "status_note=testing q8"
 ```
+
+- **Editable fields:** `workload`, `max_ctx`, `max_num_seqs`, `mem_util`,
+  `default_port`, `kv_format`, `tp`, `drafter`, `status`, `offload`, `spec_method`,
+  `kvcalc_key`, `weights_variant`, `chat_template` and `status_note`.
+- **Validated before writing:** the entry has to pass the same check the loader runs
+  (an invalid `status` is refused), and `weights_variant` has to be one of the model's
+  variants. If the catalog still fails to load afterwards, the file is put back.
+- `status_note=` clears the note.
 
 `origin` is not editable — it is stamped by the loader, and a local row able to call
 itself `core` would hide from the very listings meant to mark it. `model` is not
@@ -389,7 +459,7 @@ The directory is
   fails loudly rather than silently shrinking the catalog.
 
 > **Ports: your models live in the 202xx band.** The curated catalog occupies
-> **8010–8199**, and it grows — so a local model parked in that range can collide
+> **8010–8299**, and it grows — so a local model parked in that range can collide
 > with a slug that arrives in a later `git pull`, and it turns the repo's own
 > `test-compose-port-conflicts` guard red on your checkout. `promote.py` refuses a
 > local port that is already curated and tells you the deterministic replacement
@@ -415,30 +485,101 @@ The directory is
 
 ## 5. Share it / contribute it back
 
-**Turning your local model into a PR is one command.** `export_pr.py` reads the
-model you validated in §4 and emits a ready-to-commit bundle — the local layer is
-a **staging ground for a contribution, not a dead end**:
+**The local layer is a staging ground for a contribution, not a dead end.** What you
+send depends on which case it is ([ADDING_MODELS.md → Which case is
+this?](ADDING_MODELS.md#which-case-is-this)), and `export_pr.py` turns each one into a
+ready-to-commit bundle:
+
+| You validated | Case | In your local layer | Export spec | The bundle |
+|---|---|---|---|---|
+| a model the catalog doesn't have | 3 | `models.d/<id>.yml` (`catalog.sh register` or `promote.py` wrote it) | `{"model_id": "<id>"}` | `models/<id>.yml`, composes, `registry-entry.yaml`, `PR_BODY.md` |
+| a new slug of a model we ship, on an engine that already serves it | 1 | `extends.d/<id>.yml`, a compose and an entry: `catalog.sh register --model <id>` ([below](#attaching-a-slug-to-a-model-we-ship)) | `{"model_id": "<id>"}` | composes, `registry-entry.yaml`, `weights-snippet-<id>.yaml`, `PR_BODY.md` |
+| the same, on an engine that doesn't serve it yet | 2 | the same | the same | the same |
+| an engine we don't ship | engine | `engines.d/<id>.yml` (`catalog.sh register-engine`, or `register` as a side effect) and its slugs | `{"engine_id": "<id>"}` | `scripts/lib/profiles/engines/<id>.yml`, its first slugs, `PR_BODY.md` |
+
+A model or an engine we don't have starts with a proposal, and the PR waits for the
+go-ahead: [model proposal](https://github.com/noonghunna/club-3090/issues/new?template=model-proposal.yml),
+[engine proposal](https://github.com/noonghunna/club-3090/issues/new?template=engine-proposal.yml).
+A new engine's PR carries its first slugs on a model we already serve; slugs on a model
+we don't have go in a model PR after it, so the engine export leaves them out and says so.
 
 ```bash
-python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --check          # validate only
-python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --out ./bundle   # write the bundle
+B=~/pr-bundle-<id>                        # outside any checkout: the PR branch lives in another one
+mkdir -p "$B" && echo '{"model_id": "<id>"}' > "$B.json"   # or {"engine_id": "<id>"}; "slugs": [...] sends only some
+python3 scripts/lib/profiles/export_pr.py --spec-file "$B.json" --check --network            # validate, write nothing
+python3 scripts/lib/profiles/export_pr.py --spec-file "$B.json" --network --out "$B"         # write the bundle
 ```
 
-You get `models/<id>.yml`, your compose translated to the **core** layout, and
-`registry-entry.yaml` (the `entries:` map in exactly the `registry.yaml` data
-subset, headed by the canonical merge command). It writes **only** under `--out`
-— nothing in the repo is touched — and it **refuses (exit 3)** when the model is
-missing what a maintainer would bounce the PR for: a real `display_name` /
-`family`, a well-formed weights map, complete registry kwargs, a vLLM
-`kvcalc_key`, and the compose's mandatory `Status:` header. Fix what it names,
-re-run, then open the PR with the bundle's contents.
+**What it checks.** It refuses (exit 3, nothing written) on anything a maintainer would
+bounce the PR for:
+
+- **Required fields:** a real `display_name` and `family` for a new model; `hf_repo`
+  and `files:` on every new weights variant, plus `verify_glob` for GGUF; complete
+  registry kwargs; a `kvcalc_key` on vLLM-type engines; the compose's `Status:` header.
+- **The catalog rules** (`scripts/lib/profiles/catalog_rules.py`), the same ones
+  `catalog.sh register` printed as advice:
+  - the engine and container name read as the same engine family;
+  - the internal port is one the serving scripts find;
+  - the cache mount runs with the host group and sets `umask 0002`;
+  - for an engine: lineage, and an image pinned by digest (or, for a stock or patched
+    engine, a release tag).
+- **The network rules**, with `--network`: `setup.sh` can download the weights from
+  Hugging Face, and the engine image pulls with no registry login. A rule that couldn't
+  run (no docker, a rate limit) counts as a failure there, never as a pass.
+- **Overwrites:** a slug, compose or engine profile the catalog already has.
+
+**What it does for you:**
+
+- **Placement.** Composes go where core keeps that engine's composes (a compose
+  `catalog.sh` filed under `vllm-stable/` lands in `vllm/`), and the slug keeps the
+  prefix core uses there.
+- **Mounts.** The local layer sits three directories deeper than `models/`, so a
+  compose that boots locally reaches repo files with three more `../`.
+  - The export re-points those mounts at the same targets.
+  - It carries a patch or template that only your local layer has into the bundle.
+  - It lists every such change in its plan and in `PR_BODY.md`.
+- **Ports.** Your slug runs on a 202xx port, but curated slugs live on 8010–8299.
+  - The export gives the slug the lowest curated port that no curated slug holds and none of the
+    repo's own services (`services/`: Open WebUI 8080, ComfyUI 8188, ...) listens on.
+  - It moves both the registry entry and the compose's `${PORT:-NNNN}`.
+  - Your local layer keeps its 202xx port, so the slug you run doesn't move.
+  - A slug already on a free curated port keeps it.
+  - A compose with no `${PORT:-NNNN}`, or with several different ones, is refused.
+- **The PR body.** `PR_BODY.md` is the repo's own
+  [slug](../.github/PULL_REQUEST_TEMPLATE/slug.md) or
+  [engine](../.github/PULL_REQUEST_TEMPLATE/engine.md) template:
+  - the header is filled in and your case ticked;
+  - the sections for other cases are dropped;
+  - **Export check** holds the rules' output, and says whether the network rules ran.
+
+  Run the final export with `--network`, so that section records them.
+
+**Then, on a branch of your fork:**
+
+1. Make the branch in a fresh `git worktree add` (or clone), not in this checkout.
+   - A new worktree starts with an empty local layer.
+   - Here, your local copy would collide with the curated one you're adding: an
+     `extends.d` file that repeats a curated weights variant stops the profile loader.
+   - Settings and compile caches are shared. So are your weights, if `MODEL_DIR` points outside
+     the checkout (`bash scripts/settings.sh show`).
+2. Copy `$B/models/` (and `$B/scripts/`, for an engine) into the repo: `cp -r "$B/models" .`
+3. Merge `$B/registry-entry.yaml` with the command in its header.
+4. Paste `$B/weights-snippet-<id>.yaml` under `weights:` in `scripts/lib/profiles/models/<id>.yml`, if the bundle has one.
+5. Run `bash scripts/preflight-add-model.sh <slug>`. The slug is curated on that branch, so the rules are required now.
+6. Run the full `scripts/tests` suite.
+7. Open the PR with `gh pr create --body-file "$B/PR_BODY.md"`, then fill in its Evidence section.
+
+Not coming from the local layer? Open the PR with the template (`?template=slug.md` or
+`?template=engine.md` on the compare URL), and paste
+`python3 scripts/lib/profiles/catalog_rules.py --slug <slug> --network` (or
+`--engine <id>`) into its Export check section.
 
 Writing the curated catalog **directly** is maintainer-only and double-gated
-(`promote.py --layer core` **plus** `C3_ALLOW_CORE_PROMOTE=1`). Note that gate is
-a plain environment variable and **`.env` is not read by these tools** — `export`
-it in your shell or pass it per-invocation.
-
-
+(`promote.py --layer core` **plus** `C3_ALLOW_CORE_PROMOTE=1`). `promote.py` reads
+that gate from your shell or, failing that, from your saved settings
+(`~/.config/club-3090/`, then a legacy repo-root `.env`), and says so when a file
+set it. `export` it in your shell or pass it per-invocation; a saved one leaves
+the gate open for every run.
 
 - Format your numbers with the [Results Card](RESULTS_CARD.md)
   (Serving · Quality · Takeaways).
@@ -449,6 +590,45 @@ it in your shell or pass it per-invocation.
   block with a `Status:` field (and a `Caveats:` line if `⚠️`/`👁️`/`⏸️`/`🗑️`).
   It's gate-tested (`test-compose-status-drift`); schema in
   [`CLAUDE.md`](../CLAUDE.md) → "Profile schema header."
+
+### Attaching a slug to a model we ship
+
+Cases 1 and 2 serve a model the catalog already has, so the slug attaches to it rather
+than inventing a new model id. `register` does that when `--model` names a curated model:
+
+```bash
+# reuse one of its weights variants
+bash scripts/catalog.sh register --compose ./my.yml --engine vllm-stable \
+     --model qwen3.6-27b --weights-variant autoround-int4
+# or bring weights of your own, as a new variant
+bash scripts/catalog.sh register --compose ./my.yml --engine vllm-stable \
+     --model qwen3.6-27b --weights-variant my-awq --weights /path/to/weights --hf-repo org/repo
+```
+
+- **What it writes:**
+  - `scripts/lib/profiles-local/extends.d/<id>.yml`, holding only the **new** variant (or
+    no weights at all when you reuse a curated one) and any GPU count the curated
+    profile doesn't list;
+  - your compose;
+  - the registry entry, whose `model` is the curated id.
+
+  It writes no model profile.
+- **The slug and the compose follow the layout the catalog already uses for that
+  engine:** `vllm-stable` slugs are `vllm/…`, filed under `vllm/`. So the slug exports
+  under the same name. The default slug is `<prefix>/<id>-<topology>-<variant>`;
+  `--slug` names it yourself.
+- **The extension is shared** by every slug attached to that model, and a broken one
+  would stop the profile loader for everything. So the merged file is validated
+  before anything is written, and if a check after the write fails, every file is
+  put back.
+- `--dry-run` shows the plan. `unregister` removes the slug and keeps the extension.
+- **It prints what `export_pr.py` will still need:**
+  - `files:` for a new variant, and its `hf_repo`, set with `catalog.sh update-weights --model <id>
+    --variant <variant> --set "files=*.safetensors,*.json" --set hf_repo=<org/repo>`;
+  - a `kvcalc_key` on a vLLM-type engine, set with `catalog.sh update --slug <slug> --set kvcalc_key=<id>:<profile>`.
+
+The file format, for editing it by hand: [profiles-local
+README](../scripts/lib/profiles-local/README.md), "Extending a core model".
 
 ## See also
 

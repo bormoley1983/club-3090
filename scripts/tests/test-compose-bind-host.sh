@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: tree-wide
 # test-compose-bind-host.sh — every compose that publishes a port MUST route the
 # host side through ${BIND_HOST:-0.0.0.0}. This is the contract already emitted by
 # scripts/lib/generate_compose.py and documented in docs/ADDING_MODELS.md; the
@@ -13,6 +14,7 @@
 # The default stays 0.0.0.0, so this guard does NOT assert a loopback default —
 # only that the operator has the choice.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 

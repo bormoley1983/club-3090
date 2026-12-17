@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-artifact-inventory — the deriver's stage-1 INSPECT for the Bring funnel
 # (bring-funnel design §2/§2b: artifact_inventory + inspect_repo).
 #
@@ -7,6 +8,7 @@
 # unsupported-format), variants must group multi-part files, mmproj must never
 # masquerade as a servable variant, and lineage must ride along.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real

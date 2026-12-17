@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # detect_nvlink.sh must DROP expandable_segments on the P2P / custom-all-reduce
 # path (it crashes custom_all_reduce IPC graph-buffer registration — see
 # docs/UPSTREAM.md → vllm#42609) while PRESERVING every other alloc-conf knob the
 # compose / user set (max_split_size_mb, garbage_collection_threshold, ...). On
 # the PCIe path (custom AR off) expandable_segments is kept untouched.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # ⚠️ Pin the knob, like NVLINK_MODE. Nothing else scrubs it, so an operator with
 # DISABLE_CUSTOM_ALL_REDUCE exported in their shell — which our own boot warning

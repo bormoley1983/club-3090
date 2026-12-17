@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -113,18 +115,22 @@ out="$(python3 "$HELPER" resolve-engine-pin --engine-id vllm-pip-baseline --form
   echo "ASSERTION FAILED: pip engine must resolve to an EMPTY pin, not raise" >&2; echo "$out" >&2; exit 1; }
 [[ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]] || {
   echo "ASSERTION FAILED: pip engine emitted an image pin: $out" >&2; exit 1; }
-# same for one engine id whose composes use TWO image vars (llama-cpp-local:
-# LLAMACPP_IMAGE vs IK_LLAMA_IMAGE) -- no single var, so no injection, never a guess.
-out="$(python3 "$HELPER" resolve-engine-pin --engine-id llama-cpp-local --format shell 2>&1)" || {
-  echo "ASSERTION FAILED: llama-cpp-local must resolve to an EMPTY pin, not raise" >&2; echo "$out" >&2; exit 1; }
-[[ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]] || {
-  echo "ASSERTION FAILED: llama-cpp-local emitted a pin despite two vars: $out" >&2; exit 1; }
+# llama-cpp-local pins as LLAMACPP_IMAGE (null until 2026-10-13, while its live
+# slugs also included ik-llama/* composes reading IK_LLAMA_IMAGE; all deprecated).
+LLAMACPP_SPEC="$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['install']['spec'])" "$ROOT_DIR/scripts/lib/profiles/engines/llama-cpp-local.yml")"
+out="$(python3 "$HELPER" resolve-engine-pin --engine-id llama-cpp-local --format shell 2>&1)"
+assert_contains "$out" "LLAMACPP_IMAGE=${LLAMACPP_SPEC}"
+# ...and both launchers accept it: an unlisted key is `exit 2` on every llamacpp/* launch.
+for f in "$ROOT_DIR/scripts/launch.sh" "$ROOT_DIR/scripts/switch.sh"; do
+  command grep -qE '^\s*[A-Z_0-9|]*\|LLAMACPP_IMAGE\|[A-Z_0-9|]*\)' "$f" \
+    || { echo "ASSERTION FAILED: $f does not allowlist LLAMACPP_IMAGE (every llamacpp/* launch would exit 2)" >&2; exit 1; }
+done
 # a single-image non-vLLM engine DOES pin, from its profile image_env
 out="$(python3 "$HELPER" resolve-engine-pin --engine-id sglang-stable --format shell 2>&1)"
 assert_contains "$out" "SGLANG_IMAGE="
 
 out="$(python3 "$HELPER" resolve-variant-pin --variant vllm/dual --format shell)"
-assert_contains "$out" "VLLM_IMAGE=vllm/vllm-openai:v0.30.0"
+assert_contains "$out" "VLLM_IMAGE=vllm/vllm-openai:v0.34.0"
 
 
 out="$(python3 "$HELPER" resolve-variant-pin --variant vllm/gemma-int8-mtp --format shell)"
@@ -197,13 +203,34 @@ cases = [
     # Deliberate under-promise: no exact profile, so fall to the largest SMALLER
     # same-family profile. Safe direction; the reverse would not be.
     ("NVIDIA A100-SXM4-80GB",         81920,  8.0, "a100-40gb"),
+    # CMP 170HX (GA100 mining board): the ~64 GB boards get their own profile and
+    # must NOT fall to the sm_8.0 A100 fallback (which assumes NVLink).
+    ("NVIDIA CMP 170HX",              65536,  8.0, "cmp-170hx-64gb"),
+    ("NVIDIA CMP 170HX",              64000,  8.0, "cmp-170hx-64gb"),
 ]
 bad = [f"{n}->{m(n,v,s)} want {e}" for n, v, s, e in cases if m(n, v, s) != e]
+# A stock 8 GB CMP 170HX has no profile: it must stay unmapped, never be read as
+# a larger card.
+from launch_compat import LaunchCompatError
+try:
+    got = m("NVIDIA CMP 170HX", 8192, 8.0)
+    bad.append(f"stock 8 GB CMP 170HX->{got} want no profile")
+except LaunchCompatError:
+    pass
+# A real mixed rig (xtj7, 2026-10-02): two 3090s around a 64 GB CMP 170HX. Each
+# card keeps its own profile.
+from launch_compat import _parse_gpu_specs
+sys.path.insert(0, ".")
+from scripts.lib.profiles.compat import load_profiles
+spec = "0|NVIDIA GeForce RTX 3090|24576|8.6;1|NVIDIA CMP 170HX|65536|8.0;2|NVIDIA GeForce RTX 3090|24576|8.6"
+ids = [getattr(h, "id", h) for h in _parse_gpu_specs(spec, load_profiles())]
+if ids != ["rtx-3090", "cmp-170hx-64gb", "rtx-3090"]:
+    bad.append(f"mixed 3090+CMP rig -> {ids}")
 print("FAIL: " + " | ".join(bad) if bad else "OK")
 PY
 )"
 [[ "$det" == "OK" ]] || { echo "  FAIL: detector: $det"; exit 1; }
-echo "  ok: hardware detector split (PRO 6000 / GB10 / 5090 / Ada / A6000 / A5000 / 3090 / A100-80)"
+echo "  ok: hardware detector split (PRO 6000 / GB10 / 5090 / Ada / A6000 / A5000 / 3090 / A100-80 / CMP 170HX 64 GB vs stock / mixed 3090+CMP rig)"
 
 # --- #246 Phase 2 mem-fraction floor (DOWNWARD only) --------------------------
 # A unified-memory card (Spark, mem_util_safe 0.85) can't safely give the 0.92
@@ -220,6 +247,34 @@ assert_contains "$out" "GPU_MEMORY_UTILIZATION=0.85"
 # explicit user pin wins
 out="$(GPU_MEMORY_UTILIZATION=0.7 python3 "$HELPER" resolve-variant-pin --variant vllm/dual --format shell --gpu-spec "$GPU_SPARK")"
 assert_not_contains "$out" "GPU_MEMORY_UTILIZATION=0.85"
+# #1516: only a UNIFIED-MEMORY card sets the floor. The RTX 3060's discrete 0.88
+# used to pull every 0.92 slug on a 3090+3060 rig down to 0.88, slugs that never
+# touch the 3060 included. Positive control first: the spec must map to the 3060
+# profile with a ceiling below the slug's default, or "nothing injected" below
+# would pass just as well for an unmapped card (which also injects nothing).
+GPU_3060='0|NVIDIA GeForce RTX 3060|12288|8.6'
+GPU_3090X2_3060="0|NVIDIA GeForce RTX 3090|24576|8.6;1|NVIDIA GeForce RTX 3090|24576|8.6;2|NVIDIA GeForce RTX 3060|12288|8.6"
+ctl="$(cd "$ROOT_DIR" && python3 - "$GPU_3090X2_3060" <<'PY'
+import sys
+sys.path.insert(0, ".")
+from scripts.lib.profiles.compat import load_profiles
+from scripts.lib.profiles.compose_registry import get_registry
+from scripts.lib.profiles.launch_compat import _parse_gpu_specs
+hw = _parse_gpu_specs(sys.argv[1], load_profiles())
+small = [h for h in hw if h.id == "rtx-3060-12gb"]
+default = get_registry()["vllm/dual"]["mem_util"]
+ok = len(hw) == 3 and len(small) == 1 and small[0].mem_util_safe < default and not small[0].unified_memory
+print("OK" if ok else f"FAIL: ids={[h.id for h in hw]} default={default}")
+PY
+)"
+[[ "$ctl" == "OK" ]] || { echo "  FAIL: #1516 control: $ctl"; exit 1; }
+out="$(python3 "$HELPER" resolve-variant-pin --variant vllm/dual --format shell --gpu-spec "$GPU_3090X2_3060")"
+assert_not_contains "$out" "GPU_MEMORY_UTILIZATION"
+out="$(python3 "$HELPER" resolve-variant-pin --variant vllm/minimal --format shell --gpu-spec "$GPU_3060")"
+assert_not_contains "$out" "GPU_MEMORY_UTILIZATION"
+# ...and a unified-memory card still forces a mixed rig down (Spark + 3090)
+out="$(python3 "$HELPER" resolve-variant-pin --variant vllm/dual --format shell --gpu-spec "${GPU_SPARK};1|NVIDIA GeForce RTX 3090|24576|8.6")"
+assert_contains "$out" "GPU_MEMORY_UTILIZATION=0.85"
 # #1365: the floor is now reachable on SGLang too, and it must arrive under
 # SGLang's OWN key. `--mem-fraction-static` is NOT `--gpu-memory-utilization`
 # (static weights+KV share vs total-VRAM budget, cudagraph capture comes from
@@ -238,7 +293,7 @@ assert_not_contains "$out" "MEM_FRACTION"
 out="$(python3 "$HELPER" resolve-variant-pin --variant llamacpp-club3090/glm53-flash-dual-iq4xs-moecache --format shell --gpu-spec "$GPU_SPARK")"
 assert_not_contains "$out" "MEM_FRACTION"
 assert_not_contains "$out" "GPU_MEMORY_UTILIZATION"
-echo "  ok: #246 mem-fraction floor (Spark down · discrete no-raise · het-min · user-pin · sgl-own-key · llama.cpp-none — 7 cases)"
+echo "  ok: #246 mem-fraction floor (Spark down · discrete no-raise · het-min · user-pin · #1516 discrete-never-floors ×2 + Spark-mixed · sgl-own-key · llama.cpp-none — 10 cases)"
 
 # --- fp8/NVFP4-weights DeepGEMM disable on consumer cards (disc #571/#613) ---
 # DeepGEMM has no recipe on consumer Blackwell (sm_120/121, hard-fails) and is
@@ -266,7 +321,7 @@ echo "  ok: fp8/NVFP4 DeepGEMM disable (5090/Ada down · Hopper keep · non-fp8 
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   out="$(VLLM_NIGHTLY_SHA="$CLEAN_SHA" docker compose -f "$ROOT_DIR/models/qwen3.6-27b/vllm/compose/dual/autoround-int4/fp8-mtp.yml" config 2>/dev/null)"
-  assert_contains "$out" "image: vllm/vllm-openai:v0.30.0"
+  assert_contains "$out" "image: vllm/vllm-openai:v0.34.0"
 
   out="$(VLLM_NIGHTLY_SHA="$CLEAN_SHA" VLLM_IMAGE=vllm/vllm-openai:latest docker compose -f "$ROOT_DIR/models/qwen3.6-27b/vllm/compose/dual/autoround-int4/fp8-mtp.yml" config 2>/dev/null)"
   assert_contains "$out" "image: vllm/vllm-openai:latest"
@@ -282,7 +337,7 @@ print(clean["VLLM_IMAGE"])
 print(gemma["VLLM_IMAGE"])
 PY
 )"
-assert_contains "$out" "vllm/vllm-openai:v0.30.0"   # clean (vllm/dual → vllm-stable) bumped to v0.30.0
+assert_contains "$out" "vllm/vllm-openai:v0.34.0"   # clean (vllm/dual → vllm-stable) bumped to v0.34.0
 assert_contains "$out" "vllm/vllm-openai:v0.22.0"   # gemma (vllm/gemma-int8-mtp → vllm-gemma-stable) stays v0.22.0
 
 # --- #809: decode_granularity travels from the profile YAML to the launchers --
@@ -390,4 +445,80 @@ for _L in "${DBL_LAUNCHERS[@]}"; do
     || { echo "ASSERTION FAILED ($_L): user MOE_RESERVE_MB=999 did not survive" >&2; printf '%s\n' "$_ov" >&2; exit 1; }
 done
 echo "  ✓ #1365: double invocation is idempotent in both launchers (inject-once · no re-announce · no false 'user override' · user value survives)"
+
+# --- #1632: a shell image wins; a saved one does not ---------------------------
+# The image key is the one the resolver ALWAYS emits (it does not consult the
+# environment), so the launcher decides. Three cases, both launchers, both passes:
+#   no value  -> the pin, silently, both passes
+#   shell     -> your value survives both passes; switch.sh announces it, launch.sh
+#                stays quiet (it always hands off to switch.sh, which announces once)
+#   saved     -> the pin wins, pass 1 says why, pass 2 is silent
+# The override is a value that differs from the pin: one equal to it could not
+# tell "kept" from "re-exported".
+img_harness() { # img_harness <launcher> <slug> [shell|saved] [value] [image var, default VLLM_IMAGE]
+  local body; body="$(sed -n '/^export_variant_engine_pin() {/,/^}/p' "$1")"
+  LAUNCH_PROFILE="$HELPER" SLUG="$2" MODE="${3:-}" VAL="${4:-}" IVAR="${5:-VLLM_IMAGE}" bash -c '
+    set -uo pipefail
+    switch_gpu_profile_spec()   { printf ""; }
+    selected_gpu_profile_spec() { printf ""; }
+    '"$body"'
+    case "$MODE" in
+      shell) export "$IVAR=$VAL" ;;
+      saved) declare -gA CLUB3090_CONFIG_SOURCE=(["$IVAR"]=club3090.env); export "$IVAR=$VAL" ;;
+    esac
+    echo "@@PASS1"; export_variant_engine_pin "$SLUG"
+    echo "@@PASS2"; export_variant_engine_pin "$SLUG"
+    echo "@@FINAL $IVAR=${!IVAR:-<unset>}"
+  ' 2>&1
+}
+IMG_SLUG="vllm/qwen38-27b-dual-superfast"
+IMG_PIN="$(python3 "$HELPER" resolve-variant-pin --variant "$IMG_SLUG" --format value)"
+[[ "$IMG_PIN" == vllm/vllm-openai:* ]] \
+  || { echo "ASSERTION FAILED: could not resolve ${IMG_SLUG}'s image pin (got '${IMG_PIN}')" >&2; exit 1; }
+IMG_OVR="vllm/vllm-openai:club3090-test-override"
+for _L in "${DBL_LAUNCHERS[@]}"; do
+  _out="$(img_harness "$_L" "$IMG_SLUG")"
+  grep -q "@@FINAL VLLM_IMAGE=${IMG_PIN}\$" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): no user value, but the pin was not exported" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  grep -q -E "keeping your value|ignoring the saved" <<<"$_out" \
+    && { echo "ASSERTION FAILED ($_L): no user value, but an override was reported" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+
+  _out="$(img_harness "$_L" "$IMG_SLUG" shell "$IMG_OVR")"
+  grep -q "@@FINAL VLLM_IMAGE=${IMG_OVR}\$" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): a shell VLLM_IMAGE was overwritten by the pin (#1632)" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  _n="$(grep -c "VLLM_IMAGE: keeping your value ${IMG_OVR}" <<<"$_out" || true)"
+  if [[ "$_L" == scripts/switch.sh ]]; then
+    [[ "$_n" -eq 2 ]] \
+      || { echo "ASSERTION FAILED ($_L): the shell override was not announced once per pass (got ${_n})" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  else
+    [[ "$_n" -eq 0 ]] \
+      || { echo "ASSERTION FAILED ($_L): launch.sh announced the override; switch.sh does that, so it would print twice" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  fi
+
+  _out="$(img_harness "$_L" "$IMG_SLUG" saved "$IMG_OVR")"
+  grep -q "@@FINAL VLLM_IMAGE=${IMG_PIN}\$" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): a SAVED VLLM_IMAGE beat the engine pin" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  _p1="$(printf '%s' "$_out" | sed -n '/@@PASS1/,/@@PASS2/p')"
+  _p2="$(printf '%s' "$_out" | sed -n '/@@PASS2/,/@@FINAL/{/@@FINAL/!p;}')"
+  grep -q "VLLM_IMAGE: ignoring the saved value from club3090.env" <<<"$_p1" \
+    || { echo "ASSERTION FAILED ($_L): the saved VLLM_IMAGE was dropped without saying so" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  grep -q -E "ignoring the saved|keeping your value" <<<"$_p2" \
+    && { echo "ASSERTION FAILED ($_L): pass 2 re-announced the saved image" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+done
+echo "  ✓ #1632: image pins — a shell value wins (announced once, by switch.sh), a saved value does not (said once), no value takes the pin silently"
+# the same rules for llama-cpp-local's LLAMACPP_IMAGE (injected since 2026-10-13)
+LC_SLUG="llamacpp/tess-dual-mtp"
+LC_OVR="ghcr.io/ggml-org/llama.cpp:club3090-test-override"
+for _L in "${DBL_LAUNCHERS[@]}"; do
+  _out="$(img_harness "$_L" "$LC_SLUG" "" "" LLAMACPP_IMAGE)"
+  grep -q "@@FINAL LLAMACPP_IMAGE=${LLAMACPP_SPEC}\$" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): $LC_SLUG did not get LLAMACPP_IMAGE=<pin>" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  _out="$(img_harness "$_L" "$LC_SLUG" shell "$LC_OVR" LLAMACPP_IMAGE)"
+  grep -q "@@FINAL LLAMACPP_IMAGE=${LC_OVR}\$" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): a shell LLAMACPP_IMAGE was overwritten by the pin" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+  _out="$(img_harness "$_L" "$LC_SLUG" saved "$LC_OVR" LLAMACPP_IMAGE)"
+  grep -q "@@FINAL LLAMACPP_IMAGE=${LLAMACPP_SPEC}\$" <<<"$_out" && grep -q "LLAMACPP_IMAGE: ignoring the saved value from club3090.env" <<<"$_out" \
+    || { echo "ASSERTION FAILED ($_L): a saved LLAMACPP_IMAGE beat the pin, or was dropped silently" >&2; printf '%s\n' "$_out" >&2; exit 1; }
+done
+echo "  ✓ LLAMACPP_IMAGE: llamacpp/* slugs get the llama-cpp-local pin; a shell value wins, a saved one does not"
 echo "test-launch-compat: ok"

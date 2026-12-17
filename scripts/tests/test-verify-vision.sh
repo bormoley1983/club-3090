@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Guard for verify-full's [10/10] vision check.
+# c3-test-tier: unit
+# c3-test-lane: serial-net
+# Guard for verify-full's [11/11] vision check.
 #
 # Exists because a gate that only ever passes is worthless: the vision check was
 # added to catch a projector that is configured but not serving, so the cases
 # that MUST be exercised are the failing ones, not the happy path.
 # Drives the real script against a mock endpoint — no GPU, no model.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(mktemp -d)"; PORT="${PORT:-8791}"; MOCK_PID=""
@@ -59,8 +62,8 @@ expect(){ # $1=mode $2=regex that MUST appear on the vision line $3=label
   start_mock "$1" || { FAILED=$((FAILED+1)); return; }
   local out
   out="$(URL="http://127.0.0.1:$PORT" MODEL=mock-model CONTAINER=none \
-        timeout 180 bash "$ROOT/scripts/verify-full.sh" 2>&1 | grep -aA1 '\[10/10\]')"
-  if printf '%s' "$out" | grep -qaE "$2"; then
+        timeout 180 bash "$ROOT/scripts/verify-full.sh" 2>&1 | grep -aA1 '\[11/11\]')"
+  if command grep -qaE "$2" <<<"$out"; then
     echo "  ✅ $3"
   else
     echo "  ❌ $3 — expected /$2/, got:"; printf '%s\n' "$out" | sed 's/^/       /'

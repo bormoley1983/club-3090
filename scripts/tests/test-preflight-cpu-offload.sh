@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-preflight-cpu-offload.sh — guards the CPU-offload preflight checks.
 #
 # WHY THIS EARNS ITS KEEP: these guards only ever fire on configs we DON'T ship.
@@ -8,6 +9,7 @@
 #   • firing on a GPU-RESIDENT compose (=CUDA rules are not offload)
 #   • refusing `tensor` on a compose that never offloads
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -459,6 +461,63 @@ while IFS='|' read -r slug reg_gb; do
     *dual-iq4xs-residency)  f="$INK_RES" ;;
     *dual-exl3-305-cpumoe)  f="$EXL3_305" ;;
     *dual-exl3-405-cpumoe)  f="$EXL3_405" ;;
+    *qwen3.8-flash-next-ple-dual)     f="models/qwen3.8-flash-next/bucko-vllm/compose/dual/albucino-autoround-int4-fp8ple/base.yml" ;;
+    qengine/qwen38-flash-next-dual) f="models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml" ;;   # before the glob below, which it also matches
+    qengine/qwen38-flash-next-multi3) f="models/qwen3.8-flash-next/qengine/compose/multi3/qengine-int4/mtp.yml" ;;
+    qengine/qwen38-flash-next-multi4) f="models/qwen3.8-flash-next/qengine/compose/multi4/qengine-int4/mtp.yml" ;;
+    qengine/qwen4-35b-a3b-single) f="models/qwen4-35b-a3b/qengine/compose/single/qengine-int4-denseint8/mtp.yml" ;;
+    qengine/qwen4-35b-a3b-dual) f="models/qwen4-35b-a3b/qengine/compose/dual/qengine-int4-denseint8/mtp.yml" ;;
+    qengine/qwen4-35b-a3b-single-autoround) f="models/qwen4-35b-a3b/qengine/compose/single/autoround-int4-fp8ple/mtp.yml" ;;
+    qengine/qwen4-35b-a3b-dual-autoround) f="models/qwen4-35b-a3b/qengine/compose/dual/autoround-int4-fp8ple/mtp.yml" ;;
+    *qwen38-flash-next-dual) f="models/qwen3.8-flash-next/vllm/compose/dual/albucino-autoround-int4-fp8ple/mtp.yml" ;;
+    *qwen3.8-flash-next-swift15-dual) f="models/qwen3.8-flash-next/bucko-vllm/compose/dual/ukisai-swift15-autoround-int4/base.yml" ;;
+    *qwen3.8-flash-next-swift15-abliterated-iq3s-multi4) f="models/qwen3.8-flash-next/strata/compose/multi4/sc117-swift15-abliterated-iq3s/base.yml" ;;
+    *qwen3.8-flash-next-swift15-abliterated-iq3s-dual)   f="models/qwen3.8-flash-next/strata/compose/dual/sc117-swift15-abliterated-iq3s/base.yml" ;;
+    *qwen3.8-flash-next-swift15-abliterated-iq3s-single) f="models/qwen3.8-flash-next/strata/compose/single/sc117-swift15-abliterated-iq3s/base.yml" ;;
+    *qwen3.8-flash-next-iq3s-dual)    f="models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml" ;;
+    *qwen3.8-flash-next-iq3s-single)  f="models/qwen3.8-flash-next/strata/compose/single/ista-iq3s/base.yml" ;;
+    *qwen3.8-flash-next-ud-iq4xs-dual)  f="models/qwen3.8-flash-next/strata/compose/dual/unsloth-ud-iq4xs-v31/base.yml" ;;
+    *qwen3.8-flash-next-ud-iq3xxs-dual) f="models/qwen3.8-flash-next/strata/compose/dual/unsloth-ud-iq3xxs/base.yml" ;;
+    *inkling-2-mini-sq20-single) f="models/inkling-2-mini/strata/compose/single/strata-sq20/base.yml" ;;
+    strata/qwen4-35b-a3b-balanced-single) f="models/qwen4-35b-a3b/strata/compose/single/strata-balanced/mtp.yml" ;;
+    strata/qwen4-35b-a3b-ud-q4kxl-dual) f="models/qwen4-35b-a3b/strata/compose/dual/unsloth-ud-q4kxl/mtp.yml" ;;
+    vllm/qwen4-35b-a3b-single-fast) f="models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml" ;;
+    *glm53-flash-dual-maya-s) f="models/glm-5.3-flash/strata-maya/compose/dual/maya-s/base.yml" ;;
+    *glm53-flash-dual-maya-s24) f="models/glm-5.3-flash/strata-maya/compose/dual/maya-s24/base.yml" ;;
+    *glm53-flash-single-maya-s) f="models/glm-5.3-flash/strata-maya/compose/single/maya-s/base.yml" ;;
+    *glm53-flash-multi4-maya-s) f="models/glm-5.3-flash/strata-maya/compose/multi4/maya-s/base.yml" ;;
+    *glm53-flash-multi4-maya-s24) f="models/glm-5.3-flash/strata-maya/compose/multi4/maya-s24/base.yml" ;;
+    strata-maya/qwen4-35b-a3b-single-ud-q4kxl) f="models/qwen4-35b-a3b/strata-maya/compose/single/unsloth-ud-q4kxl/mtp.yml" ;;
+    *glm53-flash-dual-maya-m) f="models/glm-5.3-flash/strata-maya/compose/dual/maya-m/base.yml" ;;
+    *glm53-flash-single-maya-m) f="models/glm-5.3-flash/strata-maya/compose/single/maya-m/base.yml" ;;
+    *glm53-flash-multi4-maya-m) f="models/glm-5.3-flash/strata-maya/compose/multi4/maya-m/base.yml" ;;
+    *glm53-flash-dual-maya-l) f="models/glm-5.3-flash/strata-maya/compose/dual/maya-l/base.yml" ;;
+    *glm53-flash-single-maya-l) f="models/glm-5.3-flash/strata-maya/compose/single/maya-l/base.yml" ;;
+    *glm53-flash-multi4-maya-l) f="models/glm-5.3-flash/strata-maya/compose/multi4/maya-l/base.yml" ;;
+    *deepseek41-flash-dual-ista-iq2-xxs) f="models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/ista-iq2-xxs/dspark.yml" ;;
+    *deepseek41-flash-dual-ud-iq3-s) f="models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/ud-iq3-s/base.yml" ;;
+    *deepseek41-flash-multi4-ud-iq3-s) f="models/deepseek-v4.1-flash-1017/strata-maya/compose/multi4/ud-iq3-s/base.yml" ;;
+    *deepseek41-flash-dual-maya-xs) f="models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/maya-xs/dspark.yml" ;;
+    *deepseek41-flash-dual-maya-s) f="models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/maya-s/dspark.yml" ;;
+    *minimax31-flash-dual-maya-s) f="models/minimax-m3.1-flash/strata-maya/compose/dual/maya-s/dspark.yml" ;;
+    *hy4-flash-single-maya-xs) f="models/hy4-flash/strata-maya/compose/single/maya-xs/mtp.yml" ;;
+    *hy4-flash-single-maya-s) f="models/hy4-flash/strata-maya/compose/single/maya-s/mtp.yml" ;;
+    *hy4-flash-single-maya-m) f="models/hy4-flash/strata-maya/compose/single/maya-m/mtp.yml" ;;
+    *hy4-flash-single-maya-l) f="models/hy4-flash/strata-maya/compose/single/maya-l/mtp.yml" ;;
+    *hy4-flash-dual-maya-xs) f="models/hy4-flash/strata-maya/compose/dual/maya-xs/mtp.yml" ;;
+    *hy4-flash-dual-maya-s) f="models/hy4-flash/strata-maya/compose/dual/maya-s/mtp.yml" ;;
+    *hy4-flash-dual-maya-m) f="models/hy4-flash/strata-maya/compose/dual/maya-m/mtp.yml" ;;
+    *hy4-flash-dual-maya-l) f="models/hy4-flash/strata-maya/compose/dual/maya-l/mtp.yml" ;;
+    *hy4-flash-multi3-maya-xs) f="models/hy4-flash/strata-maya/compose/multi3/maya-xs/mtp.yml" ;;
+    *hy4-flash-multi3-maya-s) f="models/hy4-flash/strata-maya/compose/multi3/maya-s/mtp.yml" ;;
+    *hy4-flash-multi3-maya-m) f="models/hy4-flash/strata-maya/compose/multi3/maya-m/mtp.yml" ;;
+    *hy4-flash-multi3-maya-l) f="models/hy4-flash/strata-maya/compose/multi3/maya-l/mtp.yml" ;;
+    *hy4-flash-multi4-maya-xs) f="models/hy4-flash/strata-maya/compose/multi4/maya-xs/mtp.yml" ;;
+    *hy4-flash-multi4-maya-s) f="models/hy4-flash/strata-maya/compose/multi4/maya-s/mtp.yml" ;;
+    *hy4-flash-multi4-maya-m) f="models/hy4-flash/strata-maya/compose/multi4/maya-m/mtp.yml" ;;
+    *hy4-flash-multi4-maya-l) f="models/hy4-flash/strata-maya/compose/multi4/maya-l/mtp.yml" ;;
+    *minimax31-flash-multi4-maya-s) f="models/minimax-m3.1-flash/strata-maya/compose/multi4/maya-s/dspark.yml" ;;
+    *minimax31-flash-single-maya-s) f="models/minimax-m3.1-flash/strata-maya/compose/single/maya-s/dspark.yml" ;;
     *dual-q8)   f="$Q8" ;;
     *dual-iq2)  f="$IQ2" ;;
     *multi4-q8) f="$M4" ;;
@@ -516,6 +575,146 @@ command grep -q "preflight_cpu_offload_ram" scripts/switch.sh \
 command grep -q "preflight_offload_split_mode" scripts/switch.sh \
   && ok "switch.sh calls the split-mode guard" || bad "switch.sh does not call the split-mode guard"
 
+# --- Strata's n-gram (PLE) table: left out ONLY with =0 on an SSD (#1888) ------
+# The Strata Flash-Next figures were measured with the 28.8 GB table in RAM (the
+# reference rig's model disk is rotational). eddie's 92 GiB SSD rig with =0 was
+# refused for the UD-IQ4_XS dual although the table stays on disk there. The
+# subtraction must fire on exactly the cases where Strata's setup keeps the table
+# on disk — an SSD, or a filesystem with no block device behind it, which setup
+# also takes its SSD branch for — and on nothing else: a rotational disk, setup's
+# own SSD pin point, model files that can't be found and any other value of the
+# setting all keep the table in.
+for fn in _strata_gguf_dir _strata_ple_disk _strata_ple_case; do
+  declare -F "$fn" >/dev/null 2>&1 && ok "$fn defined" || bad "$fn missing"
+done
+
+# Every shipped Strata Flash-Next compose declares both headers, and its /gguf
+# mount resolves under MODEL_DIR (no mount found = "unknown" = the table always
+# counts, which would silently undo this fix).
+for f in models/qwen3.8-flash-next/strata/compose/*/*/base.yml; do
+  short="$(basename "$(dirname "$(dirname "$f")")")/$(basename "$(dirname "$f")")"
+  hdr="$(compose_meta_get "$f" cpu-offload-host-ram-gb || true)"
+  tbl="$(compose_meta_get "$f" strata-ple-table-gb || true)"
+  pin="$(compose_meta_get "$f" strata-ple-setup-pins-from-gib || true)"
+  if [[ "$tbl" =~ ^[0-9]+$ && "$pin" =~ ^[0-9]+$ && "$hdr" =~ ^[0-9]+$ ]] && (( tbl > 0 && tbl < hdr )); then
+    ok "$short declares Strata-PLE-Table-GB=$tbl and Strata-PLE-Setup-Pins-From-GiB=$pin"
+  else
+    bad "$short: Strata-PLE-Table-GB='$tbl' / Strata-PLE-Setup-Pins-From-GiB='$pin' (RAM header '$hdr')"
+  fi
+  d="$(MODEL_DIR=/srv/m _strata_gguf_dir "$f" || true)"
+  [[ "$d" == /srv/m/?* ]] && ok "$short mounts its weights at /gguf from MODEL_DIR ($d)" \
+    || bad "$short: /gguf mount did not resolve under MODEL_DIR (got '$d')"
+done
+
+# the disk reader, on real files: procfs has no block device behind it (the
+# btrfs/ZFS/NFS shape — setup.py's rotational_disk() returns None there too)
+[[ "$(_strata_ple_disk /proc/meminfo)" == "nodev" ]] \
+  && ok "disk reader: a procfs file is 'nodev' (no queue/rotational)" \
+  || bad "disk reader on /proc/meminfo: '$(_strata_ple_disk /proc/meminfo)'"
+r="$(_strata_ple_disk scripts/preflight.sh)"
+[[ "$r" =~ ^(rotational|ssd)\ [^\ ]+$ || "$r" == nodev ]] \
+  && ok "disk reader: a real file reads as '$r'" || bad "disk reader printed '$r'"
+[[ "$(_strata_ple_disk /nonexistent/x.gguf)" == "nodev" ]] \
+  && ok "disk reader: a file stat can't read is 'nodev' (setup's OSError → not rotational)" \
+  || bad "disk reader on a missing file"
+[[ "$(_strata_ple_disk /proc/meminfo /proc/meminfo)" == nodev ]] \
+  && ok "disk reader: all no-device files -> 'nodev'" \
+  || bad "disk reader: two no-device files did not read as 'nodev'"
+# a rotational file anywhere in the set wins (the reference rig's model disk is one)
+if [[ "$r" == rotational\ * ]]; then
+  [[ "$(_strata_ple_disk /proc/meminfo scripts/preflight.sh)" == rotational\ * ]] \
+    && ok "disk reader: no-device + rotational files -> rotational" \
+    || bad "disk reader: a rotational file did not win over a no-device one"
+fi
+
+# A Strata-shaped compose under the gate. The 999999 figure makes every leg refuse,
+# so the message says which figure the gate used; the disk is stubbed per leg.
+pdir="$(mktemp -d)"; mkdir -p "$pdir/w"; : > "$pdir/w/m-00001-of-00001.gguf"
+trap 'rm -f "$tmp"; rm -rf "$stub" "$pdir"' EXIT
+_ple_compose() {  # <setup pin point GiB>
+  printf '# CPU-Offload-Host-RAM-GB: 999999\n# Strata-PLE-Table-GB: 28\n# Strata-PLE-Setup-Pins-From-GiB: %s\nservices:\n  strata:\n    volumes:\n      - "${MODEL_DIR:-../m}/w:/gguf:ro"\n' "$1" > "$tmp"
+}
+_ple_gate() {  # <disk stub output> <STRATA_PLE_AUTO_RAM or "-" for unset>
+  # (not named `disk`: _strata_ple_case declares a local of that name, which the
+  #  stub would then read under dynamic scoping)
+  local _ple_stub_disk="$1" auto="$2"
+  ( _strata_ple_disk() { echo "$_ple_stub_disk"; }
+    export MODEL_DIR="$pdir"
+    if [[ "$auto" == "-" ]]; then unset STRATA_PLE_AUTO_RAM; else export STRATA_PLE_AUTO_RAM="$auto"; fi
+    preflight_cpu_offload_ram "$tmp" 2>&1 )
+}
+_ple_compose 999999        # below setup's SSD pin point on any box
+
+msg="$(_ple_gate "ssd nvme0n1" 0)"
+command grep -q "needs ~999971 GB" <<<"$msg" && command grep -q "stays on disk" <<<"$msg" \
+  && ok "=0 on an SSD: the 28 GB table is left out (999999 -> 999971)" \
+  || bad "=0 on an SSD did not leave the table out: $msg"
+msg="$(_ple_gate "rotational sdb" 0)"
+command grep -q "needs ~999999 GB" <<<"$msg" && command grep -q "rotational disk (sdb)" <<<"$msg" \
+  && ok "=0 on a rotational disk: the table still counts, and the gate says why" \
+  || bad "rotational disk was priced without the table: $msg"
+msg="$(_ple_gate "nodev" 0)"
+command grep -q "needs ~999971 GB" <<<"$msg" && command grep -q "no block device" <<<"$msg" \
+  && ok "=0 on a filesystem with no block device (btrfs/ZFS): left out, as setup's SSD branch" \
+  || bad "=0 on a no-device filesystem kept the table (setup takes its SSD branch there): $msg"
+for v in - 1 "" auto; do
+  msg="$(_ple_gate "ssd nvme0n1" "$v")"
+  command grep -q "needs ~999999 GB" <<<"$msg" \
+    && ok "STRATA_PLE_AUTO_RAM='${v/-/<unset>}' on an SSD: the table still counts" \
+    || bad "STRATA_PLE_AUTO_RAM='${v/-/<unset>}' left the table out: $msg"
+done
+# the refusal names the setting when it would have helped — eddie had to ask
+msg="$(_ple_gate "ssd nvme0n1" -)"
+command grep -q "STRATA_PLE_AUTO_RAM=0 keeps the ~28 GB n-gram table on disk and lowers this to ~999971 GB" <<<"$msg" \
+  && ok "refusal on an SSD without =0 names STRATA_PLE_AUTO_RAM=0 and the lower figure" \
+  || bad "refusal on an SSD does not point at STRATA_PLE_AUTO_RAM=0: $msg"
+msg="$(_ple_gate "nodev" -)"
+command grep -q "On this filesystem, STRATA_PLE_AUTO_RAM=0 keeps" <<<"$msg" \
+  && ok "refusal on a no-device filesystem without =0 names the setting" \
+  || bad "refusal on a no-device filesystem does not point at STRATA_PLE_AUTO_RAM=0: $msg"
+msg="$(_ple_gate "rotational sdb" -)"
+command grep -q "STRATA_PLE_AUTO_RAM=0" <<<"$msg" \
+  && bad "refusal on a rotational disk suggests =0, which cannot help there: $msg" \
+  || ok "refusal on a rotational disk does not suggest =0"
+
+# setup's own SSD rule: from the pin point it writes --ple-io ram, which the
+# engine keeps — so =0 cannot keep the table out there
+_ple_compose 1             # every box is past a 1 GiB pin point
+msg="$(_ple_gate "ssd nvme0n1" 0)"
+command grep -q "needs ~999999 GB" <<<"$msg" && command grep -q "from 1 GiB of RAM" <<<"$msg" \
+  && ok "=0 on an SSD past setup's pin point: the table still counts" \
+  || bad "box past setup's SSD pin point was priced without the table: $msg"
+msg="$(_ple_gate "nodev" 0)"
+command grep -q "needs ~999999 GB" <<<"$msg" && command grep -q "from 1 GiB of RAM" <<<"$msg" \
+  && ok "=0 on a no-device filesystem past setup's pin point: the table still counts" \
+  || bad "no-device filesystem past setup's pin point was priced without the table: $msg"
+# the boundary, in setup.py's units (MemTotal GiB >= the rounded-down point = pinned)
+_ple_compose 92
+( _strata_ple_disk() { echo "ssd nvme0n1"; }
+  export MODEL_DIR="$pdir"
+  [[ "$(_strata_ple_case "$tmp" $(( 91 * 1048576 + 943718 )))" == "ssd nvme0n1" ]] \
+    && [[ "$(_strata_ple_case "$tmp" $(( 92 * 1048576 )))" == "setup-pins 92" ]] ) \
+  && ok "pin point: 91.9 GiB (eddie's rig) is below 92, 92.0 GiB is at it" \
+  || bad "the setup pin-point boundary moved"
+# model files that can't be found: the table still counts
+_ple_compose 999999
+( rm -f "$pdir/w/"*.gguf
+  msg="$(_ple_gate "ssd nvme0n1" 0)"
+  : > "$pdir/w/m-00001-of-00001.gguf"
+  command grep -q "needs ~999999 GB" <<<"$msg" && command grep -q "could not find the model's" <<<"$msg" ) \
+  && ok "=0 with no model files in the /gguf folder: the table still counts" \
+  || bad "a /gguf folder without model files lost the table"
+# no /gguf mount, or no headers: unknown, so nothing changes
+printf '# CPU-Offload-Host-RAM-GB: 999999\n# Strata-PLE-Table-GB: 28\n# Strata-PLE-Setup-Pins-From-GiB: 999999\nservices:\n  x:\n    command: >-\n      -ot a=CPU\n' > "$tmp"
+msg="$(_ple_gate "ssd nvme0n1" 0)"
+command grep -q "needs ~999999 GB" <<<"$msg" \
+  && ok "no /gguf mount: the table still counts" || bad "a compose without a /gguf mount lost the table: $msg"
+printf '# CPU-Offload-Host-RAM-GB: 999999\nservices:\n  strata:\n    volumes:\n      - "${MODEL_DIR:-../m}/w:/gguf:ro"\n' > "$tmp"
+msg="$(_ple_gate "ssd nvme0n1" 0)"
+command grep -q "needs ~999999 GB" <<<"$msg" && ! command grep -q "n-gram" <<<"$msg" \
+  && ok "no Strata-PLE headers: the gate is unchanged and silent about the table" \
+  || bad "a compose without the Strata headers was touched: $msg"
+
 # --- unit contract: the -GB key is compared in DECIMAL GB --------------------
 # The header key is `CPU-Offload-Host-RAM-GB` and every value authored against it
 # is decimal GB. preflight_cpu_offload_ram() once computed `kb/1024/1024` (GiB)
@@ -537,7 +736,7 @@ fi
 # ⚠️ Strip comments first: the fix's own comment QUOTES the old expression to
 # explain what changed, and a naive grep scores that as the bug still being
 # present — a gate failing on its own documentation.
-if command grep -vE '^\s*#' <<<"$_fn" | command grep -q 'kb / 1024 / 1024'; then
+if { _fn_code="$(command grep -vE '^\s*#' <<<"$_fn")" && command grep -q 'kb / 1024 / 1024' <<<"$_fn_code"; }; then
   bad "preflight_cpu_offload_ram still has a GiB expression in CODE" "none" "kb / 1024 / 1024"
 else
   ok "no GiB expression remains in the -GB comparison path (comments excluded)"

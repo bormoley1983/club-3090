@@ -50,10 +50,16 @@
 #   ...
 #
 # Env knobs read here (all optional):
-#   SERVER_LOG   path to a bare-metal server log (the CONTAINER=none case)
+#   SERVER_LOG   path to a bare-metal server log (the CONTAINER=none case): the file the server is
+#                writing during the run. It wins over CONTAINER, so a copy saved before the run reads
+#                as a log with none of the run's requests in it (#1942)
 #   CONTAINER    docker container to scrape with `docker logs` (or "none")
 #   SERVER_PID   pin the serving process; "none" disables /proc inspection
 #   URL          endpoint base, for /props
+#   BENCH_GPUS   limit every nvidia-smi read to these cards (comma-separated
+#                indices or GPU UUIDs, the `nvidia-smi -i` syntax). Unset: cap_init
+#                picks the serving process's cards (cap_server_gpus), else all;
+#                "all" = every card.
 
 [[ -n "${_CAPTURE_SH_LOADED:-}" ]] && return 0
 _CAPTURE_SH_LOADED=1
@@ -61,6 +67,9 @@ _CAPTURE_SH_LOADED=1
 # Python decodes reads/stdout/argv with the LOCALE codec; UTF-8 mode (PEP 540)
 # overrides that in one move. Defaulted, not forced (see AGENTS.md).
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 # ---------------------------------------------------------------------------
 # degradation notices — one line per missing thing, deduped
@@ -83,47 +92,243 @@ cap_note_unavailable() {
 cap_have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
+# GPU selection — BENCH_GPUS
+# ---------------------------------------------------------------------------
+# Every VRAM figure below is a SUM over the cards nvidia-smi reports, so on a rig
+# that serves something else on other cards the neighbours are measured too: a
+# one-card run on GPU 2 beside a TP=2 server on GPU 0/1 reported peak=68382 MiB
+# while the card under test peaked at 23232. BENCH_GPUS restricts every read in
+# this lib (VRAM, dmon, PCIe link, GPU count) to the listed cards. Labels keep the
+# real nvidia-smi index, so BENCH_GPUS=2 reports GPU2, not GPU0.
+_CAP_GPU_ID='([0-9]+|GPU-[0-9A-Za-z-]+)'
+_CAP_GPUS_RE="^${_CAP_GPU_ID}(,${_CAP_GPU_ID})*\$"
+
+# cap_gpus_valid — 0 when BENCH_GPUS is unset or well-formed.
+cap_gpus_valid() {
+  [[ -z "${BENCH_GPUS:-}" ]] && return 0
+  [[ "$BENCH_GPUS" =~ $_CAP_GPUS_RE ]]
+}
+
+# cap_smi <query args...> — nvidia-smi limited to BENCH_GPUS. A malformed selection
+# runs nothing and fails, so a typo reads as "unavailable", never as the all-GPU
+# number it was meant to replace. (cap_dmon_start builds its own `-i`: stdbuf
+# cannot exec a shell function.)
+cap_smi() {
+  cap_gpus_valid || return 1
+  local -a sel=()
+  [[ -n "${BENCH_GPUS:-}" ]] && sel=(-i "$BENCH_GPUS")
+  nvidia-smi "${sel[@]}" "$@"
+}
+
+# ---------------------------------------------------------------------------
 # resolution: serving process, log source, GPU count
 # ---------------------------------------------------------------------------
 CAP_PID=""          # serving process pid, or "" when unknown
 CAP_LOG=""          # path to a readable log snapshot, or "" when unavailable
 CAP_LOG_SOURCE=""   # "server-log" | "docker" | ""
 CAP_NGPU=0
+CAP_GPUS_SOURCE=""  # why these cards: "" = BENCH_GPUS as given (or all)
 CAP_TMPDIR=""
 
 cap_gpu_count() {
   if cap_have nvidia-smi; then
-    nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | command grep -c . || echo 0
+    local n
+    n="$(cap_smi --query-gpu=index --format=csv,noheader,nounits 2>/dev/null \
+         | command grep -cE '^[0-9]+$' || true)"
+    echo "${n:-0}"
   else
     echo 0
   fi
 }
 
+# cap_pid_tree <pid> — the pid and all its descendants, one per line.
+cap_pid_tree() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1
+  ps -e -o pid=,ppid= 2>/dev/null | awk -v r="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END { q[1] = r; n = 1; i = 1
+          while (i <= n) { p = q[i++]; print p; m = split(kids[p], c, " ")
+                           for (j = 1; j <= m; j++) q[++n] = c[j] } }'
+}
+
+# cap_server_gpus — the nvidia-smi indices (comma-separated, ascending) of the
+# cards the server holds a compute context on: the processes of CONTAINER when it
+# names a running one, else the serving pid's process tree. Read from
+# `nvidia-smi --query-compute-apps`, so it is what the engine actually opened, not
+# what a compose or CUDA_VISIBLE_DEVICES says (CUDA's numbering inside a container
+# need not match nvidia-smi's). Prints nothing and fails when nothing is found: no
+# server process, SERVER_PID=none, or no compute-app row for any of its pids.
+cap_server_gpus() {
+  cap_have nvidia-smi || return 1
+  [[ "${SERVER_PID:-}" == "none" ]] && return 1
+  local pids="" uuids idx
+  if [[ -n "${CONTAINER:-}" && "${CONTAINER}" != "none" ]] && cap_have docker; then
+    pids="$(docker top "$CONTAINER" -eo pid 2>/dev/null | awk 'NR > 1 && $1 ~ /^[0-9]+$/ { print $1 }')"
+  fi
+  if [[ -z "$pids" && -n "${CAP_PID:-}" ]]; then
+    pids="$(cap_pid_tree "$CAP_PID" || true)"
+  fi
+  [[ -n "$pids" ]] || return 1
+  uuids="$(nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader,nounits 2>/dev/null \
+           | awk -F', *' -v want="$(tr '\n' ' ' <<<"$pids")" '
+               BEGIN { n = split(want, a, " "); for (i = 1; i <= n; i++) w[a[i]] = 1 }
+               ($1 in w) && $2 ~ /^GPU-/ { print $2 }' | sort -u)"
+  [[ -n "$uuids" ]] || return 1
+  idx="$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader,nounits 2>/dev/null \
+         | awk -F', *' -v want="$(tr '\n' ' ' <<<"$uuids")" '
+             BEGIN { n = split(want, a, " "); for (i = 1; i <= n; i++) w[a[i]] = 1 }
+             $1 ~ /^[0-9]+$/ && ($2 in w) { print $1 }' | sort -n | paste -sd, -)"
+  [[ -n "$idx" ]] || return 1
+  echo "$idx"
+}
+
 # cap_server_pid — pid of the local serving process.
 #   SERVER_PID=<n>     use it verbatim
 #   SERVER_PID=none    disable /proc inspection entirely (hermetic tests, docker)
-#   unset              pgrep -x for the known bare-metal server names
+#   unset              a process with a known bare-metal server name (pgrep -x) that
+#                      owns URL's listening port, when URL is on this machine; then the
+#                      container's largest process (cap_container_pid); else unknown
+# The port check is the point: any process with the name used to be taken, so over an
+# SSH tunnel (the port held by ssh) a bench reported an unrelated local llama-server's
+# argv, RSS and swap as the engine's (#1942). Unknown is honest; a wrong pid is not.
 # `pgrep -x` matches the executable NAME exactly. `pgrep -f` would match this
 # script's own command line and has killed the calling shell before — never use it.
 cap_server_pid() {
   local pinned="${SERVER_PID:-}"
   if [[ "$pinned" == "none" ]]; then echo ""; return 1; fi
   if [[ -n "$pinned" ]]; then echo "$pinned"; return 0; fi
-  local p name
-  for name in llama-server ik_llama-server sglang vllm; do
-    p="$(pgrep -x "$name" 2>/dev/null | head -1 || true)"
-    [[ -n "$p" ]] && { echo "$p"; return 0; }
-  done
+  local p name port
+  if port="$(cap_url_local_port "${URL:-}")"; then
+    for name in llama-server ik_llama-server sglang vllm; do
+      for p in $(pgrep -x "$name" 2>/dev/null || true); do
+        cap_pid_owns_port "$p" "$port" && { echo "$p"; return 0; }
+      done
+    done
+  fi
+  if p="$(cap_container_pid)"; then echo "$p"; return 0; fi
   echo ""
   return 1
+}
+
+# cap_url_local_port <url> — the URL's port when its host is this machine, else fails.
+# Local: localhost, 127.*, 0.0.0.0, ::1, this host's names and its addresses.
+cap_url_local_port() {
+  local u="${1:-}" hp host port a
+  u="${u#*://}"; hp="${u%%/*}"
+  case "$hp" in
+    \[*\]:*) host="${hp%%]*}"; host="${host#[}"; port="${hp##*]:}" ;;
+    *:*)     host="${hp%:*}"; port="${hp##*:}" ;;
+    *)       return 1 ;;
+  esac
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  case "$host" in
+    localhost|127.*|0.0.0.0|::1) echo "$port"; return 0 ;;
+  esac
+  for a in $(hostname 2>/dev/null) $(hostname -f 2>/dev/null) $(hostname -I 2>/dev/null); do
+    [[ "$host" == "$a" ]] && { echo "$port"; return 0; }
+  done
+  return 1
+}
+
+# cap_pid_owns_port <pid> <port> — whether <pid> holds a TCP socket LISTENing on <port>
+# (IPv4 or IPv6), matched by socket inode between /proc/net/tcp{,6} and /proc/<pid>/fd.
+# Another uid's fds can't be read, so its process never matches: that is unknown, not a guess.
+cap_pid_owns_port() {
+  local pid="$1" port="$2" hex inodes fd l ino x
+  hex="$(printf '%04X' "$port" 2>/dev/null)" || return 1
+  inodes="$(awk -v h=":${hex}" 'FNR > 1 && $4 == "0A" && substr($2, length($2) - 4) == h { print $10 }' \
+              /proc/net/tcp /proc/net/tcp6 2>/dev/null)"
+  [[ -n "$inodes" ]] || return 1
+  for fd in /proc/"$pid"/fd/*; do
+    l="$(readlink "$fd" 2>/dev/null)" || continue
+    case "$l" in
+      "socket:["*"]")
+        ino="${l#socket:[}"; ino="${ino%]}"
+        for x in $inodes; do [[ "$x" == "$ino" ]] && return 0; done ;;
+    esac
+  done
+  return 1
+}
+
+# cap_container_pid — host pid of the largest process (by RSS) in $CONTAINER.
+# For the engines whose server has none of the names above — Strata and Project
+# Maya (a python server plus the engine binary that holds the RAM tier), TabbyAPI
+# (python3) — so their RSS and swap are captured instead of reading "unknown".
+# The largest process is the one holding the weights, which is what the swap
+# check is about. Container processes are host processes: their /proc/<pid>/status
+# and cmdline are readable without sharing the uid.
+cap_container_pid() {
+  [[ "${SERVER_PID:-}" == "none" ]] && return 1
+  [[ -n "${CONTAINER:-}" && "${CONTAINER}" != "none" ]] || return 1
+  cap_have docker || return 1
+  local p
+  p="$(docker top "$CONTAINER" -eo pid,rss 2>/dev/null \
+       | awk 'NR > 1 && $1 ~ /^[0-9]+$/ && $2 + 0 > best { best = $2 + 0; pid = $1 }
+              END { if (pid != "") print pid }')"
+  [[ -n "$p" ]] || return 1
+  echo "$p"
+}
+
+# cap_server_pid_source <pid> — how cap_server_pid found it, for the fingerprint line.
+cap_server_pid_source() {
+  local pid="$1" comm
+  [[ -n "${SERVER_PID:-}" ]] && { echo "SERVER_PID"; return 0; }
+  comm="$(cat "/proc/${pid}/comm" 2>/dev/null || true)"
+  case "$comm" in
+    llama-server|ik_llama-server|sglang|vllm) echo "process name ${comm}" ;;
+    *) echo "largest process in container ${CONTAINER:-?}" ;;
+  esac
+}
+
+# cap_owned_by [url] — cached /v1/models data[0].owned_by: what the server calls itself ("qengine",
+# "llamacpp", "vllm", ...), empty when it says nothing. The family of a host-run server, which has no
+# container to name it (scripts/lib/engine-kind.sh maps it).
+CAP_OWNED_BY=""
+CAP_OWNED_BY_TRIED=0
+cap_owned_by() {
+  local url="${1:-${URL:-}}"
+  if (( CAP_OWNED_BY_TRIED )); then printf '%s' "$CAP_OWNED_BY"; [[ -n "$CAP_OWNED_BY" ]]; return; fi
+  CAP_OWNED_BY_TRIED=1
+  [[ -n "$url" ]] || return 1
+  CAP_OWNED_BY="$(curl -sf -m 5 "${url}/v1/models" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(((json.load(sys.stdin).get("data") or [{}])[0] or {}).get("owned_by", "") or "")
+except Exception:
+    pass' 2>/dev/null || true)"
+  [[ -n "$CAP_OWNED_BY" ]] || return 1
+  printf '%s' "$CAP_OWNED_BY"
 }
 
 # cap_init [tmpdir] — resolve everything the later captures depend on.
 # Safe to call more than once. Never fails the caller.
 cap_init() {
   CAP_TMPDIR="${1:-${CAP_TMPDIR:-$(mktemp -d 2>/dev/null || echo /tmp)}}"
+  # BENCH_GPUS unset measures the cards the server holds a compute context on
+  # (cap_server_gpus) when that is fewer than the host's: a slug on GPUs 0,1 of a
+  # four-card box was measured, and its VRAM summed, over all four (#2081).
+  # BENCH_GPUS=all measures every card; an explicit list always wins.
+  CAP_GPUS_SOURCE=""
+  if [[ "${BENCH_GPUS:-}" == "all" ]]; then
+    BENCH_GPUS=""
+    CAP_GPUS_SOURCE="every card: BENCH_GPUS=all"
+  fi
   CAP_NGPU="$(cap_gpu_count)"
   CAP_PID="$(cap_server_pid || true)"
+  if [[ -z "${BENCH_GPUS:-}" && -z "$CAP_GPUS_SOURCE" ]]; then
+    local _g _n
+    if _g="$(cap_server_gpus)"; then
+      _n="$(awk -F, '{ print NF }' <<<"$_g")"
+      if [[ "$_n" -lt "${CAP_NGPU:-0}" ]]; then
+        BENCH_GPUS="$_g"
+        export BENCH_GPUS
+        CAP_NGPU="$(cap_gpu_count)"
+        CAP_GPUS_SOURCE="the serving process's cards; BENCH_GPUS=all for every card"
+      else
+        CAP_GPUS_SOURCE="the serving process uses every card"
+      fi
+    fi
+  fi
 
   CAP_LOG=""; CAP_LOG_SOURCE=""
   if [[ -n "${SERVER_LOG:-}" ]]; then
@@ -193,7 +398,7 @@ cap_argv_flag() {
 # cap_argv_has "<argv>" <flag> — presence test (for valueless / prefix flags).
 cap_argv_has() {
   local argv="$1" flag="$2"
-  printf '%s ' "$argv" | command grep -qE -- "(^| )${flag}([ =]|$)"
+  command grep -qE -- "(^| )${flag}([ =]|$)" <<<"$argv "
 }
 
 # cap_argv_fingerprint "<argv>" — the serving flags that change what is measured.
@@ -259,12 +464,59 @@ sys.stdout.write(str(cur))
 # ---------------------------------------------------------------------------
 # Order of authority: argv (what was actually asked for) > /props > boot log.
 # Prints "<type> (source: <where>)"; returns 1 and notes unavailability if none
-# of the three can answer.
+# of the three can answer. $2 is the engine family the caller resolved (bench.sh's
+# ENGINE_KIND); unknown or absent, it comes from what the server calls itself.
 cap_kv_type() {
-  local argv="${1:-}" v
+  local argv="${1:-}" kind="${2:-unknown}" v
+  if [[ -z "$kind" || "$kind" == unknown ]]; then
+    # shellcheck source=engine-kind.sh
+    declare -F engine_kind_from_build_info >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/engine-kind.sh"
+    kind="$(engine_kind_from_owned_by "$(cap_owned_by || true)")"
+    # Strata and Project Maya send no owned_by; their /props build_info names them, so a host-run one
+    # isn't given llama.cpp's f16 default below (#1915)
+    [[ "$kind" == unknown ]] && kind="$(engine_kind_from_build_info "$(cap_props_get build_info || true)")"
+  fi
   if [[ -n "$argv" ]]; then
-    v="$(cap_argv_flag "$argv" -ct -ctk -ctv --cache-type-k --cache-type-v --kv-cache-dtype || true)"
+    # --cache-mode is TabbyAPI's (exllamav3: FP16 / Q8 / Q6 / Q4); no other engine here has the flag
+    v="$(cap_argv_flag "$argv" -ct -ctk -ctv --cache-type-k --cache-type-v --kv-cache-dtype --cache-mode || true)"
     [[ -n "$v" ]] && { echo "$v (source: argv)"; return 0; }
+  fi
+  # QEngine has no KV flag, and its /props (from 1.3.1) is llama.cpp-shaped but carries no cache type,
+  # so without this the llama.cpp default below answered "f16". Each of its engines has one KV format:
+  # FP8 e4m3 on the Qwen engines (27B, Flash-Next), bf16 on the Inkling-2-Mini engine (libqinkling,
+  # 1.6.0 on: AppState's bf16 K and V). Which engine served is in its start-up lines: "KV pool: N tokens
+  # shared by …" from a Qwen engine, "inkling: K/V pool N rows …" from Inkling; the last one is this boot's.
+  # With no log, the model folder in argv names Inkling; anything else is a Qwen engine, as before 1.6.0.
+  if [[ "$kind" == qengine ]]; then
+    local qe_line=""
+    if [[ -n "$CAP_LOG" && -r "$CAP_LOG" ]]; then
+      qe_line="$(command grep -E '^(inkling: K/V pool |KV pool: [0-9]+ tokens)' "$CAP_LOG" 2>/dev/null | tail -1 || true)"
+    fi
+    case "$qe_line" in
+      inkling:*) echo "bf16 (QEngine's Inkling engine: its only KV format; source: boot log)"; return 0 ;;
+      KV\ pool:*) echo "fp8_e4m3 (QEngine's Qwen engines: their only KV format; source: boot log)"; return 0 ;;
+    esac
+    v="$(cap_argv_flag "$argv" --model || true)"
+    if [[ "${v##*/}" =~ [Ii]nkling ]]; then
+      echo "bf16 (QEngine's Inkling engine: its only KV format; source: the model folder in argv)"
+    else
+      echo "fp8_e4m3 (QEngine's Qwen engines: their only KV format)"
+    fi
+    return 0
+  fi
+  # Strata: the port belongs to its Python server, and the KV belongs to the engine it starts as a
+  # child (`strata --serve ... --kv int8 --kv-resident 32768`), so neither the argv above nor /props
+  # carries it. Read the child's own command line in the container, as llamacpp_spec_args does
+  # for llama-server. Until this, every Strata bench said "KV cache type unavailable" (#1878).
+  if [[ "$kind" == strata && -n "${CONTAINER:-}" && "$CONTAINER" != none ]] && cap_have docker; then
+    local eargs res
+    # pid,args, not args alone: docker top refuses a ps format without a PID column
+    eargs="$(docker top "$CONTAINER" -eo pid,args 2>/dev/null | command grep -E -- '(^| )--kv [^ ]' | head -1 || true)"
+    if v="$(cap_argv_flag "$eargs" --kv)"; then
+      res="$(cap_argv_flag "$eargs" --kv-resident || true)"
+      echo "${v}${res:+, ${res} cells in VRAM (--kv-resident)} (source: Strata engine argv)"
+      return 0
+    fi
   fi
   v="$(cap_props_get "default_generation_settings.params.cache_type_k" || true)"
   [[ -n "$v" ]] && { echo "$v (source: /props)"; return 0; }
@@ -285,13 +537,32 @@ cap_kv_type() {
     v="$(command grep -oE 'type_k *= *[A-Za-z0-9_]+|cache_type_k *= *[A-Za-z0-9_]+' "$CAP_LOG" 2>/dev/null \
          | tail -1 | sed -E 's/.*= *//' || true)"
     [[ -n "$v" ]] && { echo "$v (source: boot log)"; return 0; }
+    # llama.cpp (mainline and ik_llama.cpp) names the cache's types when it allocates it:
+    #   llama_kv_cache: size = 1280.00 MiB (131072 cells, 10 layers, 1/1 seqs), K (q8_0): 640.00 MiB, V (q8_0): 640.00 MiB
+    # The last such line is this boot's. A host-run server whose argv we never read was
+    # reported as f16 (the default below) although it ran -ctk q8_0 -ctv q8_0 (#2160).
+    local kv_line kt vt
+    kv_line="$(command grep -E 'K \([A-Za-z0-9_]+\): *[0-9.]+ MiB, V \([A-Za-z0-9_]+\)' "$CAP_LOG" 2>/dev/null | tail -1 || true)"
+    if [[ -n "$kv_line" ]]; then
+      kt="$(sed -nE 's/.*K \(([A-Za-z0-9_]+)\): .*/\1/p' <<<"$kv_line")"
+      vt="$(sed -nE 's/.*V \(([A-Za-z0-9_]+)\): .*/\1/p' <<<"$kv_line")"
+      if [[ -n "$kt" && ( -z "$vt" || "$vt" == "$kt" ) ]]; then
+        echo "$kt (source: boot log)"; return 0
+      elif [[ -n "$kt" ]]; then
+        echo "K $kt / V $vt (source: boot log)"; return 0
+      fi
+    fi
   fi
-  # No flag, no /props field, nothing in the log: for llama.cpp-family servers the
+  # A flag-less argv, no /props field, nothing in the log: for llama.cpp-family servers the
   # ENGINE DEFAULT is f16, and "f16 (engine default)" is a fact the reader can act
   # on where "unavailable" is not. Only inferred when the family is identified —
-  # /props answering, or llama.cpp markers in the log. Anything else stays honestly
-  # unavailable rather than guessing another engine's default.
-  if [[ -n "$argv" ]] || [[ -n "$CAP_LOG" ]]; then
+  # /props answering, or llama.cpp markers in the log — AND the argv was read: an empty
+  # argv (SERVER_PID=none, a host-run or remote server) says nothing about -ctk/-ctv, and
+  # guessing the default there mislabelled a q8_0 run as f16 (#2160). Anything else stays
+  # honestly unavailable rather than guessing another engine's default. /props alone doesn't
+  # identify it: TabbyAPI, Strata and QEngine serve a llama.cpp-style one too, so a family
+  # that names another engine skips this.
+  if [[ -z "$kind" || "$kind" == unknown || "$kind" == llamacpp ]] && [[ -n "$argv" ]]; then
     if cap_props_json >/dev/null 2>&1 \
        || { [[ -r "${CAP_LOG:-/dev/null}" ]] \
             && command grep -qE 'llama_context:|llama_model_loader:|llama_kv_cache' "$CAP_LOG" 2>/dev/null; }; then
@@ -312,28 +583,44 @@ cap_kv_type() {
 # weights is resident outside GPU VRAM:
 #   llama.cpp argv  -ot / --override-tensor / --n-cpu-moe / --cpu-moe
 #   ExLlamaV3 argv  --cpu-moe-split-experts / --cpu-moe-threads
-#   boot log       a "CUDA_Host model buffer" allocation
-# For containerized TabbyAPI, the Python server argv is not visible in the host
-# /proc namespace, so inspect the container command as a last resort. This is
-# important for Qwen3.8-Flash-Next: its CPU-MoE path is configured with
-# --cpu-moe-split-experts, not any llama.cpp spelling.
-# Echoes the reason; returns 0 when offload is active.
+#   vLLM argv       --cpu-offload-gb N with N > 0 (bucko-vllm keeps its experts
+#                   in host RAM this way: --cpu-offload-params experts)
+#   boot log       a "CUDA_Host model buffer" allocation (llama.cpp); vLLM's
+#                   "Total CPU offloaded parameters: X" (printed only when X > 0);
+#                   Strata's "[strata] loading the experts into RAM" (its server
+#                   narrates the engine's expert-arena load)
+# Project Maya's GLM engine says it only in its own log file inside the container,
+# so bench.sh asks scripts/lib/strata_metrics.py host-ram for that one.
+# For containerized TabbyAPI, the Python server argv may not be the one we read,
+# so inspect the container command too. This is important for Qwen3.8-Flash-Next:
+# its CPU-MoE path is configured with --cpu-moe-split-experts, not any llama.cpp
+# spelling.
+# Echoes the reason; returns 0 when offload is active. Only the llama.cpp-family
+# reasons mean llama.cpp's [moe-cache] lines can exist: cap_offload_is_llamacpp.
 cap_offload_detected() {
-  local argv="${1:-}" inspect_argv=""
+  local argv="${1:-}" inspect_argv="" v
   if [[ -n "$argv" ]]; then
     local f
     for f in -ot --override-tensor --n-cpu-moe --cpu-moe -ncmoe \
              --cpu-moe-split-experts --cpu-moe-threads; do
       if cap_argv_has "$argv" "$f"; then echo "argv ${f}"; return 0; fi
     done
+    # A value, not a presence test: --cpu-offload-gb 0 is vLLM's default (no offload).
+    v="$(cap_argv_flag "$argv" --cpu-offload-gb || true)"
+    if [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v g="$v" 'BEGIN { exit !(g > 0) }'; then
+      echo "argv --cpu-offload-gb ${v}"; return 0
+    fi
   fi
-  if [[ -z "$argv" && -n "${CONTAINER:-}" && "${CONTAINER:-}" != "none" ]] \
+  # The container's own command: with no argv at all, or one that named none of
+  # the flags above (cap_server_pid can adopt a process that isn't the one the
+  # container command starts).
+  if [[ -n "${CONTAINER:-}" && "${CONTAINER:-}" != "none" ]] \
      && cap_have docker && docker inspect "$CONTAINER" >/dev/null 2>&1; then
     # Config.Cmd/Entrypoint are JSON, but a literal flag match is sufficient and
     # avoids depending on jq (the launcher path is stdlib-only).
     inspect_argv="$(docker inspect "$CONTAINER" 2>/dev/null || true)"
     for f in --cpu-moe-split-experts --cpu-moe-threads; do
-      if printf '%s\n' "$inspect_argv" | command grep -qF -- "\"$f\""; then
+      if command grep -qF -- "\"$f\"" <<<"$inspect_argv"; then
         echo "container argv ${f}"; return 0
       fi
     done
@@ -348,6 +635,51 @@ cap_offload_detected() {
     echo "boot log (CPU-MoE/offload marker)"
     return 0
   fi
+  if [[ -n "$CAP_LOG" && -r "$CAP_LOG" ]]; then
+    # vLLM's UVA offloader logs this line only when it moved bytes to host RAM;
+    # the figure is GiB (vllm/utils/mem_utils.py format_gib prints the bare number).
+    v="$(command grep -oE 'Total CPU offloaded parameters: *[0-9][0-9.]*' "$CAP_LOG" 2>/dev/null \
+         | tail -1 | sed -E 's/^Total CPU offloaded parameters: *//')"
+    if [[ -n "$v" ]]; then echo "boot log (vLLM CPU offload ${v} GiB)"; return 0; fi
+    if command grep -qE '\[[a-z_-]+\] loading the experts into RAM' "$CAP_LOG" 2>/dev/null; then
+      echo "boot log (experts loaded into host RAM)"
+      return 0
+    fi
+    # QEngine (Flash-Next on 2-3 cards) keeps the expert groups that don't fit in pinned host RAM and
+    # says so per card at load: "[flash] GPU0 expert budget: … 30328 host-backed (15.37 GB)". Summed
+    # over the LAST boot's cards (a restarted container keeps its earlier boots' lines); a model that
+    # fits (the dense 27B) prints none, and 0 GB host-backed is not offload (#1926).
+    # The start line that separates boots comes from QEngine's persistent log, which `--log-file off`
+    # (or a log folder it can't write) leaves out. Without it every boot in the log was summed: 210
+    # lines, "1606.38 GB … over 210 cards" on four cards (#1942). So each card's LAST line counts, once.
+    # (A card listed twice in QEngine's device list, its SM-partition test layout, also counts once.)
+    v="$(awk '
+      /^==== qengine server start/ { split("", gb); next }
+      /\[flash\] GPU[0-9]+ expert budget: .* host-backed \([0-9.]+ GB\)/ {
+        if (match($0, /GPU[0-9]+ expert budget/)) dev = substr($0, RSTART + 3, RLENGTH - 17)
+        if (match($0, /host-backed \([0-9.]+ GB\)/)) gb[dev] = substr($0, RSTART + 13, RLENGTH - 17) + 0
+      }
+      END {
+        sum = 0; cards = 0
+        for (d in gb) { sum += gb[d]; cards++ }
+        if (cards > 0 && sum > 0) printf "%.2f GB of experts host-backed over %d card%s", sum, cards, (cards == 1 ? "" : "s")
+      }
+    ' "$CAP_LOG" 2>/dev/null || true)"
+    if [[ -n "$v" ]]; then echo "boot log (QEngine: ${v})"; return 0; fi
+  fi
+  return 1
+}
+
+# cap_offload_is_llamacpp <reason> — 0 when the reason cap_offload_detected gave
+# is a llama.cpp-family one, i.e. llama.cpp's [moe-cache] telemetry can be in the
+# log. Every other engine keeps its expert-cache numbers elsewhere (Strata's
+# /metrics, vLLM's own counters), so parsing [moe-cache] lines there would read
+# an absence as a cache result.
+cap_offload_is_llamacpp() {
+  case "${1:-}" in
+    "argv -ot"|"argv --override-tensor"|"argv --n-cpu-moe"|"argv --cpu-moe"|"argv -ncmoe"|\
+    "boot log (CUDA_Host model buffer)") return 0 ;;
+  esac
   return 1
 }
 
@@ -616,8 +948,11 @@ elif mode == "acceptance":
     # TSV `accept` column has always meant exactly that — a per-arm boot ends with
     # its own last value — and swapping in the mean would silently redefine every
     # historical row. bench.sh quotes the mean; the sweep quotes last. Same scrape.
+    # Token counts only when the log carried them: SGLang logs a rate and a length per batch and no
+    # counts, and "accepted=0 drafted=0" next to accept_len 3.76 read as a drafter that never drafted.
+    _counts = f" accepted={accepted} drafted={drafted}" if drafted else ""
     print(f"fired={len(acc)} last={acc[-1]:.3f} mean={sum(acc)/len(acc):.3f} "
-          f"min={min(acc):.3f} max={max(acc):.3f} accepted={accepted} drafted={drafted}{_al}")
+          f"min={min(acc):.3f} max={max(acc):.3f}{_counts}{_al}")
 
 elif mode == "timings":
     # llama.cpp per-request print_timing. `prompt eval time` is PREFILL; the bare
@@ -687,12 +1022,39 @@ elif mode == "pooldev":
             if "pool[" in ln and DEV.search(ln)}
     nobudget = sum(1 for ln in lines if "no cache budget" in ln)
     enabled = 1 if any("[moe-cache] enabled:" in ln for ln in lines) else 0
+    # The engine's own log verbosity ('common_params_print_info: verbosity = 3'). Every
+    # [moe-cache] line, pool lines included, is dropped below 4, so at the default 3 a
+    # healthy cache logs NO pool line and the counts above read 0 — absence, not data.
+    vb = None
+    for ln in lines:
+        m = re.search(r"\bverbosity = (\d+)", ln)
+        if m:
+            vb = m.group(1)
     print(f"devices={len(devs)} pool_lines={sum(1 for ln in lines if 'pool[' in ln)} "
-          f"enabled={enabled} nobudget={nobudget} devlist={','.join(sorted(devs)) or '-'}")
+          f"enabled={enabled} nobudget={nobudget} devlist={','.join(sorted(devs)) or '-'} "
+          f"verbosity={vb or '-'}")
 
 else:
     sys.exit(2)
 PY
+}
+
+# cap_pool_lines_hidden <pooldev-line> [env-verbosity]
+# 0 when this run's log CANNOT show pool lines, so "0 devices hold a pool" is an
+# absence, not a finding: no pool line at all AND the engine logged below verbosity 4.
+# [moe-cache] lines (pool lines included) print only at LLAMA_ARG_LOG_VERBOSITY>=4, and
+# the default is 3, so every stock moe-cache boot used to read as HALF-CACHED /
+# CACHE_DISABLED (our own 2026-10-02 bench; community #1543/#1547). Verbosity comes from
+# the engine's own `verbosity = N` line, else the env value, else llama.cpp's default 3.
+# Any pool line proves the lines were visible, so a PARTIAL allocation is never hidden.
+cap_pool_lines_hidden() {
+  local pd="$1" envv="${2:-}" pl v
+  pl="$(command grep -oE 'pool_lines=[0-9]+' <<<"$pd" | cut -d= -f2)"
+  [[ "${pl:-0}" == "0" ]] || return 1
+  v="$(command grep -oE 'verbosity=[0-9]+' <<<"$pd" | cut -d= -f2)"
+  [[ -z "$v" && "$envv" =~ ^[0-9]+$ ]] && v="$envv"
+  [[ -z "$v" ]] && v=3
+  (( v < 4 ))
 }
 
 # cap_marginal_rates <snap-start> <snap-end>
@@ -800,18 +1162,20 @@ PY
 # VRAM triplet + leak delta (item 11b) — a free soak-lite leak check per run
 # ---------------------------------------------------------------------------
 
-# cap_vram_used — total MiB across all GPUs (one integer).
+# cap_vram_used — total MiB across the selected GPUs (BENCH_GPUS; all by default).
+# Only numeric rows count: `nvidia-smi -i <absent card>` prints "No devices were
+# found" on stdout, which a plain sum would turn into a fabricated 0.
 cap_vram_used() {
   cap_have nvidia-smi || return 1
-  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
-    | awk 'NF{s+=$1} END{if(NR) print s+0; else exit 1}'
+  cap_smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
+    | awk '$1 ~ /^[0-9]+$/ {s+=$1; n++} END{if(n) print s+0; else exit 1}'
 }
 
-# cap_vram_per_device — "GPU<i> <MiB>" per line.
+# cap_vram_per_device — "GPU<i> <MiB>" per line, <i> the real nvidia-smi index.
 cap_vram_per_device() {
   cap_have nvidia-smi || return 1
-  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
-    | awk 'NF{printf "GPU%d %d\n", NR-1, $1}'
+  cap_smi --query-gpu=index,memory.used --format=csv,noheader,nounits 2>/dev/null \
+    | awk -F', *' '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {printf "GPU%d %d\n", $1, $2}'
 }
 
 # cap_vram_peak_start <outfile> — background sampler; echoes its pid.
@@ -821,8 +1185,8 @@ cap_vram_peak_start() {
   : > "$out"
   ( local peak=0 v
     while :; do
-      v="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
-           | awk 'NF{s+=$1} END{print s+0}')"
+      v="$(cap_smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
+           | awk '$1 ~ /^[0-9]+$/ {s+=$1; n++} END{if(n) print s+0}')"
       if [[ -n "$v" ]] && (( v > peak )); then peak="$v"; echo "$peak" > "$out"; fi
       sleep 2
     done ) >/dev/null 2>&1 &
@@ -850,10 +1214,13 @@ cap_dmon_start() {
   # Echoes a PID on stdout — the caller emits the notice (see cap_kv_type).
   cap_have nvidia-smi || return 1
   : > "$out"
+  cap_gpus_valid || return 1
+  local -a sel=()
+  [[ -n "${BENCH_GPUS:-}" ]] && sel=(-i "$BENCH_GPUS")
   local sb=""
   cap_have stdbuf && sb="stdbuf -oL"
   # shellcheck disable=SC2086
-  $sb nvidia-smi dmon -s ut -d 1 2>/dev/null \
+  $sb nvidia-smi dmon "${sel[@]}" -s ut -d 1 2>/dev/null \
     | while IFS= read -r line; do printf '%s %s\n' "$(date +%s)" "$line"; done > "$out" &
   echo $!
 }
@@ -905,12 +1272,12 @@ cap_dmon_phase() {
 }
 
 # cap_pcie_link — queried AVAILABLE link state, per device.
-# Prints: "GPU<i> gen=<cur>/<max> width=<cur>/<max>".
+# Prints: "GPU<i> gen=<cur>/<max> width=<cur>/<max>", <i> the real nvidia-smi index.
 cap_pcie_link() {
   cap_have nvidia-smi || return 1
-  nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max \
-             --format=csv,noheader,nounits 2>/dev/null \
-    | awk -F', *' 'NF>=4 && $1 ~ /[0-9]/ {printf "GPU%d gen=%s/%s width=%s/%s\n", NR-1, $1, $2, $3, $4}'
+  cap_smi --query-gpu=index,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max \
+          --format=csv,noheader,nounits 2>/dev/null \
+    | awk -F', *' 'NF>=5 && $1 ~ /^[0-9]+$/ && $2 ~ /[0-9]/ {printf "GPU%d gen=%s/%s width=%s/%s\n", $1, $2, $3, $4, $5}'
 }
 
 # cap_pcie_link_sampler_start <outfile> — link state sampled UNDER LOAD.
@@ -1018,13 +1385,42 @@ cap_ram_status() {
     }' /proc/meminfo
 }
 
-# cap_swap_verdict [pid] — PASS/FAIL for the integrity panel.
+# Pages SITTING in swap are not pages being SWAPPED IN (#1846): a server that barely fits its host
+# keeps a few hundred MB of cold pages in swap for good (~400 MB of ~86 GB on a 91.9 GB host, ~50
+# swap-ins a request, the numbers unaffected), while a host that is paging (#1827: 1.5 GB of the
+# server in swap, decode -11%) swaps them back in all the time. So the run's verdict counts the host's
+# swap-ins (/proc/vmstat pswpin) between cap_swapin_mark, at the start, and the verdict, at the end.
+# CAP_PROC_STATUS / CAP_VMSTAT stand in for /proc/<pid>/status and /proc/vmstat (the tests' seam).
+cap_swapin_pages() { awk '/^pswpin /{print $2}' "${CAP_VMSTAT:-/proc/vmstat}" 2>/dev/null; }
+cap_swapin_mark() {
+  local n; n="$(cap_swapin_pages)"
+  [[ -n "$n" && -n "${CAP_WORK:-}" ]] && echo "$n" > "$CAP_WORK/pswpin0"
+  return 0
+}
+
+# cap_swap_verdict [pid] [start] — PASS / WARN / FAIL for the integrity panel. With `start` (the run's
+# first line, before cap_swapin_mark) it states what is in swap and leaves the judging to the end.
 cap_swap_verdict() {
-  local pid="${1:-$CAP_PID}"
-  if [[ -n "$pid" && -r "/proc/$pid/status" ]]; then
-    local vmswap
-    vmswap="$(command grep -m1 '^VmSwap:' "/proc/$pid/status" 2>/dev/null | awk '{print $2+0}')"
+  local pid="${1:-$CAP_PID}" phase="${2:-}"
+  local status="${CAP_PROC_STATUS:-/proc/$pid/status}"
+  if [[ -n "$pid" && -r "$status" ]]; then
+    local vmswap p0 p1 mb lim="${SWAP_IN_FAIL_MB:-64}"
+    vmswap="$(command grep -m1 '^VmSwap:' "$status" 2>/dev/null | awk '{print $2+0}')"
     if [[ -n "$vmswap" ]] && (( vmswap > 0 )); then
+      if [[ "$phase" == "start" ]]; then
+        echo "${vmswap} kB of the SERVING PROCESS is in swap; the end of the run judges it by what is swapped back in"
+        return 0
+      fi
+      p0="$(cat "${CAP_WORK:-/nonexistent}/pswpin0" 2>/dev/null || true)"; p1="$(cap_swapin_pages)"
+      if [[ "$p0" =~ ^[0-9]+$ && "$p1" =~ ^[0-9]+$ ]]; then
+        mb=$(( (p1 - p0) * $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1000000 ))
+        if (( mb <= lim )); then
+          echo "WARN — ${vmswap} kB of the SERVING PROCESS sits in swap, but the host swapped in only ${mb} MB during the run (limit ${lim} MB, SWAP_IN_FAIL_MB): cold pages, not paging"
+        else
+          echo "FAIL — ${vmswap} kB of the SERVING PROCESS is in swap and the host swapped in ${mb} MB during the run: it was paging; every number in this run is suspect"
+        fi
+        return 0
+      fi
       echo "FAIL — ${vmswap} kB of the SERVING PROCESS is paged out to swap; every number in this run is suspect"
       return 0
     fi
@@ -1266,4 +1662,45 @@ cap_divergence_pct() {
     m = a > b ? a : b
     printf "%.1f\n", d * 100 / m
   }'
+}
+
+# cap_decode_crosscheck <summary.json> — the client-vs-engine decode cross-check, one line per
+# shape, then the >5% WARN when any shape exceeds it (#1862). It compares the SAME requests on
+# both sides: each shape's measured runs (bench.sh's `decode_runs`) against the engine's
+# timings between the log positions bench.sh recorded around them (`log_lines`). The whole-run
+# scrape pools every request in its window: warm-ups, both shapes and the prefill probes' short
+# decodes at depth. Its median against the mean of the shapes' means read 163.72 vs 184.72
+# (11.4%) on a healthy QEngine run whose code decodes ~35% faster than its prose. Medians on
+# both sides, and the client keeps only runs at or over CAP_MIN_DECODE_TOKENS, the floor the
+# engine scrape applies. Prints nothing when no shape has a window with engine timings in it.
+cap_decode_crosscheck() {
+  local summary="$1" xs xa xb xcli xn xeng eng en div max=""
+  [[ -r "$summary" ]] || return 0
+  while IFS='|' read -r xs xa xb xcli xn; do
+    [[ -n "$xs" ]] || continue
+    xeng="$(CAP_LINE_OFFSET="$xa" CAP_LINE_LIMIT="$(( xb - xa ))" cap_moe_parse timings 2>/dev/null \
+      | command grep -m1 '^decode ' || true)"
+    eng="$(printf '%s\n' "$xeng" | command grep -oE 'median=[0-9.]+' | cut -d= -f2 || true)"
+    en="$(printf '%s\n' "$xeng" | command grep -oE ' n=[0-9]+' | cut -d= -f2 || true)"
+    [[ -n "$eng" && "${en:-0}" -gt 0 ]] || continue
+    div="$(cap_divergence_pct "$eng" "$xcli" || true)"
+    [[ -n "$div" ]] || continue
+    echo "  cross-check: client-observed ${xcli} vs engine-side ${eng} tok/s -> ${div}% divergence (${xs}: medians over its ${xn} measured runs; engine n=${en})"
+    max="$(awk -v a="${max:-0}" -v b="$div" 'BEGIN{ print (b+0 > a+0 ? b : a) }')"
+  done < <(python3 -c '
+import json, statistics, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+floor = int(sys.argv[2] or 0)
+for name, v in d.get("shapes", {}).items():
+    a, b = (v.get("log_lines") or [None, None])[:2]
+    runs = [r for r in v.get("decode_runs") or [] if len(r) == 2 and r[1] >= floor]
+    if v.get("decode_derived") or not runs or a is None or b is None or b <= a:
+        continue
+    print(f"{name}|{a}|{b}|{statistics.median(r[0] for r in runs):.2f}|{len(runs)}")
+' "$summary" "${CAP_MIN_DECODE_TOKENS:-0}" 2>/dev/null)
+  [[ -n "$max" ]] && awk -v d="$max" 'BEGIN{ if (d+0 > 5) print "  ⚠ WARN: >5% divergence. One of these two is not measuring what its label\n          says. State WHICH number a card quotes, and why." }'
+  return 0
 }

@@ -2,6 +2,272 @@
 
 Dated history for Qwen3.8-27B configs in this repo. Append-only — add a new entry, don't rewrite past ones.
 
+## 2026-12-06 — HyperQwen :sha-ecec722 (vLLM 0.34.0) for `vllm-hyperqwen/qwen38-27b-single-ultrafast`
+
+The `vllm-hyperqwen` pin moves from `:sha-3d6c954` (vLLM 0.33.0) to `:sha-ecec722` (`sha256:ba8e7ccc…`, commit
+ecec7220), syv-ai's port of its patch series to vLLM 0.34.0. For this slug's setup (DFlash2 at 7 tokens, `CTX=fast`)
+the launcher changes only the vLLM base and turns 0.34's extensible KV cache off by default, as our own vLLM composes
+do; 64K and 8 slots stay (syv-ai booted every launcher profile at its shipped defaults on an RTX 3090 on 0.34,
+DFlash2 at 7 tokens included). It also brings xgrammar fixes on the tool-call path (a tool call with no arguments is
+bounded). The compose changes only its image pin and Engine line. Not booted: the slug's checkpoint isn't on the
+reference rig.
+
+## 2026-12-08 — QEngine 2.0.0 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 1.7.4 to 2.0.0 (`2.0.0-vision`, `sha256:e43559dd…`). For the 27B, 2.0.0 adds a host-staged copy-engine all-reduce for two cards without P2P (`QE_HOST_CE_2C`; upstream, prefill 10K / 90K +15 % / +12 %); this rig has P2P. The composes change
+only their image pin and Engine line. Not booted on this bump (the one-slug rule boots
+`qengine/qwen4-35b-a3b-single-autoround`). Notes: `docs/engines/changelogs/QENGINE.md`.
+
+## 2026-12-07 — QEngine 1.7.4 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 1.7.3 to 1.7.4 (`1.7.4-vision`, `sha256:9357b49f…`). The 27B engine shares the archive-pinning fix (one slow host-memory registration no longer pauses archive pinning for 30 s); 1.7.4's batched-decode and Qwen4 / Flash-Next changes don't touch it. The composes change
+only their image pin and Engine line. Not booted on this bump (the one-slug rule boots
+`qengine/qwen4-35b-a3b-single-autoround`). Notes: `docs/engines/changelogs/QENGINE.md`.
+
+## 2026-12-06 — QEngine 1.7.3 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 1.7.2 to 1.7.3 (`1.7.3-vision`, `sha256:b8ac5743…`). The server is 1.7.2's. The 27B
+engine is rebuilt with the shared kernels, whose changes are reached only from the Qwen4 / Flash-Next code (an
+out-of-memory fallback and a watchdog hook for D3's worker load, NF4 lookups for a new Qwen4 checkpoint). The
+composes change only their image pin. Not booted on this bump (the one-slug rule boots
+`qengine/qwen4-35b-a3b-single`). Notes: `docs/engines/changelogs/QENGINE.md`.
+
+## 2026-12-06 — PrismML prism-b12303-ba8becb for the `llama-cpp-prism/qwen38-27b-*` slugs
+
+The `llama-cpp-prism` pin moves from prism-b12232-f702476 to prism-b12303-ba8becb (`sha256:f52d2861…`), our
+wrap of PrismML's own CUDA 12.8 release tarball. For the PQ2_0 weights both slugs serve on a 3090 it brings
+upstream's norm fusions (PrismML-Eng/llama.cpp#499); the rest of the release is for other weight formats, GPUs
+and backends. Greedy output on the MTP slug is byte-identical to b12232's and across SPEC_N 0 / 2 / 4. The
+composes change only their image pin. Booted `llama-cpp-prism/qwen38-27b-single-ternary-mtp` (390 W): 93.47 /
+135.35 tok/s narrative / code, then verify-full all pass with vision 4/4. Notes: the dated entry in
+`scripts/lib/profiles/engines/llama-cpp-prism.yml`.
+
+## 2026-12-05 — QEngine 1.7.2 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 1.7.1 to 1.7.2 (`1.7.2-vision`, `sha256:25e62288…`) the same day. 1.7.2 changes
+only the Flash-Next family's engine code (`src/flash/`) and docs, so the 27B engine and the server are 1.7.1's.
+The composes change only their image pin. Notes: `docs/engines/changelogs/QENGINE.md`.
+
+## 2026-12-05 — QEngine 1.7.1 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 1.6.2 to 1.7.1 (`1.7.1-vision`, `sha256:7d159948…`), which carries 1.7.0
+(out the same day). For the 27B, 1.7.0 adds load-time checks of every `weight_packed` / `weight_scale`
+tensor (dtype, shape, byte size: a checkpoint in another layout now stops the start with the tensor's
+name) and `tools/import_checkpoint.py` for AutoRound / GPTQ / compressed-tensors 27B exports; 1.7.1
+doesn't touch the 27B engine. Upstream: the 27B gives 1.6.2's tokens. The composes change only their
+image pin; nothing new is forwarded. Notes: `docs/engines/changelogs/QENGINE.md`.
+
+## 2026-12-04 — llama.cpp pin b12973 → release v1.1.1 (b12977)
+
+`llama-cpp-local` moves off the digest-pinned nightly b12973 to **release v1.1.1** = build **b12977**
+(`ghcr.io/ggml-org/llama.cpp@sha256:e401af28…` = `server-cuda-v1.1.1`, commit `1579b02545…`). The bump
+exists for the Qwen4 arch, and v1.1.1 carries it, so the nightly-digest workaround retires the same day
+it was introduced — upstream publishes no image for b12974…b13001 (probed 2026-12-04), which is why
+b12973 stood in that morning. `engine-pin-bump.sh` moved this model's three llama.cpp composes
+(`dual-q8kxl`, `single-iq4xs`, `swift15-iq3s-mtp`) plus the other engines' composes.
+
+**No flag or `LLAMA_ARG_*` change** between b12973 and b12977 that any compose here reads, and no
+vendored overlay to re-validate (this engine carries none). ⚠️ **The effort disclosure is STALE to
+b12973**: the qwen38-template claims in `scripts/lib/profiles/engines/llama-cpp-local.yml`
+(`effort.evidence`) were measured on `server-cuda-b12973` and were NOT re-probed on this binary — the
+boot leg of this bump ran the Qwen4 slug (`llamacpp/qwen4-35b-a3b-dual-udq4km`), not a qwen3.8 one.
+Re-measure on a qwen3.8 llama.cpp boot before extending them.
+
+## 2026-11-17 — vLLM v0.34.0: W4A8 moves to humming, KV sized the v0.33.0 way
+
+`vllm-stable` moves to v0.34.0. That release removed Marlin's 8-bit activations (#65542), so every
+W4A8 tier here (`vllm/qwen38-27b-*-fast`, `-superfast`, `-ultrafast`, single and multi included)
+now serves `W4A8=1` as `--quantization humming` with `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"int8"}'`.
+The command line keeps `--quantization auto_round` and the entrypoint rewrites it; `W4A8=0` still
+serves Marlin W4A16. Humming needs two fixes on these checkpoints, vendored as
+`vllm/patches/vllm-humming-w4a8` (vllm#68194, the fix from open PR #68202; vllm#68195, ours), and
+the boot log prints `[humming-w4a8] effective activations a_dtype=int8`.
+
+v0.34.0's new extensible KV cache keeps a margin of at least 1 GiB on top of the memory fraction,
+which cost `dual-max` its 262K fit. Every compose passes `--no-enable-extensible-kv-cache`, back to
+v0.33.0's sizing.
+
+Measured 2026-11-17 (2× RTX 3090, 230 W, one boot per arm): `dual-fast` loads 9.17 GiB a card, pools
+602,678 tokens at 262,144 (605,009 on v0.33.0) and prefills 2,555 / 1,626 tok/s at 10K / 90K
+(v0.33.0 Marlin W4A8: 2,030 / 1,409). `dual-max` pools 283,527 (285,111 on v0.33.0) and fills to
+240,663 tokens under verify-stress. Boots on v0.34.0 with verify-full passing: `dual-fast`,
+`dual-ultrafast` (the DFlash2 drafter keeps its own Marlin W4A16 checkpoint) and the slugs listed in
+the bump PR.
+
+## 2026-11-07 — HyperQwen moves to commit 6ab9bd05
+
+`vllm-hyperqwen/qwen38-27b-single-ultrafast` now runs syv-ai's `:sha-6ab9bd0` (commit `6ab9bd05`,
+2026-11-03; was `f382342d`), still vLLM 0.32.0. Its eight commits change nothing on this slug's default path:
+- **Latent Sparse Attention** (`LSA=1`, syv-ai/HyperQwen#431): opt-in, and only with `SPEC=mtp CTX=long`. This slug
+  is upstream's setup B (`SPEC=dflash2`), so the compose doesn't forward it.
+- **A Cyrillic draft vocabulary** in `prepare/` (syv-ai/HyperQwen#423): for the MTP head's draft vocabulary, which this
+  DFlash2 slug doesn't use.
+- **A fix for a stored prefix that returned no cached tokens** (syv-ai/HyperQwen#424, issue syv-ai/HyperQwen#405): a hybrid Mamba target with a
+  sliding-window drafter under sparse CPU KV retention. It reaches this slug only with a CPU KV tier
+  added through `EXTRA_ARGS` (`--kv-offloading-size`); the default has none.
+No setting our compose passes was renamed. On the reference rig (230 W) the slug booted in 280 s (a cold
+start: the new image has an empty compile cache) on the same backend (FLASH_ATTN, bf16 KV, 64K, DFlash2
+with 7 tokens a verify), with `reasoning_effort` low, and passed verify-full with a DFlash2 acceptance
+length of 3.68. Boot test only: no new throughput numbers.
+
+## 2026-10-31 — HyperQwen moves to commit f382342d
+
+`vllm-hyperqwen/qwen38-27b-single-ultrafast` now runs syv-ai's `:sha-f382342` (commit
+`f382342d`; was `6cd7265d`), still vLLM 0.32.0. The nine commits add an opt-in prefill path for
+long `CTX=long` prompts on the pth-flash-attn INT8 cache (bounded FA2 slabs, syv-ai/HyperQwen#386,
+with a fix for vLLM 0.32's warm-up stream), off unless `PTH_FA2_SLAB_PREFILL=1` and only with
+`MAX_SEQS=1`, plus documentation. Neither reaches this slug's default (`CTX=fast`, bf16 KV), and
+the compose forwards neither setting.
+The default setup is unchanged: on the reference rig it boots in 299 s (a cold first start on
+the new image) on the same backend (FLASH_ATTN, bf16 KV, 64K, prefix caching on), with
+`reasoning_effort` low, and passes verify-full with a DFlash2 acceptance length of 3.90.
+Boot test only: no new throughput numbers.
+
+## 2026-10-30 — HyperQwen moves to commit 6cd7265d, on vLLM 0.32.0
+
+`vllm-hyperqwen/qwen38-27b-single-ultrafast` now runs syv-ai's `:sha-6cd7265` (commit
+`6cd7265d`; was `ce9615c4`). HyperQwen moved its base from vLLM 0.31.0 to 0.32.0 and re-cut
+its patch series against it: 56 patches, up from 51. Five are new: the 0.32 re-cuts, a
+FlashInfer async barrier, a DFlash context-capacity check, Mamba-state KV sizing and
+streamed-usage updates. One fix now ships in vLLM 0.32 and was dropped.
+The image also builds xgrammar with a fix for tool string parameters that carry a
+`maxLength`. HyperQwen's default `TOOL_STRICT=parameter` reaches that path, where syv-ai
+measured decode falling to ~7 tok/s on the released xgrammar.
+The default setup is unchanged: on the reference rig it boots in 295 s (a cold first start
+on the new image) on the same backend (FLASH_ATTN, bf16 KV, 64K, prefix caching on), with
+`reasoning_effort` low, and passes verify-full with a DFlash2 acceptance length of 3.84.
+Boot test only: no new throughput numbers.
+
+## 2026-10-28 — GPU Unlock comparison on `dual-max`
+
+The [Qwen3.8 dual-card vLLM benchmark row](../../BENCHMARKS.md#qwen38-27b) records
+@eddietheengineer's mixed RTX 3090 + RTX 3090 Ti comparison with GPU Unlock OFF
+versus ON ([#1755](https://github.com/noonghunna/club-3090/issues/1755)).
+[GPU Unlock](https://github.com/Zagitta/gpu-unlock) lifts GeForce cards' half-rate cap
+on FP16 / BF16 / TF32 tensor-core math with FP32 accumulation, at boot. On the
+reported PCIe P2P, no-NVLink rig, fp8 KV and MTP decode stayed within the stated
+noise band, while prefill improved **14.5% at 10K / 18.4% at 90K**. Peak VRAM
+was unchanged at 46,404 MiB; the 1,496 MiB first-run increase was warmup
+allocation, not a monotonic leak. The baseline is one fresh boot, while the ON
+arm has two repetitions on one boot, so treat this as a prefill-heavy-workload
+comparison rather than a general decode-speed claim.
+
+## 2026-10-28 — HyperQwen moves to commit ce9615c4; CTX=long changes backend
+
+`vllm-hyperqwen/qwen38-27b-single-ultrafast` now runs syv-ai's `:sha-ce9615c` (commit
+`ce9615c4`, still vLLM 0.31.0; was `95ee3b64`). The default setup is unchanged: on the
+reference rig it boots in 288 s (a cold first start on the new image) on the same backend
+(FLASH_ATTN, bf16 KV, 64K, prefix caching on), with `reasoning_effort` low, and passes
+verify-full with a DFlash2 acceptance length of 3.42. Boot test only: no new throughput numbers.
+
+`CTX=long` changed in the image. On a 3090 it now defaults to int8 KV on HyperQwen's own
+pth-flash-attn kernel (`PTH_FA=1`). With any `SPEC_N` but 7, or `PTH_FA=0`, it uses fp8 KV
+through the FA2 fp8-KV plugin our ultrafast tiers use (`FA2_FP8KV=1`). Our measured numbers
+(2026-10-14) are for the old int8-on-Triton arm, which `PTH_FA=0 FA2_FP8KV=0` restores; the
+compose now forwards both. These were checked with `PRINT_ARGV=1`; neither new arm was booted.
+The 2026-10-14 entry's "there is no fp8 KV" no longer holds on this image.
+## 2026-10-21 — Swift 1.5 (UkisAI fine-tune) single-card slug
+
+New curated slug `llamacpp/qwen38-27b-swift15-iq3s-mtp`: UkisAI's Swift-1.5
+post-trained (RL+OPD) Qwen3.8-27B as a GSQ-RCO IQ3_S-mtp GGUF (12.12 GB, MTP
+head embedded — 866 tensors) plus ukisai's F16 projector, single card,
+`llama-cpp-local`. Compose default: q4_0 KV @262144, projector on GPU, MTP
+n=2, and Swift's own GGUF template with an effort mapping (high and max ->
+xhigh, minimal -> low; the stock one answers those with HTTP 500). 🧪
+experimental, the status of the sibling it was cloned from. Validated on a
+waterblocked 4090 (450 W — not the 3090 reference rig, and on the stock
+template): verify-full 8/8, verify-stress all pass
+(2,996 MB flat at 91% fill), bench 102.86 / 120.74 decode TPS, prefill
+2,691 @10K, 0 MiB leak; quality --medium 66/75 pass@1; soak PASS. Same-card
+A/B against the base IQ4_XS at the same standard config: +11% / +8% decode,
+−5% prefill, 1.7 GiB less VRAM. The thinking-reduction claim (58.5% fewer
+thinking tokens, [ukisai.com/swift-1-5-27b](https://www.ukisai.com/swift-1-5-27b))
+is UkisAI's, not independently reproduced here. ⚠️ Swift Open License 1.0:
+commercial use only below US$1M annual revenue.
+
+## 2026-10-19 — SGLang slugs move to v0.5.22
+
+The `sgl/` slugs now run `lmsysorg/sglang:v0.5.22` (was v0.5.21). Both SGLang patches carry
+over unchanged: W4A8 (int8 activations, on by default on the autoround-int4 slugs) and the
+reasoning budget chosen by effort. On the reference rig, `sgl/qwen38-27b-dual-fast` and
+`-dual-superfast` boot with both, pass verify-full 9/9, and still honour effort per request
+and the budgets (`probe-effort-budget.sh`). Boot tests only: no new throughput numbers. The
+multi-card and fp8 `-max` slugs were not booted. Details: `docs/UPSTREAM.md`, SGLang pin row.
+
+## 2026-10-14 — HyperQwen: a new engine and one single-card slug (🐣)
+
+New engine `vllm-hyperqwen`: syv-ai's [HyperQwen](https://github.com/syv-ai/HyperQwen), a
+vLLM 0.31.0 derivative with its own patch series, run from syv-ai's own image
+(`ghcr.io/syv-ai/hyperqwen`, commit `95ee3b64`, pinned by digest). Its slug,
+**`vllm-hyperqwen/qwen38-27b-single-ultrafast`** (port 8023), is upstream's setup B on one
+card: the dbirks W4A16 export, which HyperQwen prepares in place at the first start, with
+the syvai DFlash2 W4A16 drafter at 7 tokens per verify, bf16 KV and a 64K window. Measured on
+one 3090 at the stock 370 W: **131.4 / 230.1 decode**, 1,190 prefill @10K, 23.3 GB peak.
+`CTX=long` gives a 128K window on int8 KV at the same decode (128.7 / 230.9) with slower
+prefill (1,017 @10K, 403 @90K). There is no fp8 KV: HyperQwen offers none for DFlash2 on
+sm_86. The first start takes ~6 min (prepare + compile; give it `READY_TIMEOUT=1800`), later
+ones ~90 s. Default effort is low, as on the other Qwen3.8 slugs; HyperQwen serves its own
+hardened template, and thinking budgets aren't wired. Credit: community PR #1634 (VykosX)
+proposed it. The slug was first registered as `vllm/qwen38-27b-single-hyperqwen` (#1687)
+and renamed the same day (#1689); with it, `switch.sh`'s hardware and free-VRAM preflights
+now follow the slug's engine kind, not its prefix. Engine page: `docs/engines/HYPERQWEN.md`.
+
+## 2026-10-09 — reasoning budget chosen by effort (vLLM + SGLang)
+
+Every vLLM and SGLang Qwen3.8 compose now caps reasoning with a budget picked from the
+request's effort: **low 4,096 · medium 16,384 · xhigh 32,768 tokens** (`high`/`max` count
+as xhigh, `minimal` as low). The budget closes the reasoning and the model answers,
+instead of `max_tokens` cutting the answer off. An explicit per-request budget wins
+(`thinking_token_budget`, `/v1/messages` `budget_tokens`, SGLang `custom_params`); a
+request that sends no effort gets the compose default's (low → 4,096); thinking-off
+requests are untouched. Knobs: `THINKING_BUDGET_LOW` / `_MEDIUM` / `_XHIGH`,
+`THINKING_BUDGETS=off`. SGLang slugs now run `--enable-strict-thinking` (the budget's
+enforcement; no measurable decode cost). On vLLM, a sampled request with `top_p < 1` and
+top-k disabled gets no default budget (vllm#58231 would emit token 0 at the cut). Patches:
+`vllm/patches/vllm-effort-budget`, `vllm/patches/vllm-default-thinking-budget`,
+`sglang/patches/sglang-effort-thinking-budget`; live check: `scripts/probe-effort-budget.sh`.
+
+## 2026-09-27 — SGLang slugs: `--sleep-on-idle` (idle CPU ~2 cores → under half a core)
+
+Every SGLang Qwen3.8 compose now passes `--sleep-on-idle`. Without it each scheduler
+rank busy-polls its event loop while nothing is being served: measured on
+`sgl/qwen38-27b-dual-fast` (TP=2, v0.5.20), **192 % of a CPU core at idle** —
+about one core per GPU, all day — against 3 % for the vLLM dual-fast slug. With it,
+rank 0 blocks in a zmq poll until a request arrives: **42 %** at idle. Serving is
+unchanged within run noise: TTFT after a 4 s idle gap 84 vs 80 ms (median of 8),
+decode 63.4 vs 66.3 tok/s. The flag exists upstream but defaults off. The residual
+~20 % per rank is the scheduler's idle bookkeeping waking ~16×/s (rank 0) and the
+other ranks following it through the gloo broadcast.
+
+## 2026-09-27 — tool schemas render with sorted keys (prefix cache)
+
+The vendored `qwen38-reasoning-effort-template` now renders each tool schema with
+`tojson(sort_keys=True)`. Qwen3.8 puts the tool definitions first in the prompt, so
+a client, gateway or MCP server that re-serialised a schema with its keys in another
+order used to change the prompt at its very start: on vLLM the next turn then missed
+the prefix cache for the whole conversation (0 of 29.6K tokens cached, an 18 s
+re-prefill). Sorted, the same tools always render the same bytes. Only key order
+inside each schema changes; prompts without tools are byte-identical. Detail: the
+patch's [`PROVENANCE.md`](vllm/patches/qwen38-reasoning-effort-template/PROVENANCE.md).
+
+## 2026-09-27 — SGLang: a request's reasoning_effort is honoured again
+
+On every SGLang Qwen3.8 slug the client's `reasoning_effort` was ignored: the
+server default (`low`) rendered instead, whether the effort came top-level or in
+`chat_template_kwargs` — SGLang ≤ 0.5.20 lets a `--default-chat-template-kwargs`
+`reasoning_effort` override the request's own
+([sglang#38104](https://github.com/sgl-project/sglang/issues/38104)). Measured on
+`sgl/qwen38-27b-dual-fast`: `low`, `medium`, `xhigh` and `high` all rendered the
+same 41-token prompt.
+
+The SGLang composes now mount the vendored `qwen38-reasoning-effort-template` over
+the checkpoint's own and set their server default as `default_reasoning_effort`,
+which the template reads only when a request names no effort. Requests that send
+nothing still get `low` (or `REASONING_EFFORT`); requests that send an effort now get
+it, and `high` maps to `xhigh` as on the vLLM slugs. vLLM slugs render exactly as
+before. Detail: the patch's
+[`PROVENANCE.md`](vllm/patches/qwen38-reasoning-effort-template/PROVENANCE.md).
+
 ## 2026-09-13 — ULTRAMAX: prebuilt FP8 KV kernels and native FlashAttention plugin
 
 Fold the FA2 FP8 KV configuration into the existing `ultramax` slug and
@@ -165,3 +431,9 @@ Two structural findings: (1) the **FA2 ⊕ fp8-KV mutual exclusion on Ampere** i
 ## 2026-08-14/16 — onboarding: 5 incubating slugs + v0.27.1 pin + W4A8 default
 
 Qwen3.8-27B onboarded as 🐣 Incubating across llama.cpp + vLLM (1/2/4/8 cards). Served from the official [FP8 checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) and unsloth's [dynamic GGUFs](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF); AutoRound INT4 fast tier ships **W4A8** (int8 activations) by default. Numbers deliberately withheld at onboarding after a bench ran on a silently-degraded (pipeline-parallelism-off) config — see discussion [#993](https://github.com/noonghunna/club-3090/discussions/993) for the slugs, the sampler rows, and the traps. Same Qwen3-Next hybrid-GDN architecture as 3.5/3.6, so it inherits the [vllm#50021](https://github.com/vllm-project/vllm/pull/50021) MTP crash exposure (mitigate `SPEC=off`).
+
+## 2026-12-09 — QEngine 2.1.0 for the `qengine/qwen38-27b-*` slugs
+
+The `qengine` pin moves from 2.0.0 to 2.1.0 (`2.1.0-vision`, `sha256:db4f3a45…`). `QE_MAX_SEQS` becomes the most conversations at once, and a slot takes memory only while its conversation is active (`QE_SLOT_LAZY=0` gives the fixed slots back; greedy output unchanged). Upstream, on three cards: 4 at once +11 %, KV pool 1,229,824 → 1,374,208 tokens at the default 16. The composes change
+only their image pin and Engine line. Not booted on this bump (the one-slug rule boots
+`qengine/qwen4-35b-a3b-single-autoround`). Notes: `docs/engines/changelogs/QENGINE.md`.

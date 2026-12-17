@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Drift-guard for the LOCAL model layer's DISCOVERABILITY (#1142).
 #
 # The layer itself has worked since 2026-08-22 — gitignored profiles-local/,
@@ -12,6 +13,7 @@
 # This guard asserts the docs keep pointing at the layer and at the local -> PR
 # path, so the routing cannot silently rot back.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"

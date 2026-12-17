@@ -1,14 +1,16 @@
 # ===========================================================================
 # Profile (at-a-glance):
 #   Model:     Qwen3.8-Flash-Next (arch `qwen4exp`, turboderp EXL3 4.05bpw —
-#              101 GB across 9 shards + a 31 GB n-gram table). Trellis/mul1
+#              107.3 GB: 67.7 GB in 9 shards + a 39.0 GB n-gram table + a 0.56 GB
+#              vision tower, decimal, from the HF branch; the old "101 GB" was
+#              a `du` total in GiB). Trellis/mul1
 #              codebook quant, weight-only: bits 4.05 · head_bits 6 · mtp_bits 4
 #              (read from quantization_config.json, not a card).
 #              ⚠️ The HF branch is `4.05bpw_h6_ng6` — the 3.05 sibling is
 #              `_h5_ng5`, and it ships a DIFFERENT file set (this branch factors
 #              the vision tower into `vision_k6.safetensors` and carries no MTP
 #              patch file). The layouts are not interchangeable.
-#   Engine:    ExLlamaV3 1.5.0 + TabbyAPI (stock upstream @ 53da791, ZERO patches)
+#   Engine:    ExLlamaV3 1.7.0 + TabbyAPI (TabbyAPI's own :cu13 image @ 5a9afb1, ZERO patches)
 #   Topology:  Dual 3090 PCIe (exl3 autosplit layer-split, NOT tensor-parallel)
 #   Spec-dec:  ✅ Built-in MTP, ON by default. draft_num_tokens=4 as a CEILING
 #              with dynamic_draft — NOT a fixed depth. Needs NO drafter file:
@@ -18,8 +20,10 @@
 #              SPEC_N=<n> depth; SPEC_N=0 / SPEC=off removes the flags.
 #   Drafter:   NONE as an artifact — see above. `drafter: null` in the registry,
 #              `spec_method: mtp`.
-#   KV:        FP16 (`cache_mode`). ⛔ The ONLY KV format validated on this
-#              engine here. exl3 offers quantised modes; none were booted.
+#   KV:        Q4 (`--cache-mode ${KV_TYPE:-Q4}`), chosen to maximise context
+#              (maintainer, 2026-09-18; see the cache-mode note below). Below
+#              this stack's q8 serving floor. exl3's modes: FP16|Q8|Q6|Q4. Until
+#              2026-10-13 this line said FP16, from before that choice.
 #   Thinking:  ✅ ON — `reasoning: true` with explicit <think> tokens.
 #   Vision:    ✅ yes — built INTO the quant (no mmproj artifact, unlike every
 #              GGUF path here). `vision_offload` keeps the tower in system RAM.
@@ -33,6 +37,14 @@
 #              VALUE, not the prose — two comments in this file have now
 #              lagged a default that moved.
 #   Genesis:   N/A — not a vLLM engine
+#   Arena:     page size under the CPU experts is ~19% of decode (club-3090#1542: 62.5 /
+#              83.2 on 4 KiB vs 74.6 / 88.4 on 2 MiB, 2× 5090). Hosts with THP
+#              enabled=always get 2 MiB pages at load. Ubuntu's `madvise` default relies on
+#              a one-shot collapse that can fail silently. Opt-in fix: EXL3_MOE_PINNED_ARENA=1
+#              EXL3_MOE_ARENA_HUGE=2m, after `sudo sysctl vm.nr_hugepages=<pages>`.
+#              Pages = arena GiB × 512; arena ≈ MOE_SPLIT × 49 × 2469 KiB, rounded up to
+#              whole GiB. #1542 measured split 125 → 15 GiB → 7680 pages; split 256 ≈ 30 GiB
+#              → 15360 pages (estimate).
 #   Status:    🐣 Incubating
 # CPU-MoE-Experts-Per-Layer: 512
 # CPU-MoE-Layers: 48
@@ -59,9 +71,12 @@
 #     anchored to ctx 204800 + cache-mode Q4 on exl3 1.5.0.
 #   • Calibration anchor reproduced by `scripts/tests/test-cpu-moe-split-fit.sh`:
 #     256 @ 2x24 GB free 24,123 MiB/card, exl3 1.5.0, ctx 204800, Q4
+#     ⚠️ NOT re-calibrated on exl3 1.6.5 (the pin since 2026-10-30): this tier wasn't
+#     booted for that bump. Its 3.05 sibling's fit moved 144 → 104 on 1.6.5, so 256
+#     is likely conservative here, but 1.5.1 showed the packing term can go either way.
 # CPU-Offload-Host-RAM-GB: 118
-#   ⤷ 101 GB of weights, of which ~44% of experts are CPU-resident and computed
-#     there, plus the 31 GB n-gram table held in RAM (`ngram_ram: true`).
+#   ⤷ 67.7 GB of model shards, of which ~44% of experts are CPU-resident and
+#     computed there, plus the 39.0 GB n-gram table held in RAM (`ngram_ram: true`).
 #     Materially hungrier than the 3.05 sibling — that is the cost of the tier.
 #     Registry `host_ram_gb` is the NOMINAL figure and must stay <= this.
 #   Best for:  the same prefill/TTFT-dominated work as the 3.05 sibling, for
@@ -114,7 +129,7 @@
 #       log format, so verify-full's spec-dec check SKIPS and reads as
 #       "no drafter" — a false clean that already produced one wrong
 #       report. Read `draft N/M accepted` off the server's own stdout.
-#     • ⚠️ The 31 GB n-gram/PLE table is DISK-STREAMED by upstream default
+#     • ⚠️ The 39.0 GB n-gram/PLE table is DISK-STREAMED by upstream default
 #       and is never in VRAM. `--ngram-ram true` opts into holding it in
 #       system RAM, which is what the host_ram_gb figure above assumes.
 #       Drop it on a RAM-constrained box and accept the latency.
@@ -129,11 +144,11 @@ services:
   tabbyapi-qwen38-flash-next-exl3-405:
     # Digest-pinned, not tag-pinned: tags move, digests do not (#940 precedent).
     # The engine profile (engines/exllamav3.yml) is authoritative; keep in step.
-    # Built 2026-09-17 from theroyallab/tabbyAPI @ 53da791 via UPSTREAM's own
-    # docker/Dockerfile.cu13, from a `git archive` clean context.
-    image: ${EXLLAMAV3_IMAGE:-ghcr.io/noonghunna/tabbyapi-club3090@sha256:87490d21a61ad0bc74093411ea431bcaacaeae748fa7d109df0a07217651ca0c}
+    # TabbyAPI's own :cu13 image (their CI builds docker/Dockerfile.cu13 per push to
+    # main), from b1c2253, 2026-10-30. Until then: our build of the same Dockerfile.
+    image: ${EXLLAMAV3_IMAGE:-ghcr.io/theroyallab/tabbyapi@sha256:642d6f4880f771cf66a9ad08c31c2d7e5dd562eab160a73027dfd02be1781dcc}
     container_name: ${ESTATE_CONTAINER:-tabbyapi-qwen38-flash-next-exl3-405}
-    restart: unless-stopped
+    restart: ${CLUB3090_RESTART:-unless-stopped}
     # Reap orphaned children — without it a wedged server becomes a <defunct>
     # PID 1 child docker cannot kill, holding GPU memory and host RAM until
     # every later boot is refused. Cost 8 of 9 A/B arms on the sibling engine.
@@ -150,6 +165,13 @@ services:
     # scales with cpu_moe_split_experts, so the 4.05 sibling (225 vs 128) needs
     # more than this tier does. Do not trim it to 128m "because 68 fits".
     shm_size: "2gb"
+    # The pinned expert arena (EXL3_MOE_PINNED_ARENA=1, see the entrypoint) is page-locked with
+    # cudaHostRegister, which Docker's default memlock limit refuses. Unlimited is harmless when
+    # the arena is not pinned (the default), so it is set unconditionally.
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     ports:
       # TabbyAPI listens on 5000 inside the container (upstream EXPOSE).
       # ⚠️⚠️ PORT MUST STAY OUTSIDE 8147-8167. scripts/tests/test-bench-capture.sh
@@ -181,12 +203,17 @@ services:
       - SPEC_N
       - SPEC
       - DYNAMIC_DRAFT
+      # Expert-arena page size (club-3090#1542), read by exllamav3 itself, so it is forwarded
+      # here and not used by the entrypoint below (which only reports it). Opt-in; see [arena].
+      - EXL3_MOE_PINNED_ARENA
+      - EXL3_MOE_ARENA_HUGE
+      - EXL3_MOE_ARENA_DEBUG
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${ESTATE_GPUS:-0,1}']
+              device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1}}']
               capabilities: [gpu]
     # ⚠️ LIST FORM, and a wrapper rather than a bare `command:` — the thread
     # resolution below cannot be expressed as compose variable substitution.
@@ -239,6 +266,33 @@ services:
           echo "[spec] built-in MTP ON (ceiling=$$_spec_n dynamic=$${DYNAMIC_DRAFT:-true})" >&2
         else
           echo "[spec] MTP OFF (SPEC_N=0 / SPEC=off) - flags removed" >&2
+        fi
+
+        # -- Expert arena page size (club-3090#1542) ---------------------------
+        # Whether the CPU-resident experts sit on 2 MiB pages is the largest lever
+        # after threads: a 2x 5090 run measured 62.5 / 83.2 tok/s on 4 KiB pages vs
+        # 74.6 / 88.4 once the SAME container's arena reached 2 MiB pages. exl3's
+        # DEFAULT arena only gets there through a one-shot MADV_COLLAPSE in a
+        # background thread after load: silent when it fails, sometimes 10+ min
+        # late, and never seen to land on 1.5.3. Deterministic, opt-in path:
+        #   sudo sysctl vm.nr_hugepages=<pages>   (host; see the header for the size)
+        #   EXL3_MOE_PINNED_ARENA=1 EXL3_MOE_ARENA_HUGE=2m bash scripts/switch.sh <slug>
+        # Too few free pages and exl3 refuses to load, with a message that names
+        # vm.nr_hugepages. EXL3_MOE_ARENA_DEBUG=1 logs the default path's collapse.
+        if [ "$${EXL3_MOE_PINNED_ARENA:-0}" != "0" ]; then
+          case "$${EXL3_MOE_ARENA_HUGE:-}" in
+            2m|1g)
+              _hp=/sys/kernel/mm/hugepages/hugepages-2048kB
+              [ "$${EXL3_MOE_ARENA_HUGE}" = 1g ] && _hp=/sys/kernel/mm/hugepages/hugepages-1048576kB
+              echo "[arena] pinned, hugetlbfs $${EXL3_MOE_ARENA_HUGE}: host has $$(cat $$_hp/free_hugepages 2>/dev/null || echo ?) of $$(cat $$_hp/nr_hugepages 2>/dev/null || echo ?) pages free" >&2 ;;
+            "")
+              echo "[arena] pinned memfd, no hugetlbfs: 2 MiB pages only if the host's shmem_enabled allows ($$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null || echo ?)); add EXL3_MOE_ARENA_HUGE=2m for certainty" >&2 ;;
+            *)
+              echo "[arena] EXL3_MOE_ARENA_HUGE='$${EXL3_MOE_ARENA_HUGE}' must be 2m or 1g" >&2
+              exit 64 ;;
+          esac
+        else
+          echo "[arena] default (unpinned): 2 MiB pages depend on a one-shot collapse after load; EXL3_MOE_PINNED_ARENA=1 EXL3_MOE_ARENA_HUGE=2m makes it deterministic" >&2
         fi
 
         exec python3 main.py \
@@ -310,7 +364,7 @@ services:
       # (#1360 on 2×32 GB; #1361 tracks making this hardware-derived).
       - '--cpu-moe-split-experts'
       - '${MOE_SPLIT:-256}'
-      # 31 GB n-gram/PLE table into system RAM. Upstream default is to stream it
+      # 39.0 GB n-gram/PLE table into system RAM. Upstream default is to stream it
       # from disk; it is NEVER in VRAM either way.
       - '--ngram-ram'
       - '${NGRAM_RAM:-true}'
@@ -336,6 +390,9 @@ services:
       # Sampler comes from the engine's own vetted preset rather than a third
       # copy of the card's rows. ⚠️ bench/quality runs must state which sampler
       # they used — the stack protocol sampler and this preset are NOT the same.
+      # From the 47281587 image (2026-11-14) the preset also applies temperature after
+      # top_k / top_p / min_p (temperature_last), as llama.cpp does, for any request that
+      # doesn't send temperature_last itself — bench.sh and quality-test.sh included.
       - '--override-preset'
       - 'safe_defaults'
       - '--sysmem-recurrent-cache'
@@ -351,5 +408,5 @@ services:
       interval: 30s
       timeout: 10s
       retries: 40
-      # Load is slow: 101 GB of weights plus a 31 GB table into RAM.
+      # Load is slow: 67.7 GB of shards plus a 39.0 GB table into RAM.
       start_period: 900s

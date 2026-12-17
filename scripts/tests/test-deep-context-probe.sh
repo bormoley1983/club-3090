@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 #
 # Guard for scripts/deep-context-probe.sh (club-3090#1259).
 #
@@ -14,6 +15,7 @@
 # producing: `prompt_tokens_details` absent (a server flag is off) being read as
 # cached=0 while the engine was reusing 4,160 tokens. No GPU server required.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="${ROOT}/scripts/deep-context-probe.sh"
@@ -27,12 +29,12 @@ ok()  { echo "  ✓ $1"; }
 bash -n "$S" 2>/dev/null || bad "wrapper syntax" "clean bash -n" "syntax error"
 python3 -c "import ast,sys; ast.parse(open('$P').read())" 2>/dev/null || bad "probe syntax" "parseable python" "syntax error"
 
-# --- refusal: MODEL is required. A wrong/absent model 404s, which reads as a
-# dead server — the exact confusion this must not create.
+# --- refusal: MODEL unset and nothing to resolve it from (a dead URL; the script asks the endpoint
+# otherwise). A guessed model 404s, which reads as a dead server — the exact confusion this must not create.
 out="$(URL=http://127.0.0.1:9 MODEL= bash "$S" 2>&1)"; rc=$?
 [[ $rc -eq 2 ]] || bad "missing MODEL exits 2" "2" "$rc"
 command grep -qi '404' <<<"$out" || bad "missing-MODEL message explains the 404 risk" "a mention of 404" "absent"
-ok "refuses without MODEL, and says why it matters"
+ok "refuses when no model can be resolved, and says why it matters"
 
 # --- refusal: bad MODE
 out="$(URL=http://127.0.0.1:9 MODEL=x MODE=sideways bash "$S" 2>&1)"; rc=$?
@@ -50,12 +52,18 @@ command grep -q "'n/a'" "$P" || bad "unmeasurable decode renders n/a" "an 'n/a' 
 command grep -q 'def ok(win, tok)' "$P" || bad "decode window/token floor present" "a window+token guard" "absent"
 ok "unmeasurable decode reports n/a, not a 0.0 that reads as silent-empty (#1267)"
 
-# --- static contract: TTFT must be taken on the first chunk carrying choices,
-# not the first chunk with CONTENT — otherwise a reasoning model's reasoning
-# phase is charged to prefill (the #1096 retraction).
-command grep -q 'if ttft is None: ttft = time.time() - t0' "$P" \
-  || bad "TTFT anchored on first choices chunk" "ttft set when ch is truthy" "not found"
-ok "TTFT anchored on the first chunk carrying choices (#1096 trap avoided)"
+# --- static contract: TTFT must be taken on the first chunk that carries ANY
+# output, not the first chunk with CONTENT — otherwise a reasoning model's
+# reasoning phase is charged to prefill (the #1096 retraction). Contract 6i below
+# covers the other side: an empty `role` chunk sent before the prompt read (#1752).
+command grep -qF 'if ttft is None and any(v not in (None, "", [], {}) for k, v in delta.items() if k != "role"):' "$P" \
+  || bad "TTFT anchored on the first chunk carrying output" "any non-role delta field starts TTFT" "not found"
+ok "TTFT anchored on the first chunk carrying output of any kind (#1096 trap avoided)"
+# The decode window opens on content OR reasoning, in either reasoning field name:
+# vLLM >= 0.34 streams `reasoning`, llama.cpp / SGLang `reasoning_content` (2026-11-21).
+command grep -qF 'if piece or delta.get("reasoning_content") or delta.get("reasoning"):' "$P" \
+  || bad "decode window opens on either reasoning field" "reasoning_content or reasoning" "not found"
+ok "decode window opens on reasoning in either field name (vLLM >= 0.34's reasoning)"
 
 # ===========================================================================
 # Fake engine. REPORT mode selects how prefix reuse is (not) exposed:
@@ -68,7 +76,9 @@ ok "TTFT anchored on the first chunk carrying choices (#1096 trap avoided)"
 # usage stats) and one chunk carries MANY tokens (1 -> 9 -> 16, as measured under
 # DFlash), so a chunk-counting decode rate reads ~5x low.
 # ===========================================================================
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"
+FAKE_PIDS=()   # killed on EXIT too, so an interrupted run can't orphan a fake engine
+trap 'for p in "${FAKE_PIDS[@]+"${FAKE_PIDS[@]}"}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$TMP"' EXIT
 cat > "$TMP/fake_engine.py" <<'PYEOF'
 import json, sys, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,7 +86,7 @@ PORT, REPORT = int(sys.argv[1]), sys.argv[2]
 # Two REPORT values change the STREAM SHAPE rather than the cached-token source;
 # both reproduce a decode n/a seen on a real 141K run. They report cached tokens
 # exactly like "usage" so only the decode path is under test.
-SHAPE = REPORT if REPORT in ("usage_once", "one_token", "one_chunk", "truncated") else "normal"
+SHAPE = REPORT if REPORT in ("usage_once", "one_token", "one_chunk", "truncated", "role_first") else "normal"
 if SHAPE != "normal": REPORT = "usage"
 SEEN = []; COUNTER = {"cache": 0}; LOCK = threading.Lock(); KV_TOTAL = 10000
 def toks(s): return len(s) // 4 + 10
@@ -110,11 +120,18 @@ class H(BaseHTTPRequestHandler):
         # nocache: reuse is observable and reports ZERO, and the re-query gets no
         # speed-up either — cached==0 with a cold-cost TTFT. That is the branch
         # that returned "CLEAN eviction" regardless of pressure (#1299).
-        time.sleep(min(1.0, (ptok if REPORT == "nocache" else ptok - cached) * 0.0001))
         maxtok = int(req.get("max_tokens", 16))
-        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
         def chunk(o): self.wfile.write(b"data: " + json.dumps(o).encode() + b"\n\n"); self.wfile.flush()
-        chunk({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}], "usage": None})
+        role = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}], "usage": None}
+        if SHAPE == "role_first":
+            # Strata / Project Maya: the empty role chunk goes out as the request is
+            # accepted, THEN the prompt is read (0.5 s here) (#1752).
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            chunk(role); time.sleep(0.5)
+        else:
+            time.sleep(min(1.0, (ptok if REPORT == "nocache" else ptok - cached) * 0.0001))
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            chunk(role)
         steps = [(1, "OK")] if maxtok <= 8 else [(1, "one"), (9, ", two, three, four, five"), (16, ", six, seven, eight,")]
         if SHAPE == "one_token" and maxtok > 8: steps = [(1, "one")]   # model stops early: no window at all
         # one_chunk: the whole reply arrives in ONE chunk with no per-chunk usage
@@ -146,7 +163,7 @@ run_fake() {
   local report="$1" mode="$2"; shift 2
   local port; port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
   python3 "$TMP/fake_engine.py" "$port" "$report" >"$TMP/fake.$report.$mode.log" 2>&1 &
-  local pid=$!
+  local pid=$!; FAKE_PIDS+=("$pid")
   local i; for i in $(seq 1 50); do curl -sf -m 1 "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1 && break; sleep 0.1; done
   out="$(env URL="http://127.0.0.1:$port" MODEL=fake MODE="$mode" "$@" bash "$S" 2>&1)"; rc=$?
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -211,6 +228,17 @@ python3 -c "import sys; v=float(sys.argv[1].lstrip('~')); sys.exit(0 if v > 20 e
   || bad "fallback still counts TOKENS not chunks" ">20 tok/s for 16 tokens in 3 chunks" "'$d'"
 command grep -q 'decode basis: usage-window' <<<"$out" || bad "the fallback basis is named on the row" "'decode basis: usage-window'" "absent: $out"
 ok "usage sent ONCE still measures decode (content-chunk window), marked '~' and basis named"
+
+# --- contract 6i: an empty `role` chunk sent BEFORE the prompt read is not the
+# first token. Strata and Project Maya send one as soon as they accept a request;
+# timing on it read TTFT as 2-24 ms on #1752 and counted the prompt read as decode.
+run_fake role_first depth TARGET_CTX=2500 TURN_TOKENS=800
+[[ $rc -eq 0 ]] || bad "depth run against fake(role_first) exits 0" "0" "$rc: $(tail -3 <<<"$out")"
+tt="$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9,]+$/ {print $4}' <<<"$out")"
+[[ -n "$tt" ]] || bad "depth table rendered (role_first)" "turn rows" "none: $out"
+python3 -c "import sys; v=[float(x) for x in sys.argv[1].split()]; sys.exit(0 if v and min(v) >= 0.45 else 1)" "$tt" 2>/dev/null \
+  || bad "TTFT includes the prompt read after an early role chunk" "every ttft_s >= 0.45 (the fake reads for 0.5 s)" "$(tr '\n' ' ' <<<"$tt")"
+ok "an empty role chunk before the prompt read does not start TTFT (#1752)"
 
 # --- contract 6c: when decode is genuinely unmeasurable (one token, no window),
 # n/a is correct — but it must carry the stream shape that caused it, so a reader

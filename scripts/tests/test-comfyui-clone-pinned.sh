@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-comfyui-clone-pinned — services/comfyui/entrypoint.sh's clone_pinned must land a
 # node on its pinned commit from whichever mirror still has it (club-3090#1394).
 #
@@ -22,6 +23,7 @@
 #   4. no mirror has it: returns 0 with a WARN — the rest of ComfyUI still boots.
 #   5. a pre-existing non-git directory at the destination is never deleted.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENTRY="${ROOT}/services/comfyui/entrypoint.sh"

@@ -39,7 +39,7 @@
 #               running llama.cpp server (fast path only)
 #   URL         endpoint (default: derived from the slug's default_port,
 #               else http://localhost:8020)
-#   MODEL       served model name (default: first id from /v1/models)
+#   MODEL       served model name (default: the served model, scripts/lib/served-model.sh)
 #   GENS        measured gens per arm (default 3)  ·  GEN_TOKENS (default 800)
 #   TEMP        sampling temp for measured gens (default 0.6)
 #   SWEEP_DRY   1 = print the plan, boot/measure nothing
@@ -53,6 +53,9 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -76,6 +79,20 @@ PROMPT='Write a detailed 800-word essay on the history and impact of the printin
 # guard test fails if a private classifier reappears anywhere under scripts/.
 # shellcheck source=lib/engine-kind.sh
 source "${ROOT_DIR}/scripts/lib/engine-kind.sh"
+# shellcheck source=lib/club-containers.sh
+source "${ROOT_DIR}/scripts/lib/club-containers.sh"
+
+# _arm_container — the container whose logs hold THIS arm's acceptance rate: an explicit
+# CONTAINER= (none = no container), else the one publishing URL on this host — club_container_for_url,
+# the rule preflight's autodetect, soak, concurrency-probe and report.sh share (#1590). The old pick
+# was the first container whose NAME carried the engine family (`grep -m1 "$ENGINE_FAMILY"`): with
+# two engines of a family up, or URL on another machine, another server's acceptance rate landed in
+# this arm's row. Nothing local serving URL → empty, and the row reads an honest '—'.
+_arm_container() {
+  [[ "${CONTAINER:-}" == "none" ]] && return 0
+  if [[ -n "${CONTAINER:-}" ]]; then printf '%s\n' "$CONTAINER"; return 0; fi
+  club_container_for_url "$URL"
+}
 ENGINE_FAMILY="llamacpp"
 if [[ -n "$SLUG" ]]; then
   ENGINE_FAMILY="$(ENGINE_KIND_ROOT="$ROOT_DIR" engine_kind_from_slug "$SLUG")"
@@ -83,6 +100,9 @@ if [[ -n "$SLUG" ]]; then
   # old code silently called that llamacpp and swept the wrong path; refusing
   # is the point of the fix.
   [[ "$ENGINE_FAMILY" != "unknown" ]] || { echo "unknown SLUG '$SLUG' (not in compose_registry, or its engine id is unrecognised — add it to scripts/lib/engine-kind.sh)" >&2; exit 2; }
+  # Strata's composes read no SPEC_N: its draft depth is --spec in the config setup.py writes,
+  # so every arm of a sweep would boot the same thing and report noise as a curve.
+  [[ "$ENGINE_FAMILY" != "strata" ]] || { echo "spec-sweep: not supported for Strata slugs ('$SLUG'): its draft depth is --spec in the setup config, not SPEC_N" >&2; exit 2; }
   if [[ -z "$URL" ]]; then
     PORT="$(python3 - "$SLUG" <<'PY'
 import sys
@@ -94,7 +114,19 @@ PY
     URL="http://localhost:${PORT}"
   fi
 elif [[ -z "$URL" ]]; then
-  URL="http://localhost:8020"
+  # No SLUG and no URL: the server that is running, found the way bench.sh finds it (preflight's
+  # autodetect: an engine container's published port; PREFLIGHT_NO_AUTODETECT=1 turns it off). This
+  # used to be :8020 whatever was up. The container it finds also names the family, so a vLLM or
+  # SGLang server is refused below (they need SLUG) instead of being swept as llama.cpp.
+  # shellcheck source=preflight.sh
+  source "${ROOT_DIR}/scripts/preflight.sh"
+  preflight_autodetect_endpoint || true
+  if [[ -n "${CONTAINER:-}" && "${CONTAINER}" != none ]]; then
+    _fam="$(engine_kind_from_container "$CONTAINER")"
+    [[ "$_fam" == unknown ]] && _fam="$(engine_kind_from_image "$(docker inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || true)")"
+    [[ "$_fam" == unknown ]] || ENGINE_FAMILY="$_fam"
+  fi
+  URL="${URL:-http://localhost:8020}"
 fi
 # Everything that is not llama.cpp reboots per arm, so it needs a SLUG. Written
 # as != llamacpp (not == vllm) so a newly added engine inherits the safe path.
@@ -117,7 +149,10 @@ fi
 # --- shared measurement -------------------------------------------------------
 _detect_model() {
   [[ -n "$MODEL" ]] && return 0
-  MODEL="$(curl -s -m 5 "$URL/v1/models" | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null || true)"
+  # served-model.sh: TabbyAPI lists every model folder in /v1/models, so the first entry can be the wrong one (#1360)
+  # shellcheck source=lib/served-model.sh
+  source "${ROOT_DIR}/scripts/lib/served-model.sh"
+  MODEL="$(club_served_model_id "$URL")"
   [[ -n "$MODEL" ]] || { echo "no server at $URL (and MODEL unset)" >&2; exit 1; }
 }
 
@@ -202,22 +237,8 @@ _measure_vllm_arm() {
   med="$(printf '%s\n' "${tps_list[@]}" | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')"
   if [[ "$n" != "0" ]]; then
     local cn
-    # Match the container to THIS arm's engine, not a hardcoded 'vllm'. The family
-    # (vllm/sglang/…) is already resolved once via the canonical resolver into
-    # ENGINE_FAMILY (#1282) and container names carry that token (vllm-…, sglang-…).
-    # A hardcoded 'vllm' left cn empty on an sglang-* container — so the gate
-    # below kept the SGLang fallback unreachable and SGLang arms printed '—' —
-    # and, when more than one engine container is up, picked the wrong engine
-    # entirely (grep -m1 = first match). ENGINE_FAMILY is a global set at engine
-    # resolution, so it is in scope here — no private re-classification
-    # (test-engine-kind-resolver arm 4).
-    # ⚠️ The family TOKEN is not always present in the container NAME. vllm-*
-    # and sglang-* carry theirs; exl3 does NOT — its containers are `tabbyapi-…`,
-    # so grepping for "exllamav3" matched nothing and the arm printed an
-    # honest-looking '—' forever. Map family -> name pattern.
-    _cn_pat="$ENGINE_FAMILY"
-    [[ "$ENGINE_FAMILY" == "exllamav3" ]] && _cn_pat='tabbyapi|exl3|exllamav3'
-    cn="$(docker ps --format '{{.Names}}' | command grep -m1 -E "$_cn_pat" || true)"
+    # The container serving URL — the one this arm measured (_arm_container, #1590).
+    cn="$(_arm_container)"
     # Two engines word this differently. vLLM: "SpecDecoding metrics: ... acceptance
     # rate: 85.0%". SGLang: "accept len: 5.66, accept rate: 0.67" (a RATE in [0,1],
     # so scale to % to keep the column comparable). Until 2026-09-11 only the vLLM

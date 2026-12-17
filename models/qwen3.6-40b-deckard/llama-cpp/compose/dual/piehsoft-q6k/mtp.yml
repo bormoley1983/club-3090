@@ -1,7 +1,7 @@
 # ===========================================================================
 # Profile (at-a-glance):
 #   Model:     Qwen3.6-40B-Deckard (uncensored dense merge, Q6_K MTP GGUF)
-#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-mainline.yml install.spec; draft-mtp)
+#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-local.yml install.spec; draft-mtp)
 #   Topology:  Dual 3090 (layer-split -ts 1,1)
 #   Drafter:   MTP n=2 (--spec-type draft-mtp, sweet-spot — see BENCHMARKS.md)
 #              Toggle: SPEC_N=<n> sets depth; SPEC_N=0 (or SPEC=off) disables
@@ -11,7 +11,8 @@
 #   Template:  native (GGUF-embedded)
 #   Max ctx:   131072 (q8_0 KV; 192K OOMs on the dual split)
 #   Genesis:   N/A — llama.cpp engine
-#   Status:    ✅ Production
+#   Status:    🗑️ Deprecated
+#   Caveats:   Retired by the maintainer: the Deckard-40B weights are no longer on the reference rig, so engine pin bumps can't boot-test it (not booted on llama.cpp v0.6.0 or v0.7.0)
 #   Engine-profile: llama-cpp-local
 #   Quality:   core 8-pack 105/150 (70%) think-off, MTP off==on (spec-dec
 #              lossless); det 62/75 · sandbox 43/75 (--medium, 2026-06-09).
@@ -45,10 +46,11 @@
 # (the IMMUTABLE tag for the 2026-06-09 build, digest sha256:1c4ff61a…). MTP
 # `--spec-type draft-mtp` (PR #22673, mainline) works on it. We pin the immutable
 # bXXXX — NOT the rolling `:server-cuda` (it regressed at b9282 with a crash loop,
-# #187). The shared `llama-cpp-local` engine pins the older b9246 (for the 27B —
-# too old for Deckard-40B), so we pin the newer b9570 at the compose level via
-# LLAMACPP_IMAGE rather than bumping the shared engine pin. Bump via .env once a
-# newer build is validated:  LLAMACPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda-bXXXX
+# #187). Back then the shared `llama-cpp-local` pin was the older b9246, too old
+# for Deckard-40B, so this compose pinned b9570 itself. The shared pin has since
+# moved past it, and since 2026-10-13 the launchers inject it as LLAMACPP_IMAGE:
+# export LLAMACPP_IMAGE in the shell for a one-off build (a saved value loses to
+# the pin), or move the pin with engine-pin-bump.sh llama-cpp-local.
 #
 # Override defaults via .env or shell:
 #   MODEL_DIR              host dir to mount as /models  (default: ../../../../../../models-cache)
@@ -82,9 +84,9 @@
 
 services:
   llama-cpp-deckard-40b:
-    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:52192a23c7b258044463aebba78826cdff39a7393b713edc313324b343a7b836}
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:e4cfff28678327b0ae7eda129e700e56a0fa55aa23db2f016256ea155c15c2b5}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-deckard-40b}"
-    restart: unless-stopped
+    restart: ${CLUB3090_RESTART:-unless-stopped}
     ports:
       - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8199}}:8080"
     volumes:

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-pull-download-ladder.sh — the #804 download resilience ladder.
 #
 # The ladder exists because huggingface_hub CLIENT-SIDE refuses the classic
@@ -37,6 +38,7 @@
 #      the result reports which rung delivered, and the ladder's verification
 #      is not silently re-done on a 96 GB file.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -559,6 +561,120 @@ try:
 finally:
     HF.repo_tree, HF.shutil.which, HF.subprocess.run, HF.raw_resolve_fetch = (
         _orig_tree, _orig_which, _orig_run, _orig_raw)
+
+# ---------------------------------------------------------------------------
+# 14. resolve_head tells a SHA-256 apart from a git blob SHA-1.
+#     `x-linked-etag` carries the canonical sha256 for an LFS/Xet object, but for
+#     a PLAIN (non-LFS) git file the hub puts that file's 40-hex blob SHA-1 in the
+#     SAME header. Taken as a sha256 it can never equal `sha256sum`, so every
+#     small file in a repo reports FAIL while every large one passes — and the
+#     advice printed with it ("delete the model folder and re-run setup.sh")
+#     throws away correctly-verified hundreds of GB. Measured 2026-11-09 on a
+#     99 KB drafter .json next to its own 4.25 GB .bin in the same repo.
+#     The right answer is "the hub published no sha256 here", which setup.sh
+#     counts as UNVERIFIED and the sha256 gate already hard-fails on.
+# ---------------------------------------------------------------------------
+
+class _Headers:
+    """`.get` like the real `email.message.Message`: case-insensitive."""
+
+    def __init__(self, hdrs):
+        self._d = {k.lower(): v for k, v in hdrs.items()}
+
+    def get(self, name, default=None):
+        return self._d.get(name.lower(), default)
+
+
+class _Hop:
+    """The 302 hop resolve_head reads its headers off."""
+
+    def __init__(self, **hdrs):
+        self.headers = _Headers(hdrs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _Opener:
+    def __init__(self, resp):
+        self._resp = resp
+
+    def open(self, req, timeout=None):
+        return self._resp
+
+
+SHA64 = "62b98172562543126204fa2ff18f7d72d75353445ff93f4135d037355b409f35"
+BLOB40 = "29ff31c17ed050c0d37779d2f0f5873b98c8c99b"     # a real hub response
+
+m = HF.resolve_head("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",
+                    "Maya-XS/DeepSeek-V4.1-Flash-1017-Maya-XS-v2-IQ1_S-00003-of-00003.gguf",
+                    opener=_Opener(_Hop(**{"x-linked-etag": f'"{SHA64}"',
+                                           "x-linked-size": "21422979296"})))
+check(m.sha256 == SHA64, f"a 64-hex x-linked-etag is the sha256 (got {m.sha256!r})")
+check(m.size == 21422979296, "the size rides along")
+check(m.source == "resolve-head", "a real hash marks the observation's source")
+
+m = HF.resolve_head("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",
+                    "dspark/dspark-xs2.json",
+                    opener=_Opener(_Hop(**{"x-linked-etag": f'"{BLOB40}"',
+                                           "x-linked-size": "99146"})))
+check(m.sha256 is None,
+      f"a 40-hex git blob SHA-1 is NOT a sha256 (got {m.sha256!r})")
+check(m.git_sha1 == BLOB40,
+      f"... but it IS the plain file's git blob SHA-1, kept to verify against (got {m.git_sha1!r})")
+check(m.size == 99146, "the size still comes back")
+check(m.source == "resolve-head", "a git SHA-1 is a published hash: the observation has a source")
+
+# the API and the tree carry the same id (blobId / oid) for EVERY file, but for an
+# LFS file it is the SHA-1 of the small LFS pointer, not of the content: it must
+# never become a git_sha1 there (the sha256 is the hash for those)
+api = HF.api_meta({"siblings": [
+    {"rfilename": "a.json", "blobId": BLOB40, "size": 99146},
+    {"rfilename": "w.bin", "blobId": "7cc42a149c9813fd0c4d72f7a3e0bc00d9e7a6d4",
+     "size": 4251725568, "lfs": {"sha256": SHA64, "size": 4251725568}}]})
+check(api["a.json"].git_sha1 == BLOB40 and api["a.json"].sha256 is None,
+      f"api_meta: a plain file's blobId is its git_sha1 ({api['a.json']})")
+check(api["w.bin"].git_sha1 is None and api["w.bin"].sha256 == SHA64,
+      f"api_meta: an LFS file's blobId (the pointer's) is NOT used ({api['w.bin']})")
+tree = HF.tree_meta([
+    {"type": "file", "path": "a.json", "oid": BLOB40, "size": 99146},
+    {"type": "file", "path": "w.bin", "oid": "7cc42a149c9813fd0c4d72f7a3e0bc00d9e7a6d4",
+     "size": 135, "lfs": {"oid": SHA64, "size": 4251725568}}])
+check(tree["a.json"].git_sha1 == BLOB40, f"tree_meta: a plain file's oid is its git_sha1 ({tree['a.json']})")
+check(tree["w.bin"].git_sha1 is None and tree["w.bin"].sha256 == SHA64,
+      f"tree_meta: an LFS file's oid (the pointer's) is NOT used ({tree['w.bin']})")
+
+# git's blob id: "hello\n" is ce013625… in every git, and the drafter json's is its etag
+with tempfile.TemporaryDirectory() as _td:
+    _f = Path(_td) / "hello.txt"
+    _f.write_bytes(b"hello\n")
+    check(HF.git_blob_sha1_file(_f) == "ce013625030ba8dba906f756967f9e9ca394464a",
+          f"git_blob_sha1_file is git's blob id (got {HF.git_blob_sha1_file(_f)})")
+
+    # verify_fetched: a plain file passes on its git SHA-1, and a mismatch deletes it
+    _good = Path(_td) / "good.json"; _good.write_bytes(b"hello\n")
+    _bad = Path(_td) / "bad.json"; _bad.write_bytes(b"hello?\n")
+    _meta = {"good.json": HF.FileMeta("good.json", size=6, git_sha1="ce013625030ba8dba906f756967f9e9ca394464a", source="api"),
+             "bad.json": HF.FileMeta("bad.json", size=7, git_sha1="ce013625030ba8dba906f756967f9e9ca394464a", source="api")}
+    _lines = []
+    check(HF.verify_fetched(Path(_td), ["good.json"], _meta, log=_lines.append, rung="2") == ["good.json"],
+          "verify_fetched: a matching git SHA-1 verifies a plain file")
+    check(any("git blob SHA-1 OK" in l for l in _lines), f"... and says which hash it checked ({_lines})")
+    _err = None
+    try:
+        HF.verify_fetched(Path(_td), ["bad.json"], _meta, log=_lines.append, rung="2")
+    except HF.LadderError as e:
+        _err = e
+    check(_err is not None and _err.token == "sha-mismatch" and not _bad.exists(),
+          "verify_fetched: a git SHA-1 mismatch raises sha-mismatch and DELETES the artifact")
+
+m = HF.resolve_head("o/m", "f.bin",
+                    opener=_Opener(_Hop(**{"x-linked-etag": SHA64.upper(),
+                                           "x-linked-size": "1"})))
+check(m.sha256 == SHA64, "an uppercase sha256 is still lowercased for comparison")
 
 if failures:
     print(f"\n{len(failures)} assertion(s) failed.", file=sys.stderr)

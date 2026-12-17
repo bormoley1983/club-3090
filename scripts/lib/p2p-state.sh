@@ -32,6 +32,9 @@
 # So: capture the count, keep grep's no-match exit off `set -e`/pipefail, and
 # print one integer whatever happened. `command grep` because the interactive
 # shell shims grep to ugrep.
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 p2p_gpu_count() {
   local n
   n="$(nvidia-smi -L 2>/dev/null | command grep -c '^GPU ')" || true
@@ -41,13 +44,19 @@ p2p_gpu_count() {
 
 # Host capability: "nvlink" | "pcie_p2p" | "none".
 # NVLink probe matches detect_nvlink.sh's auto path (topo -m, \bNV<n>\b).
+#
+# ⚠️ Capture nvidia-smi's output, THEN match it. Never `nvidia-smi … | grep -q`:
+# grep -q exits on the first match, nvidia-smi takes a SIGPIPE on its next
+# write, and under a caller's `pipefail` (bench.sh, report.sh, launch.sh) the
+# pipeline returns 141, so a found bridge reads as none (#1574).
 p2p_host_capability() {
-  local count="${1:-$(p2p_gpu_count)}"
+  local count="${1:-$(p2p_gpu_count)}" topo
   if [[ "${count:-0}" -lt 2 ]]; then
     echo none
     return 0
   fi
-  if nvidia-smi topo -m 2>/dev/null | command grep -qP '\bNV[0-9]+\b'; then
+  topo="$(nvidia-smi topo -m 2>/dev/null)" || true
+  if command grep -qP '\bNV[0-9]+\b' <<<"$topo"; then
     echo nvlink
     return 0
   fi
@@ -116,24 +125,83 @@ p2p_engine_log_evidence() {
     index($0, "CustomAllreduce is disabled") ||
     index($0, "CustomAllReduceV2 is disabled") ||
     index($0, "disable_custom_all_reduce=True") ||
+    index($0, "Setup Custom allreduce failed") ||
     index($0, "sglang is using nccl==") ||
-    index($0, "All Reduce config:") { print }
+    index($0, "All Reduce config:") { print; next }
+    # Current vLLM states, per process group, the all-reduce backends it will
+    # dispatch to, and says nothing else when its custom all-reduce comes up:
+    #   Using [\047CUSTOM\047, \047PYNCCL\047] all-reduce backends (in dispatch order) for group \047tp:0\047 out of potential backends: [...]
+    # Reduced to "[vllm] AR group=tp:0 backends=CUSTOM,PYNCCL". The tail must go:
+    # the "potential backends" list names CUSTOM on every line, live or not.
+    index($0, "all-reduce backends") && index($0, " for group \047") {
+      b = $0; sub(/.*Using \[/, "", b); sub(/\] all-reduce backends.*/, "", b); gsub(/[\047" ]/, "", b)
+      g = $0; sub(/.* for group \047/, "", g); sub(/\047.*/, "", g)
+      print "[vllm] AR group=" g " backends=" b; next
+    }
+    # The V1 custom all-reduce (every PCIe rig: SGLang admits V2 only on full
+    # NVLink) logs nothing when it initializes. Its first sign of life is the
+    # graph-buffer registration after CUDA-graph capture, rank 0 only.
+    index($0, "Registering ") && index($0, " cuda graph addresses") { print }
   '
 }
+# QEngine's transport, as its own log states it — PURE (the engine log on stdin).
+# QEngine runs its own collectives and links no NCCL, so the classifier below
+# finds no evidence in its log, and bench.sh and report.sh both read these lines
+# instead (#1862). Its two libraries word it differently, and the summary must not
+# claim more than a line says: the 27B's (libqengine) prints "P2P: decode
+# all-reduce GPU to GPU (…)" or "QE_COMM: collectives through pinned host memory
+# (no peer access)"; Flash-Next's (libqflash) prints no decode line with peer
+# access, only "[flash] no peer access: …" without it. Both print "[comm] prefill
+# transfers: <mode> (…)", and "P2P: enabling peer access … failed (…), host path"
+# when a pair is refused.
+# From 1.3.5 both libraries pick decode's path themselves (QE_DECODE_COMM) and say which in
+# "[comm] decode collectives (…): <path> (QE_DECODE_COMM=<mode>, …)" when it's set, or with auto
+# "… : single sequence: <path> (…); batched (…): <path> (…)". That line wins: the 27B's 1.3.5 still prints
+# "P2P: decode all-reduce GPU to GPU" when peer access opens, before the choice, also when the
+# choice is host memory (1.3.5.3 rewords it to "P2P: peer access between all N GPUs"). Without the
+# decode line (1.3.4.3 and older) the older lines decide.
+# Prints one line: "<decode path>[; prefill transfers: <mode> (QE_COMM=…)][; ⚠ <refusal>]".
+p2p_qengine_transport() {
+  local log dec="" pre="" fail="" res="" one="" many=""
+  log="$(command grep -E '^P2P: |^QE_COMM: |no peer access|^\[comm\] prefill transfers: |^\[comm\] decode collectives' || true)"
+  # the result line, not the announcement ("decode collectives: auto, timed …") or a cache note
+  res="$(printf '%s\n' "$log" | command grep -E '^\[comm\] decode collectives( \(|: no calibration)' | tail -n 1 || true)"
+  if [ -n "$res" ] && [[ "$res" == *"single sequence: "* ]]; then
+    one="$(printf '%s\n' "$res" | sed -E 's/.*single sequence: ([^(;]*[^(; ]) \(.*/\1/')"
+    many="$(printf '%s\n' "$res" | sed -E 's/.*; batched[^:]*: ([^(;]*[^(; ]) \(.*/\1/')"
+    if [ "$one" = "$many" ]; then dec="decode collectives ${one} (QE_DECODE_COMM=auto)"
+    else dec="decode collectives: one sequence ${one}, batched ${many} (QE_DECODE_COMM=auto)"; fi
+  elif [ -n "$res" ] && [[ "$res" =~ \((QE_DECODE_COMM=[a-z]+),\ [a-z] ]] && [[ "$res" == *"all-reduce"* ]]; then
+    dec="decode collectives $(printf '%s\n' "$res" | sed -E 's/^\[comm\] decode collectives \([^)]*\): ([^(]*[^( ]) \((QE_DECODE_COMM=[a-z]+).*/\1 (\2)/')"
+  elif [ -n "$res" ] && [[ "$res" =~ (P2P\ SM\ stores|pinned\ host\ memory) ]]; then
+    dec="decode collectives ${BASH_REMATCH[1]} (QE_DECODE_COMM=auto, not timed)"
+  elif command grep -qE '^P2P: decode all-reduce GPU to GPU' <<<"$log"; then
+    dec="decode all-reduce GPU to GPU (peer access)"
+  elif command grep -qE 'no peer access' <<<"$log"; then
+    dec="no peer access: collectives through pinned host memory"
+  fi
+  pre="$(printf '%s\n' "$log" | command grep -E '^\[comm\] prefill transfers: ' | tail -n 1 \
+    | sed -E 's/^\[comm\] prefill transfers: ([^(,]*[^(, ]).*\(((QE|FLASH)_COMM=[a-z]+).*/\1 (\2)/' || true)"
+  fail="$(printf '%s\n' "$log" | command grep -m1 -E '^P2P: enabling peer access .* failed' || true)"
+  printf '%s\n' "${dec:-decode path not stated in the log}${pre:+; prefill transfers: ${pre}}${fail:+; ⚠ ${fail}}"
+}
+
 # Engagement classifier — PURE (takes the boot-trail/env text on stdin so the
 # caller decides where it comes from and tests can feed fixtures).
 # report.sh and bench.sh gather exactly this normalized text: the container's
 # `[nvlink]` boot lines, resolved NCCL_P2P*/NVLINK_MODE env, and the engine's
 # own all-reduce runtime lines. vLLM reports vetoes; SGLang additionally reports
-# `sglang is using nccl==...` and `All Reduce config: ...` after initialization.
+# `sglang is using nccl==...` and, when its custom all-reduce is live, either
+# `All Reduce config: ...` (V2, NVLink only) or `Registering N cuda graph
+# addresses` (V1 — the only success signal on PCIe, and only with CUDA graphs).
 # Prints: "on" | "nccl_only_operator" | "nccl_only_gated" | "nccl_only_degraded"
-#         | "nccl_only_nolib" | "off" | "unknown" | "requested".
+#         | "nccl_only_nolib" | "nccl_only_failed" | "off" | "unknown" | "requested".
 # Reads detect_nvlink.sh's machine-readable STATE line for OUR configuration and
 # vLLM/SGLang runtime messages for what the ENGINE did; our prose is consulted
 # only on the legacy path (containers predating STATE and non-SGLang engines).
 # See #1332.
 p2p_classify_engagement() {
-  local text state sglang_boot engine_verdict transport kernel cause verified
+  local text state sglang_boot engine_verdict tp_ar transport kernel cause verified
   text="$(cat)"
 
   # ── Step 0: slice to the CURRENT BOOT ────────────────────────────────────
@@ -188,6 +256,12 @@ p2p_classify_engagement() {
   case "$text" in
     *"lacks GPU P2P capability"*|*"P2P test failed"*)       engine_verdict=degraded ;;
     *"missing custom allreduce library"*)                   engine_verdict=nolib ;;
+    # SGLang catches ANY exception while building its custom all-reduce, logs this
+    # line and falls back to NCCL — the boot args still say it is enabled
+    # (club-3090#1462: UUID-form CUDA_VISIBLE_DEVICES was one such exception). Its
+    # advice suffix names --disable-custom-all-reduce, so this must precede the
+    # operator match below.
+    *"Setup Custom allreduce failed"*)                       engine_verdict=failed ;;
     *"not supported on"*"PCIe-only GPUs"*)                  engine_verdict=gated ;;
     *"Custom allreduce is disabled"*|*"CustomAllreduce is disabled"*|*"CustomAllReduceV2 is disabled"*)
                                                                engine_verdict=gated ;;
@@ -199,6 +273,22 @@ p2p_classify_engagement() {
     *"disable_custom_all_reduce=True"*|*"[sglang] BOOT disable_custom_all_reduce=True"*)
                                                                engine_verdict=operator ;;
   esac
+  # vLLM's backend line for the TENSOR-PARALLEL group is the engine's own answer
+  # for the all-reduce the model runs, so it decides on or off; the lines above
+  # only supply the cause of an off. Other groups say nothing about it: on an MoE
+  # model 'ep:0' lists PYNCCL alone whether the kernel runs or not, which is why
+  # "the last backend line" reads off on every boot. Exact names only: 'etp:0'
+  # is not the TP group, and AITER_CUSTOM is not CUSTOM. The last tp line wins
+  # (a log can hold several boots). An off with no cause stated takes our own
+  # STATE's cause when it is the operator's, else it is scored like the veto
+  # catch-all above: the engine turned the kernel off, so never on.
+  tp_ar="$(printf '%s\n' "$text" | awk 'index($0, "[vllm] AR group=tp:") == 1 { l = $0 } END { print l }')"
+  if [ -n "$tp_ar" ]; then
+    case ",${tp_ar##* backends=}," in
+      *",CUSTOM,"*) engine_verdict=on ;;
+      *)            [ -n "$engine_verdict" ] || engine_verdict=off_nocause ;;
+    esac
+  fi
 
   # ── Step 3: OUR configured state, as data ────────────────────────────────
   if [ -n "$state" ]; then
@@ -208,10 +298,15 @@ p2p_classify_engagement() {
     [ "$transport" = "off" ] && { echo off; return 0; }
     # The engine overrides our intent when it spoke; it is the one that ran.
     case "$engine_verdict" in
+      on)       echo on;                 return 0 ;;
       degraded) echo nccl_only_degraded; return 0 ;;
       nolib)    echo nccl_only_nolib;    return 0 ;;
+      failed)   echo nccl_only_failed;   return 0 ;;
       gated)    echo nccl_only_gated;    return 0 ;;
       operator) echo nccl_only_operator; return 0 ;;
+      off_nocause)
+        if [ "$cause" = "operator" ]; then echo nccl_only_operator; else echo nccl_only_gated; fi
+        return 0 ;;
     esac
     # The engine has not spoken yet. If we predicted it will veto (>2 PCIe-only
     # GPUs, or a partial NVLink mesh), say so rather than claiming the kernel is
@@ -233,6 +328,8 @@ p2p_classify_engagement() {
   # unchanged, and it is PERMANENT for the non-vLLM engines — do not delete it.
   # ⚠️ Our own trail phrases are load-bearing ONLY on this path; changing them
   # breaks classification of older containers.
+  # vLLM's TP backend line names CUSTOM: the kernel runs, whatever else the log says.
+  [ "$engine_verdict" = "on" ] && { echo on; return 0; }
   case "$text" in
     *"lacks GPU P2P capability"*|*"P2P test failed"*)
       case "$text" in *"P2P off"*|*"using PCIe mode"*|*"forcing PCIe mode"*|*NCCL_P2P_DISABLE=1*) echo off; return 0 ;; esac
@@ -240,6 +337,13 @@ p2p_classify_engagement() {
   esac
   case "$text" in
     *"missing custom allreduce library"*) echo nccl_only_nolib; return 0 ;;
+  esac
+  # Before the operator case: this line's advice suffix ("specify
+  # --disable-custom-all-reduce explicitly") would otherwise read as an opt-out.
+  case "$text" in
+    *"Setup Custom allreduce failed"*)
+      case "$text" in *"P2P off"*|*"using PCIe mode"*|*"forcing PCIe mode"*|*NCCL_P2P_DISABLE=1*) echo off; return 0 ;; esac
+      echo nccl_only_failed; return 0 ;;
   esac
   case "$text" in
     *"Custom allreduce is disabled"*|*"CustomAllreduce is disabled"*|*"CustomAllReduceV2 is disabled"*|*"custom all-reduce engine-gated"*)
@@ -251,8 +355,14 @@ p2p_classify_engagement() {
       case "$text" in *"P2P off"*|*"using PCIe mode"*|*"forcing PCIe mode"*|*NCCL_P2P_DISABLE=1*) echo off; return 0 ;; esac
       echo nccl_only_operator; return 0 ;;
   esac
+  # vLLM's TP backend line without CUSTOM and no cause above: the engine turned the
+  # kernel off, so our trail's "custom all-reduce ON" or an NCCL env must not read on.
+  if [ -n "$tp_ar" ]; then
+    case "$text" in *"P2P off"*|*"using PCIe mode"*|*"forcing PCIe mode"*|*NCCL_P2P_DISABLE=1*) echo off; return 0 ;; esac
+    echo nccl_only_gated; return 0
+  fi
   case "$text" in
-    *"All Reduce config:"*|*"custom all-reduce ON"*|*"enabling NVLink mode"*) echo on; return 0 ;;
+    *"All Reduce config:"*|*" cuda graph addresses"*|*"custom all-reduce ON"*|*"enabling NVLink mode"*) echo on; return 0 ;;
   esac
   case "$text" in
     *"P2P off"*|*"using PCIe mode"*|*"forcing PCIe mode"*) echo off; return 0 ;;
@@ -264,10 +374,11 @@ p2p_classify_engagement() {
   echo unknown
 }
 
-# Pure verdict matrix: p2p_verdict <gpu_count> <capability> <engagement>.
-# Prints zero or one line; silent cases print nothing (exit 0 always).
+# Pure verdict matrix: p2p_verdict <gpu_count> <capability> <engagement> [engine_kind].
+# Prints zero or one line; silent cases print nothing (exit 0 always). engine_kind is the
+# resolver's answer (scripts/lib/engine-kind.sh) when the caller has it; empty keeps the old matrix.
 p2p_verdict() {
-  local count="$1" cap="$2" eng="$3" state
+  local count="$1" cap="$2" eng="$3" kind="${4:-}" state
   [[ "${count:-0}" -ge 2 ]] || return 0
   # A forced-but-unverified P2P request is worth flagging EVEN when the
   # capability probe says "none": the request asked for P2P, the driver didn't
@@ -294,7 +405,17 @@ p2p_verdict() {
     nccl_only_nolib)
       echo "ℹ interconnect: P2P transport is up, but this image has no custom all-reduce library to run (non-GPU or stripped build). Peer transfers still go via NCCL."
       return 0 ;;
+    nccl_only_failed)
+      echo "⚠️ interconnect WARN: custom all-reduce was requested (disable_custom_all_reduce=False) but its SETUP FAILED and the engine fell back to NCCL — the kernel is NOT running, whatever the boot args say. The engine log's 'Setup Custom allreduce failed with …' line names the cause; UUID-form CUDA_VISIBLE_DEVICES was one (club-3090#1462, now remapped in the SGLang composes). Custom-AR benchmarks from this boot measure NCCL."
+      return 0 ;;
   esac
+  # SGLang prints none of the lines the classifier reads unless its custom all-reduce logs, and its
+  # NCCL picks the transport (NVLink included) by itself, so "no signal" there is not "idle". #2008:
+  # a bridged SGLang stack read as idle while NCCL_DEBUG=INFO showed `type NVL` and `via P2P/IPC`.
+  if [[ "$eng" == "unknown" && "$kind" == "sglang" && "$cap" == "nvlink" ]]; then
+    echo "ℹ interconnect: an NVLink bridge is present on this host. This SGLang container prints no line this probe reads, and its NCCL chooses the transport itself, so the probe can't tell whether the bridge is in use. To check, start it with NCCL_DEBUG=INFO and look for 'type NVL' and 'via P2P/IPC' in its log. Full guide: docs/PCIE_P2P.md"
+    return 0
+  fi
   case "$eng" in
     on|nccl_only_gated) state="" ;;
     off)     state="is running with P2P OFF" ;;
@@ -408,8 +529,15 @@ p2p_bar1_min() {
 
 # True (0) when `topo -p2p r` reports CNS on any pair — the stock GeForce
 # driver's software refusal, the one gate a patched module actually lifts.
+# (Captured before matching, not piped into grep -q: see p2p_host_capability.)
+# Matrix rows only: the legend nvidia-smi prints under the matrix always reads
+# "CNS  = Chipset not supported", so matching the whole output was true on
+# every rig, P2P granted or not.
 p2p_reports_cns() {
-  nvidia-smi topo -p2p r 2>/dev/null | command grep -qE '(^|[[:space:]])CNS([[:space:]]|$)'
+  local p2p
+  p2p="$(nvidia-smi topo -p2p r 2>/dev/null)" || true
+  awk '$1 ~ /^GPU[0-9]+$/ { for (i = 2; i <= NF; i++) if ($i == "CNS") found = 1 }
+       END { exit !found }' <<<"$p2p"
 }
 
 # p2p_opportunity_hint <gpu_count> <host_capability>

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # v0.8.0 Pull-Gate P4 — the EXHAUSTIVE state-machine truth table.
 #
 # Per the LOCKED stop-condition (brief v6): prose iteration ended; THIS test
@@ -22,6 +23,7 @@
 # generate_compose.generate (pure, no container) for the integration
 # goldens and an injected d_runner for the dry-run-refusal golden.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real

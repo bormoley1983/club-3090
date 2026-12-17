@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # ──────────────────────────────────────────────────────────────────────────────
 # test-repack-prefix.sh — smoke test for tools/repack_prefix.py
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real

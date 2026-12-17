@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Gate: the litellm LOCAL block is registry-derived, byte-stable, and drift-proof.
 #
 # Covers scripts/lib/litellm-emit.sh (#1078 + Wave-2 follow-up) end to end:
@@ -14,9 +15,13 @@
 #      + alias, gemma-12b-int8, deckard) is ABSORBED into the generated block
 #      — no route lost, correct port per route;
 #   7. non-functional statuses annotate their route `# status: <status>`
-#      (deepseek non-functional; the qwen3.8-27b dual-max experimental scene)
-#      while functional routes stay clean.
+#      (deepseek non-functional; the qwen3.8-27b dual-max experimental scene;
+#      deckard-40b, deprecated 2026-10-17 with its route kept) while functional
+#      routes stay clean;
+#   8. an engine family without /v1/responses (exllamav3) gets
+#      `use_chat_completions_api: true`; vLLM and llama.cpp don't (#1520).
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -92,8 +97,13 @@ command grep -qE "^[[:space:]]+status: ${_ds_status}\$" scripts/lib/profiles/reg
 grep -qF 'model_name: qwen3.8-27b  # status: experimental' \
   <(sed -n '/BEGIN GENERATED/,/END GENERATED/p' "$CFG") \
   || fail "experimental qwen3.8 dual-max route lacks the '# status:' annotation"
-if ! [ "$(gen_route_line deckard-40b)" = "  - model_name: deckard-40b" ]; then
-  fail "functional (production) route deckard-40b must NOT carry a '# status:' annotation"
+# deckard-40b was this test's production example until its slug was deprecated
+# (2026-10-17, route kept): it now covers the deprecated branch instead.
+if ! [ "$(gen_route_line deckard-40b)" = "  - model_name: deckard-40b  # status: deprecated" ]; then
+  fail "deprecated route deckard-40b must carry '# status: deprecated' (got '$(gen_route_line deckard-40b)')"
+fi
+if ! [ "$(gen_route_line qwen3.6-35b-a3b-autoround)" = "  - model_name: qwen3.6-35b-a3b-autoround" ]; then
+  fail "functional (production) route qwen3.6-35b-a3b-autoround must NOT carry a '# status:' annotation"
 fi
 if ! [ "$(gen_route_line gemma-4-31b)" = "  - model_name: gemma-4-31b" ]; then
   fail "functional (caveats) route gemma-4-31b must NOT carry a '# status:' annotation"
@@ -105,16 +115,16 @@ diff <(sed -n '1,/BEGIN GENERATED LOCAL BLOCK/p' "/tmp/litellm-generate.baseline
   || fail "content ABOVE the generated markers changed during regeneration"
 diff <(sed -n '/END GENERATED LOCAL BLOCK/,$p' "/tmp/litellm-generate.baseline.$$") \
      <(sed -n '/END GENERATED LOCAL BLOCK/,$p' "$CFG") >/dev/null \
-  || fail "hand-maintained/cloud content BELOW the markers changed during regeneration"
+  || fail "hand-maintained content BELOW the markers changed during regeneration"
 
 for needle in \
   "model_name: deepseek-v4-flash" \
   "model_name: agents-a1" \
   "model_name: gemma-4-31b-autoround" \
   "model_name: deckard-40b" \
-  "model_name: qwen3.8-max-nothink" \
-  'extra_body: {"thinking_budget": 1}' \
-  "os.environ/DASHSCOPE_API_KEY"; do
+  "litellm_settings:" \
+  "request_timeout: 1800" \
+  "services/litellm/config.local.yaml"; do
   grep -qF "$needle" "$CFG" || fail "regeneration lost non-generated content: $needle"
 done
 
@@ -143,6 +153,7 @@ _STUB = {
     "serve_aliases": ["synthetic-1-alt", "synthetic-1-legacy"],  # #1073 mechanism
     "compose_path": "models/synthetic/none.yml",
     "default_port": 8123,
+    "engine": "vllm-stable",
 }
 # llama.cpp-family stub: no served_name fact — the name must come from parsing
 # the compose's `--alias` (list form, quoted); experimental → status annotation.
@@ -153,12 +164,24 @@ _STUB_LLAMA = {
     "compose_path": "models/synthetic2/compose.yml",
     "default_port": 8124,
     "status": "experimental",
+    "engine": "llama-cpp-local",
+}
+# tabbyAPI stub: no /v1/responses → the route gets the chat-completions bridge (#1520).
+_STUB_EXL3 = {
+    "model": "synthetic-3",
+    "gateway": True,
+    "served_name": "synthetic-3",
+    "compose_path": "models/synthetic/none.yml",
+    "default_port": 8125,
+    "engine": "exllamav3",
 }
 FUNCTIONAL_STATUSES = frozenset({"production", "caveats"})
 def get_registry(root=None):
-    return {"local/synthetic": dict(_STUB), "local/synthetic-llama": dict(_STUB_LLAMA)}
+    return {"local/synthetic": dict(_STUB), "local/synthetic-llama": dict(_STUB_LLAMA),
+            "local/synthetic-exl3": dict(_STUB_EXL3)}
 def curated_default_target(model, topology, detected_sm=None):
-    return {"synthetic-1": "local/synthetic", "synthetic-2": "local/synthetic-llama"}[model]
+    return {"synthetic-1": "local/synthetic", "synthetic-2": "local/synthetic-llama",
+            "synthetic-3": "local/synthetic-exl3"}[model]
 PY
 mkdir -p "$FIX/models/synthetic2"
 cat > "$FIX/models/synthetic2/compose.yml" <<'EOF'
@@ -205,9 +228,16 @@ if grep -qE '^  - model_name: -np' "$FIX/config.yaml"; then
 fi
 [ "$(grep -cF 'api_base: http://host.docker.internal:8123/v1' "$FIX/config.yaml")" -eq 3 ] \
   || fail "alias mechanism: aliases must ride the SAME upstream route (:8123)"
+# 8: only the exllamav3 route carries the bridge (#1520)
+{ _syn3="$(command grep -A6 -F 'model_name: synthetic-3' "$FIX/config.yaml")" \
+  && command grep -qF 'use_chat_completions_api: true' <<<"$_syn3"; } \
+  || fail "responses bridge: the exllamav3 route (synthetic-3) lacks use_chat_completions_api"
+[ "$(grep -cF 'use_chat_completions_api' "$FIX/config.yaml")" -eq 1 ] \
+  || fail "responses bridge: emitted on a vLLM/llama.cpp route too (want exactly the exllamav3 one)"
 LITELLM_EMIT_REGISTRY_JSON="$FIX/facts.json" LITELLM_CONFIG="$FIX/config.yaml" \
   bash "$EMIT" --check "$FIX" >/dev/null || fail "fixture --check failed after generation"
 rm -rf "$FIX"
 echo "OK: litellm-emit idempotent, --check green, hand-mutation caught, "
-echo "    cloud/hand blocks preserved, absorbed hand routes intact, status"
-echo "    annotation + #1073 serve_aliases/--alias emission verified."
+echo "    hand-maintained blocks preserved, absorbed hand routes intact, status"
+echo "    annotation + #1073 serve_aliases/--alias emission verified,"
+echo "    responses bridge on exllamav3 routes only."

@@ -1,0 +1,160 @@
+# ===========================================================================
+# Profile (at-a-glance):
+#   Model:     DeepSeek-V4.1-Flash-1017 — ISTA-DASLab's GSQ-RCO IQ2_XXS GGUF (4 shards, 138.2 GB) + the shared Engram
+#              tables in IQ4_NL (110.6 GB): routed experts IQ1_M / IQ2_XXS / IQ2_XS by ISTA's own allocation, dense
+#              weights Q5_K (ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF @85d6710f)
+#   Engine:    Project Maya's maya-ds4 (DeepSeek's engine in Project Maya, a Strata fork) —
+#              ghcr.io/noonghunna/strata-maya-club3090, built by club-3090 at the release commit
+#              (models/glm-5.3-flash/strata-maya/image/)
+#   Topology:  Dual 3090, layer split (--tp 1 on two GPUs): each card holds its own layers' dense part and an
+#              expert pool of whole experts, so both cards fill (with tensor parallel the second card keeps
+#              ~4 GB it can't use when the drafter is on). No NCCL, no P2P needed
+#   Drafter:   DSpark: peasantsmith's dspark-xs2 (Maya-XS's 2-bit drafter, 4.25 GB; draft block 5)
+#   KV:        fp16 latent cache (maya-ds4 has no other)
+#   Vision:    no (the image never fetches DeepSeek's vision tower: --vision off)
+#   Max ctx:   262144 (Maya's setup recommends 256K for DeepSeek wherever VRAM + RAM hold the model, as here;
+#              with the layer split each card keeps its own layers' caches, so 256K over 64K cost the two pools
+#              21 experts: caches +0.11 / +0.07 GB, the CPU lane +0.1 GB of RAM). MEASURED 2026-11-16 (v1.1.61
+#              image, 230 W caps, its own boot through switch.sh): ready in 60 s, verify-full all ✓,
+#              verify-stress all ✓ with the ceiling ladder fillable to 240,972 tok (91%), prefill 780 tok/s at
+#              that depth
+#   Genesis:   N/A — Genesis is Qwen3-Next-specific
+#   Status:    🐣 Incubating
+#   Caveats:   Not gate-passing yet: quality unmeasured here (8-pack pending), one request at a time. The FIRST
+#              start SHA-256-checks the 7 files (~255 GB: 2 min on the reference rig) and builds Maya's pack on
+#              the data volume (under a second: an index, no weights copied): ready in 183 s. A later start
+#              skips both: ready in 56 s on the reference rig, from a cold page cache.
+#              Maya v1.1.27-v1.1.29's pack builder left the DSpark geometry at 0 for ISTA's GGUF, which carries none,
+#              so the drafter loaded and never drafted unless the launcher wrote the values in; v1.1.30's pack
+#              builder fills in DeepSeek-V4.1-Flash's own (docs/UPSTREAM.md). Maya copies every CPU-side expert into RAM when it
+#              fits (--mmap-experts auto): 100.4 GB here, so a host with less RAM reads them from the files while
+#              it answers (slower, not measured). The CPU lane's threads default to half the CPUs (nproc / 2,
+#              safe on any host); a rig that has measured its own sets THREADS. The reference rig runs 24 of 32:
+#              the best count in Strata's port of this engine, where 16 cost 4-5% of decode and the engine's own
+#              default (a thread a core, two left spare: ~30) ~40%; not re-measured on maya-ds4. Thinking: on by
+#              default (effort high, Maya's own for DeepSeek); a request's enable_thinking false or
+#              reasoning_effort none answers in DeepSeek's chat mode. Host needs NVIDIA driver >= 580 (CUDA 13)
+#              and an AVX2 CPU; x86-64 only.
+#              MEASURED 2026-10-25 on two 3090s capped at 230 W (v1.1.28 image, through switch.sh, bench.sh on
+#              its own boot, 24 CPU threads, the default then, effort high): 45.34 / 52.46 tok/s decode
+#              (narrative / code), 799 / 911 / 1,055 tok/s prefill @6K / @10K / @60K; DSpark kept 82.7% of
+#              drafts; verify-full all ✓ (vision n/a); VRAM 23,700 MiB a card. At STOCK power (370 / 420 W,
+#              2026-10-26, its own boot): prefill 1,045 / 1,186 / 1,390 (+30-32%), decode 45.79 / 50.97 (the
+#              same within noise). Prompt reading is GPU-bound; decode is set by the CPU lane.
+# CPU-Offload-Host-RAM-GB: 106
+#   ⤷ MEASURED 2026-10-25 on this compose (v1.1.28): MemAvailable fell 106 GB (decimal) at its peak on the
+#     first start, 105.6 GB on the bench boot; the CPU lane's 100.4 GB of experts copied into RAM
+#     (--mmap-experts auto), on a 224 GB host.
+#   ⤷ ABOVE ~90 GB OF LANE, SET THE MARGIN — "fits" is not "fits the machine" (4× 16 GB cards, 65 536 ctx,
+#     measured 2026-11-16 on a 125.2 GiB host): the CPU lane's 97.6 GB fit a 108.7 GB planning budget and that
+#     run still paged — 501 MB of the serving process in swap on entry, 1 087 MB at the end, 267 MB swapped in
+#     over the bench. The prompt rings (4 × ~390 MB), the KV, the CUDA host allocations and the host's own
+#     needs sit outside the budget the engine prints. DS4_RAM_MARGIN_GB 8 and 10 copy and page here; from 12
+#     the engine leaves the lane in place by itself and the swap gate passes (WARN, 49 MB swapped in).
+#   Best for:  DeepSeek-V4.1-Flash on two 24 GB cards with ~128 GB+ of host RAM; long prompts (agents): in a
+#              hand-run test at 8K context a layer split read a 6K prompt 55% faster than tensor parallel
+# ---------------------------------------------------------------------------
+# Project Maya (github.com/mw00/project-maya) runs DeepSeek-V4.1-Flash-1017 on its own maya-ds4 engine: see
+# docs/engines/STRATA_MAYA.md.
+#   bash scripts/switch.sh --force strata-maya/deepseek41-flash-dual-ista-iq2-xxs
+# The launcher (../../../launcher/) checks the files' SHA-256 once, builds Maya's pack on the data volume, writes
+# the config and starts Maya's server. By hand: SETUP_ONLY=1 docker compose -f dspark.yml run --rm strata-maya,
+# then up -d. MAYA_TP=2 runs tensor parallel instead (in that hand-run test, 2026-10-25: decode +9% / +5%,
+# a 6K prompt -35%; not re-measured on this compose).
+services:
+  strata-maya:
+    image: ${STRATA_MAYA_IMAGE:-ghcr.io/noonghunna/strata-maya-club3090@sha256:0791e21489ec99b6d6172326da24e8eb59fe87480133f7767d7f4ffc5325089b}
+    container_name: ${ESTATE_CONTAINER:-strata-maya-deepseek41-flash-dual-ista-iq2-xxs}
+    restart: ${CLUB3090_RESTART:-unless-stopped}
+    # root, with the launcher's group: what Maya writes to the data volume stays removable by the user
+    # (the entrypoint sets umask 0002)
+    user: "0:${DOCKER_GID:-1000}"
+    entrypoint: ["/bin/sh", "/opt/club3090/ds4-entrypoint.sh", "ista-iq2-xxs"]
+    ulimits:
+      memlock: -1            # Maya pins (locks) the experts it copies into RAM for the GPUs
+    ports:
+      - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8047}}:8080"
+    environment:
+      CONTEXT: "${CONTEXT:-262144}"
+      SETUP_ONLY: "${SETUP_ONLY:-0}"
+      REPACK: "${REPACK:-0}"
+      VERIFY: "${VERIFY:-1}"
+      MAYA_GPUS: "${MAYA_GPUS:-0,1}"
+      MAYA_TP: "${MAYA_TP:-1}"
+      # Maya's server defaults, written into maya-ds4.json at every boot by ds4_prepare.py
+      # (launcher/ds4_settings.py maps each); unset = effort high, sampling 1.0 / 1.0, the name deepseek-v4.1-flash,
+      # a CPU lane of half the CPUs (nproc / 2), the loop guard on (Maya's own)
+      REASONING_EFFORT:
+      ENABLE_THINKING:
+      THINKING_BUDGET:
+      TEMP:
+      TOP_P:
+      TOP_K:
+      MIN_P:
+      PRESENCE_PENALTY:
+      REPEAT_PENALTY:
+      SERVED_NAME:
+      LOOP_GUARD:
+      THREADS:
+      # how maya-ds4 holds the CPU lane's experts (#2042): on = read in place from the files, off = copied into
+      # RAM, auto (Maya's default) = copied when they all fit. Picks the mode directly instead of through
+      # DS4_RAM_MARGIN_GB's sizing; ds4_settings.py writes it as --mmap-experts and refuses any other word
+      MMAP_EXPERTS:
+      # Maya's model load/unload endpoints (/models/load, /models/unload, /models/sse; on by default from
+      # v1.1.47) and, from v1.1.50, its model API (/api/tags, /api/ps, /api/chat, ...). These composes set
+      # no API key, so anyone who reaches the port can unload the model; /api/pull, /api/delete and a model
+      # switch are refused from outside the container. MAYA_MODEL_MANAGEMENT=0 turns all of them off
+      MAYA_MODEL_MANAGEMENT:
+      # maya-ds4's RAM headroom (from v1.1.51): the GiB its memory planning leaves to everything else when it
+      # sizes the expert copies, the warm-up and the prompt caches (0 to 4096). Unset = Maya's 8
+      DS4_RAM_MARGIN_GB:
+      # maya-ds4's prompt reading on a layer split (MAYA_TP=1, from v1.1.53): DS4_FLOW_COPY_DMA=1 DMAs a
+      # streamed expert straight from its pinned RAM copy instead of copying it into staging first (the
+      # same bytes). Only with the experts copied into RAM; nothing under MAYA_TP=2. Unset = off
+      DS4_FLOW_COPY_DMA:
+      # maya-ds4 tensor parallel on a GGUF pack (MAYA_TP >= 2; #2042), both read by the engine itself
+      # (src/ds4/ds4_model.cu): MAYA_DS4_TP_GGUF_UNEVEN=1 splits each expert's FFN in whole blocks, as even as they
+      # go, so a group whose members can't take equal parts still forms (Maya-XS on four cards); DS4_TP_SHARES=w0,w1,..
+      # sets each member's share by hand, `off` the split as before. Unset = Maya's own (off; shares from each
+      # member's free VRAM). More cards also need MAYA_GPUS and the launcher's --gpus
+      MAYA_DS4_TP_GGUF_UNEVEN:
+      DS4_TP_SHARES:
+      # the PCIe expert lane on more than one GPU (v1.1.64, mw00/project-maya#956; read by maya-ds4): keep = it
+      # streams as before v1.1.64, off = the lane off. Unset = Maya's own rule: a layer split turns the lane off
+      # unless it measures faster, and the times file keeps that for the next start
+      DS4_STREAM_TIE:
+      # tensor parallel on Maya's own quants (MAYA_TP >= 2 with MAYA_DS4_TP_GGUF_UNEVEN; read by maya-ds4):
+      # DS4_FLOW_TP=1 has the group's members read prompts on the flow too, each streaming its own rows (off the
+      # flow, a box that streams experts from the disk reads prompts much slower). Unset = off
+      DS4_FLOW_TP:
+      # tensor parallel groups of 3 on a GGUF pack (experimental; read by maya-ds4): DS4_TP_UNEVEN_HEADS=1 keeps a
+      # width the 64 attention heads don't split into evenly, the extra member computing only its FFN share.
+      # Unset = off
+      DS4_TP_UNEVEN_HEADS:
+      # conversations kept (read by maya-ds4 and Maya's server): MAYA_DS4_SLOT_KEEP=1 keeps a conversation's state
+      # when another one takes the model, so an agent's parent and workers each continue their own instead of
+      # reading it again from token 0; MAYA_DS4_KEEP_THINKING=1 keeps earlier turns' reasoning in the prompt,
+      # which a chat without tools needs beside it (a request with tools keeps it already). Unset = off for both
+      MAYA_DS4_SLOT_KEEP:
+      MAYA_DS4_KEEP_THINKING:
+      # DeepSeek's idle sleeps (v1.1.66, mw00/project-maya#951; read by maya-ds4): an idle engine's service thread
+      # naps MAYA_DS4_SERVICE_NAP_US microseconds between looks for work (1..10000), then MAYA_DS4_SERVICE_SLEEP_MS
+      # milliseconds after a longer quiet (1..1000). Longer sleeps lower a waiting server's CPU use; the first token
+      # after a pause can wait up to one sleep. Unset = Maya's 100 us / 2 ms
+      MAYA_DS4_SERVICE_NAP_US:
+      MAYA_DS4_SERVICE_SLEEP_MS:
+      # the entrypoint passes --host 0.0.0.0 and --port 8080 itself
+    volumes:
+      - "${MODEL_DIR:-../../../../../../models-cache}/deepseek-v4.1-flash-1017-gsq-rco-gguf:/gguf:ro"
+      - "${MODEL_DIR:-../../../../../../models-cache}/deepseek-v4.1-flash-1017-maya-gguf/dspark:/dspark:ro"
+      # one folder per quant (Maya's pack, the config, the engine's log); the launchers put it under
+      # ~/.local/share/club-3090, beside the GLM-5.3-Flash quants' folders
+      - "${STRATA_MAYA_DATA_DIR:-${CLUB3090_DATA_DIR:-../../..}/strata-maya-data}:/data"
+      - "../../../launcher:/opt/club3090:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1}}']
+              capabilities: [gpu]

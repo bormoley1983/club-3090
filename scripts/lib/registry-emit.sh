@@ -582,6 +582,20 @@ from scripts.lib.profiles.compose_registry import DEFAULTS, get_registry  # noqa
 # C4-rev: merged view (core + local layer); pristine checkout ⇒ identical output.
 REG = get_registry()
 from scripts.lib.profiles.launch_compat import ProfileError, resolve_variant_pin  # noqa: E402
+from scripts.lib.profiles.launch_knobs import CatalogueError, SlugKnobs  # noqa: E402
+
+# Launch knobs (#1465 phase 3a): which catalogued launch settings each slug's compose
+# actually READS, scanned from the compose text (stdlib, launch_knobs.py). The compose
+# is the source of truth; scripts/tests/test-launch-knobs.sh proves every claim through
+# `docker compose config`. A malformed catalogue must not blank the whole c3 catalog,
+# so it degrades to knobs=None (unknown — distinct from [] = reads none) with the
+# reason on stderr; the guard test fails on it hard.
+try:
+    _KNOBS = SlugKnobs(root)
+except CatalogueError as _exc:
+    print(f"[registry-emit] WARN: launch-knob catalogue unusable, emitting knobs=null: {_exc}",
+          file=sys.stderr)
+    _KNOBS = None
 
 _tab_path = os.environ.get("REGISTRY_TAB_FILE", "")
 tab = Path(_tab_path).read_text(encoding="utf-8") if _tab_path and Path(_tab_path).exists() else ""
@@ -609,6 +623,8 @@ if _bl_path.exists():
 # ${ENGINE_IMAGE:-literal} env-fallback form) — the pin truth for engines with
 # no docker-image install.spec (ik / llama.cpp pin per-compose or roll by policy).
 _IMG_RE = _re.compile(r"^\s*image:\s*[\"']?(?:\$\{[A-Z_0-9]+:-)?([^\s}\"']+)\}?", _re.M)
+# The variable an `image: ${VAR:-default}` line reads, or None for a literal image.
+_IMG_VAR_RE = _re.compile(r"^\s*image:\s*[\"']?\$\{([A-Z_0-9]+):-", _re.M)
 
 
 def _compose_image_default(compose_path: str):
@@ -617,6 +633,15 @@ def _compose_image_default(compose_path: str):
     except OSError:
         return None
     m = _IMG_RE.search(txt)
+    return m.group(1) if m else None
+
+
+def _compose_image_var(compose_path: str):
+    try:
+        txt = (root / compose_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = _IMG_VAR_RE.search(txt)
     return m.group(1) if m else None
 
 # First `--served-model-name` argument in the compose — PLAIN-TEXT parse (no
@@ -640,18 +665,130 @@ def _compose_served_name(compose_path: str):
     return unwrapped.group(1) if unwrapped else raw
 
 
+# The compose's REASONING_EFFORT default (#1951 phase 2): the serving choice the
+# engine applies when a request names no effort — the third of the three #1951
+# layers (MODEL ladder, ENGINE handling, COMPOSE default). Three forms a compose
+# can set it in: the env-default (`:-`), the YAML mapping (`REASONING_EFFORT:
+# low`), and the equals list form (`= low`). The lookbehind/lookahead keep a
+# LONGER variable (QE_REASONING_EFFORT, LLAMA_ARG_REASONING_EFFORT_ALLOW) from
+# being mistaken for the knob; the bare form (no value — the strata-maya
+# composes hand the knob to the launcher) is not a default, because the
+# launcher's default is what the pair fact records. A reference WITH a
+# fallback (`REASONING_EFFORT: ${REASONING_EFFORT:-low}`) names the compose's
+# own unset-case default — the fallback is read. Same shape the guard pins
+# (test-effort-profiles.sh check 3); comment lines and inline comments ignored.
+# None when the compose sets no default — unknown, which the render must render
+# as nothing.
+_EFFORT_DEFAULT_RX = _re.compile(
+    r'(?i)(?<![A-Za-z_])REASONING_EFFORT(?:["\']?:-["\']?|["\']?[:=][ \t]*["\']?\$\{[A-Za-z_]+:-|["\']?:[ \t]*["\']?|=)["\']?([a-z]+)')
+
+
+def _compose_effort_default(compose_path: str):
+    try:
+        txt = (root / compose_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in txt.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        m = _EFFORT_DEFAULT_RX.search(line.split("#", 1)[0])
+        if m:
+            return m.group(1)
+    return None
+_THINKING_BUDGET_RX = _re.compile(
+    r'CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET:\s*(?:"?\$\{THINKING_TOKEN_BUDGET:-(\d+)\}"?|(\d+)\s*)')
+
+
+def _compose_thinking_budget(compose_path: str):
+    """The compose's declared server-side DEFAULT thinking budget — the
+    bucko-default-thinking-budget patch's knob, `CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET:
+    "${THINKING_TOKEN_BUDGET:-16384}"`: the budget a request without an explicit
+    thinking_token_budget gets. The /v1/messages probe's retry cannot cover a
+    budget bigger than its own 512, so the render hands this to the probe: a
+    thinking-only envelope on a route whose knob exceeds the retry is a budget
+    artifact and proof of native serving, never a translated route (#2055
+    review it5-3). None when the compose declares no knob."""
+    try:
+        txt = (root / compose_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in txt.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        m = _THINKING_BUDGET_RX.search(line.split("#", 1)[0])
+        if m:
+            return int(m.group(1) or m.group(2))
+    return None
+
+
+def _effort_facts(model_id: str, engine_id: str, compose_path: str):
+    """The #1951 effort facts one gateway render needs for a slug: the MODEL's
+    ladder (or its honest `status:`), the ENGINE's handling of the wire `none`,
+    the PAIR's fold/default facts, and the COMPOSE's default. A missing fact is
+    None = UNKNOWN — the render emits nothing for it, never an invented ladder
+    and never `supports_reasoning: false` on a thinking model (principle 3)."""
+    m = profiles.models.get(model_id)
+    me = (getattr(m, "effort", None) or {}) if m else {}
+    e = profiles.engines.get(engine_id)
+    ee = (getattr(e, "effort", None) or {}) if e else {}
+    budget = _compose_thinking_budget(compose_path)
+    if not me and not ee:
+        # Neither side declares an effort block, but the compose can still carry live
+        # facts: the thinking budget the budgets map reads (#2055 review it7-4), and the
+        # REASONING_EFFORT default the #1951 defaults fold reads (#1951 phase 3 — a
+        # family's default is the LOWEST of its routes' effective defaults, so dropping a
+        # known compose default here would silently round that family UP instead of
+        # down). Known facts only; no ladder is invented for an unprofiled pair.
+        cd = _compose_effort_default(compose_path)
+        known = {k: v for k, v in (("default_thinking_budget", budget),
+                                   ("compose_default", cd)) if v is not None}
+        return known or None
+    # What an unset request gets, and how an out-of-ladder name folds, are
+    # (model, engine) PAIR facts (#1951 review r5): the engine's `by_model` entry
+    # for THIS model, never the engine block. A model the engine does not list
+    # has none — it must not inherit a sibling launcher's default or fold table.
+    pair = (ee.get("by_model") or {}).get(model_id) or {}
+    return {
+        "levels": list(me["levels"]) if me.get("levels") else None,
+        "status": me.get("status"),
+        # A pair's own claim wins. The engine-level fact is inherited ONLY
+        # when it is False — "this server ignores `none`" is engine-wide
+        # behaviour check 5d endorses for unlisted pairs — but never True:
+        # honoring `none` is a per-template contract, and inheriting it for
+        # an unprobed pair is the r6/r8 failure check 5d exists to refuse
+        # (#2055 review it10-3).
+        "supports_none": (pair["supports_none"] if "supports_none" in pair
+                          else (False if ee.get("supports_none") is False
+                                else None)),
+        # off_switch stays OUT of the payload: neither _port_effort nor model_info reads
+        # it, and the omp generator that builds the overrides from THIS emit
+        # (effort_families.compute_families) reads no off_switch either — so carrying it
+        # here only invites silent drift with no consumer (#2055 review it6-7a, it9-5).
+        # The rationale is unchanged by #1951 phase 3; only its wording was, because the
+        # hand-written FAMILIES copy it pointed at is now generated from these facts.
+        "default_when_unset": pair.get("default_when_unset"),
+        "maps": dict(pair["maps"]) if pair.get("maps") else None,
+        "refuses": list(pair["refuses"]) if pair.get("refuses") else None,
+        "compose_default": _compose_effort_default(compose_path),
+        "default_thinking_budget": _compose_thinking_budget(compose_path),
+    }
+
+
 def _current_pin(slug: str, compose_path: str):
     """The pin a launcher-started serve actually runs TODAY: the engine
-    profile's docker-image spec when it has one (launchers inject it), else
-    the compose's image default."""
+    profile's docker-image spec when the compose's `image:` reads the variable
+    the launchers inject it as, else the compose's image default."""
     try:
         exports = resolve_variant_pin(profiles, slug)
-        # Nightly pins export a bare SHA (VLLM_NIGHTLY_SHA) — not comparable to
-        # an image string; fall through to the compose default for those.
-        # empty == this engine exposes no single injectable image var (#1365);
-        # that is a normal answer now, not a raise -- fall through to the compose default.
-        if exports and "VLLM_NIGHTLY_SHA" not in exports:
-            return next(iter(exports.values()))
+        # Only the variable the compose reads counts. The deprecated ik-llama/*
+        # slugs are registered to llama-cpp-local, whose pin is injected as
+        # LLAMACPP_IMAGE, but their composes read IK_LLAMA_IMAGE; a literal
+        # image ignores the injection altogether. Nightly pins export a bare
+        # SHA (VLLM_NIGHTLY_SHA) and their image lines don't open with ${VAR:-,
+        # so they fall through to the compose default as before.
+        var = _compose_image_var(compose_path)
+        if var and var in exports:
+            return exports[var]
     except ProfileError:
         pass
     return _compose_image_default(compose_path)
@@ -721,6 +858,27 @@ def _weights_meta(model: str, variant: str):
                     (_wv or {}).get("quant_label"),
                     (_wv or {}).get("format"),
                 )
+        # LOCAL extensions of core models (extends.d/<core-id>.yml): the variants a
+        # local slug attaches to a curated model with. Without this the slug's
+        # weights column renders blank, the same half-visible failure as above.
+        # Validated additive-only; a bad file is skipped here (compat.load_profiles
+        # raises on it), and setdefault keeps any core key authoritative.
+        try:
+            from scripts.lib.profiles import local_extensions as _lext
+            _core_ids = {q.stem for q in (root / "scripts/lib/profiles/models").glob("*.yml")}
+            for _p in _lext.extension_paths(root):
+                try:
+                    _data = _yaml.safe_load(_p.read_text(encoding="utf-8")) or {}
+                    _ext = _lext.validate(_data, _p, core_model_ids=_core_ids)
+                except Exception:
+                    continue
+                for _wk, _wv in _ext["weights"].items():
+                    _WFMT.setdefault((_ext["extends"], _wk), (
+                        (_wv or {}).get("quant_label"),
+                        (_wv or {}).get("format"),
+                    ))
+        except ImportError:
+            pass
     return _WFMT.get((model, variant)) or (None, None)
 
 # --- variants: exactly the fields parse_variant_rows produces from the tab form,
@@ -771,6 +929,10 @@ for vr in _tui_registry.parse_variant_rows(tab):
             # them (qwen3.8-27b today); null otherwise, so the c3 serve-confirm
             # can gate its tri-state thinking toggle on REAL registry data.
             "sampler_profiles": (REG.get(d["slug"], {}) or {}).get("sampler_profiles"),
+            # #1951 phase 2: the effort facts the gateway render reads — the
+            # model's ladder (or honest status), the engine's handling of a
+            # rung, and the compose's default. None = no effort metadata at all.
+            "effort": _effort_facts(d["model"], d["engine"], d["compose_path"]),
             # Weight-offload backend (catalog "offload" column) — None = resident
             # (default) / "uva" / "residency" / "tensor-override" / "prefetch".
             "offload": (REG.get(d["slug"], {}) or {}).get("offload"),
@@ -836,6 +998,10 @@ for vr in _tui_registry.parse_variant_rows(tab):
             # ONLY measured-display source for consumers (replaces the c3-side
             # BENCHMARKS.md scrape).  None when the slug has no accepted row.
             "baseline": _baseline_for(d["slug"], d["compose_path"]),
+            # Catalogued launch settings (scripts/lib/profiles/launch-knobs.json)
+            # this slug's compose reads — sorted names, [] for none, None when
+            # unknown. Value domains live in the catalogue, not here (#1465).
+            "knobs": _KNOBS.for_compose(d["compose_path"]) if _KNOBS else None,
         }
     )
 
@@ -862,6 +1028,8 @@ def _engine(e):
         "supported_weight_formats": list(e.supported_weight_formats),
         "supported_drafters": list(e.supported_drafters),
         "supported_model_families": list(e.supported_model_families),
+        # engines/_archived/: retired, kept so deprecated slugs still resolve
+        "archived": e.archived,
     }
 
 

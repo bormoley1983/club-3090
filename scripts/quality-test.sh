@@ -30,6 +30,9 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 # ---- usage / help ------------------------------------------------------------
 
@@ -42,11 +45,13 @@ USAGE
 
 MODES
   --quick    2 packs:  toolcall-15, instructfollow-15
-             ~5-10 min, no Docker required
+             ~1-5 min, no Docker required
   --medium   5 packs:  + structoutput-15, dataextract-15, reasonmath-15  (DEFAULT)
-             ~15-25 min, no Docker required
+             ~4-40 min, no Docker required
   --full     8 packs:  + bugfind-15, hermesagent-20, cli-40
-             ~25-40 min, requires Docker (auto-starts sandbox containers)
+             ~20 min with reasoning off on a model that fits in VRAM, up to
+             ~3.5 h with reasoning on; requires Docker (auto-starts sandbox
+             containers). Measured times: docs/QUALITY_TEST.md "Modes"
   --reasoning
              Reasoning suite: humaneval-plus-30, lcb-v6-30, gpqa-diamond
              metadata gate, gsm-symbolic-30. Separate from --full; code
@@ -108,12 +113,21 @@ OPTIONS (extra)
                    anything is wrong mid-run. Pass --no-progress for CI / when
                    stderr volume matters. Also settable via PROGRESS=0/1 env.
   --sampling-from-server
-                   Inherit sampling from the serving config instead of using
-                   the pack's default temp=0. Omits sampling params from
-                   requests so the server applies its own defaults (llama.cpp
-                   --temp, vLLM --override-generation-config). Reads back via
-                   GET /props and records the values. Tags the run as
-                   non-canonical. Also settable via SAMPLING_FROM_SERVER=1 env.
+                   The DEFAULT: measure the model as it is served. Sampling
+                   params are omitted from requests, so the server applies its
+                   own (the compose's model-card sampler: llama.cpp --temp,
+                   vLLM --override-generation-config, SGLang generation config).
+                   The values are recorded with the results (GET /props, or the
+                   engine's boot log). ⚠ vLLM / SGLang cannot apply a compose's
+                   presence_penalty server-side — see docs/RUN_EVALS.md.
+                   SAMPLING_FROM_SERVER=1 env is the same.
+  --pack-sampling  Use each pack's own fixed sampler instead — greedy with
+                   thinking off, benchlocal's generic thinking sampler with it
+                   on. Identical for every model, so it is the REPRODUCIBLE
+                   BASELINE for regression gates (quality-baseline.sh uses it;
+                   benchlocal refuses --exit-on-regression on server sampling).
+                   SAMPLING_FROM_SERVER=0 env is the same. Explicit sampler
+                   overrides after `--` (--temperature …) also imply it.
   --enable-thinking
                    Forward to benchlocal-cli --enable-thinking so reasoning
                    models are evaluated with request-level thinking enabled
@@ -134,16 +148,27 @@ OPTIONS (extra)
                    structural-zero guard drops it out of the reported TOTAL
                    whatever the cause (#1270).
   --thinking-max-tokens N
-                   Forward to benchlocal-cli --thinking-max-tokens N. The
-                   budget applies only to packs whose thinking gate resolves on
-                   (pack default or --enable-thinking). Also settable via
-                   THINKING_MAX_TOKENS env.
-  --max-tokens N   Forward to benchlocal-cli --max-tokens N — overrides the
-                   per-pack completion budget (~1024 default) for BOTH arms.
-                   Use when a verbose model truncates the deterministic packs
-                   (finish_reason=length) before emitting its final answer; the
-                   thinking arm still uses --thinking-max-tokens if that is set.
-                   Also settable via MAX_TOKENS env.
+                   Completion budget for packs whose thinking gate resolves on
+                   (pack default or --enable-thinking). Default 16384, sent
+                   explicitly: benchlocal-cli would otherwise give thinking packs
+                   the --max-tokens value. Also settable via THINKING_MAX_TOKENS.
+                   When the server caps reasoning itself (a vLLM / SGLang
+                   compose's `[effort-budget] v1` boot line, read from `docker
+                   logs`; on llama.cpp the --reasoning-budget the container
+                   boots with, read from `docker inspect`), the
+                   default grows to that budget + THINKING_BUDGET_HEADROOM (4096)
+                   if that is larger, so the answer after the server's forced
+                   close is not cut off. Not on a --no-thinking leg, --resume,
+                   --pack-budgets, --thinking-budget, or when you set this cap.
+  --max-tokens N   Completion budget for BOTH arms. Default 4096 — benchlocal's
+                   per-pack ~1024 cuts long answers off into token_limit
+                   failures that read as wrong answers (docs/RUN_EVALS.md).
+                   Per-scenario timeouts scale with it on their own. Also
+                   settable via MAX_TOKENS env.
+  --pack-budgets   Use benchlocal-cli's own per-pack budgets (~1024 tokens,
+                   300s model turns, 300s hermes episode) instead of the
+                   wrapper's defaults — to compare with results taken that way.
+                   Also settable via PACK_BUDGETS=1.
   --thinking-budget N
                    OPT-IN (never a default — every published BENCHMARKS row
                    was measured unbounded). Bound the model's REASONING to N
@@ -156,9 +181,10 @@ OPTIONS (extra)
                                 a present-but-unset flag boots -1 = unbounded
                      vLLM       per-request thinking_token_budget; needs the
                                 server booted with --reasoning-parser
-                     SGLang     per-request custom_logit_processor +
-                                custom_params.thinking_budget; needs the
-                                server booted with --enable-custom-logit-processor
+                     SGLang     per-request custom_params.thinking_budget;
+                                needs the server booted with
+                                --enable-strict-thinking + --reasoning-parser
+                                (without it SGLang IGNORES the field, silently)
                    Also derives the matching client cap: --thinking-max-tokens
                    = N + THINKING_BUDGET_HEADROOM (default 4096) unless you set
                    one above N. A reasoning cap alone RELOCATES the overrun
@@ -187,8 +213,8 @@ OPTIONS (extra)
   --report FORMAT  Forward to benchlocal-cli --report: emit the paste-ready
   --report-out PATH  Results Card v2 report, e.g. --report md --report-out card.md.
   --both-modes     Run BOTH reasoning legs back-to-back (#983A): first
-                   --no-thinking, then --enable-thinking — each pinned to
-                   --sampling-from-server unless already requested, so the
+                   --no-thinking, then --enable-thinking — each on the server's
+                   sampler (the default; --pack-sampling carries over), so the
                    compose's per-mode sampler rows stay the single source of
                    truth and the legs differ only in the thinking gate.
                    With --report-out PATH, each leg writes its own card:
@@ -225,26 +251,31 @@ ENV VARS
                   --enable-thinking) in one invocation. --both-modes is
                   equivalent.
   THINKING_MAX_TOKENS
-                   Optional thinking budget passed through to benchlocal-cli.
-                   Applies only to packs whose thinking gate resolves on.
-  MAX_TOKENS       Optional completion budget passed through to benchlocal-cli
-                   (--max-tokens) for BOTH arms — overrides the per-pack ~1024
-                   default. Raise for verbose models that self-truncate the
-                   deterministic packs. --max-tokens is equivalent.
+                   Completion budget for thinking-enabled packs (default 16384).
+                   --thinking-max-tokens is equivalent.
+  MAX_TOKENS       Completion budget for BOTH arms (default 4096).
+                   --max-tokens is equivalent.
+  PACK_BUDGETS     Set to 1 for benchlocal-cli's own per-pack budgets instead
+                   of the defaults above. --pack-budgets is equivalent.
+  BENCHLOCAL_MODEL_TURN_TIMEOUT
+                   Cap on one runner-owned sandbox model call (cli-40,
+                   bugfind-15). Default 900s here (benchlocal's 300s cannot fit
+                   a 16384-token answer below ~55 tok/s).
+  BENCHLOCAL_HERMES_SUBPROCESS_TIMEOUT_S
+                   The hermes agent's per-scenario episode cap. Default 600s
+                   here (benchlocal's 300s). Unlike the other packs' timeouts it
+                   does not scale with the token budget.
   THINKING_BUDGET  Equivalent to --thinking-budget N (opt-in reasoning budget,
                    verified per engine and per pack class).
   THINKING_BUDGET_HEADROOM
                    Answer tokens added to the budget when deriving
-                   --thinking-max-tokens (default 4096).
+                   --thinking-max-tokens (default 4096) — from --thinking-budget,
+                   or from the server's own budget (see --thinking-max-tokens).
   THINKING_BUDGET_UNVERIFIED
                    Set to 1 to run --thinking-budget when NO evidence about the
                    server is available (no container, no readback). Positive
                    evidence that the budget would not take effect is never
                    bypassed. The run is labelled unverified.
-  THINKING_BUDGET_SGLANG_PROCESSOR
-                   SGLang only: the ThinkingBudgetLogitProcessor subclass to
-                   send when the server's reasoning parser is not one the
-                   wrapper maps (qwen3 / qwen3-thinking / glm45 / deepseek-r1).
 
 EXAMPLES
   bash scripts/quality-test.sh                          # --medium against running compose
@@ -262,8 +293,10 @@ EXAMPLES
                                        # bounded thinking-on 8-pack: verifies the
                                        # server carries 8192, caps at 12288 total
 
-INSTALL benchlocal-cli (one-time)
+INSTALL benchlocal-cli (one-time; needs Python 3.11+)
   pip install git+https://github.com/noonghunna/benchlocal-cli.git
+  # system python3 older than 3.11 (Ubuntu 22.04 ships 3.10)? use uv instead:
+  uv tool install --python 3.12 git+https://github.com/noonghunna/benchlocal-cli.git
   # OR for development from source:
   pip install -e /path/to/benchlocal-cli
 
@@ -342,12 +375,19 @@ NO_SANDBOX=0
 SANDBOXED_ONLY=0
 LIST_PACKS=0
 SANDBOX_LOG_DIR="${SANDBOX_LOG_DIR:-}"
-SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-0}"
+# The server's sampler is the default: a quality number should measure the model
+# as it is served (#1579). SAMPLING_EXPLICIT records whether YOU chose — --resume
+# restores the original run's sampling and rejects a choice, and an explicit
+# sampler override or --retry-failed must not have server sampling forced on it.
+SAMPLING_EXPLICIT=0
+[[ -n "${SAMPLING_FROM_SERVER:-}" ]] && SAMPLING_EXPLICIT=1
+SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-1}"
 ENABLE_THINKING="${ENABLE_THINKING:-0}"
 NO_THINKING="${NO_THINKING:-0}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
 THINKING_MAX_TOKENS="${THINKING_MAX_TOKENS:-}"
 MAX_TOKENS="${MAX_TOKENS:-}"
+PACK_BUDGETS="${PACK_BUDGETS:-0}"
 # #1383: opt-in reasoning budget, resolved per engine and VERIFIED before the
 # run. Empty = no budget = the unbounded baseline every published row used.
 THINKING_BUDGET="${THINKING_BUDGET:-}"
@@ -364,10 +404,14 @@ INCREMENTAL=0
 RESUME=""
 ALLOW_PARTIAL=0
 MODE_EXPLICIT=0
-# Cloud/proxy endpoint auth: bearer token forwarded to benchlocal-cli (--api-key)
-# and added to the reachability probe below. Falls back to BENCHLOCAL_API_KEY so
-# either env works. Local composes leave it empty and behave exactly as before.
-API_KEY="${API_KEY:-${BENCHLOCAL_API_KEY:-}}"
+# Cloud/proxy endpoint auth: bearer token handed to benchlocal-cli in its environment
+# (BENCHLOCAL_API_KEY, which it reads whenever --api-key isn't given) and sent by the
+# reachability probe below; never on a command line, where any user sees it in the
+# process list. Falls back to BENCHLOCAL_API_KEY so
+# either env works, then to the serving container's own key (scripts/lib/engine-auth.sh
+# via preflight's autodetect) — Strata 0.2+ answers nothing without it. Local composes
+# without a key leave it empty and behave exactly as before.
+API_KEY="${API_KEY:-${BENCHLOCAL_API_KEY:-${CLUB_ENGINE_API_KEY:-}}}"
 # #1023/#987: promoted first-class flags (help + validation below).
 RETRY_RUNAWAYS=0
 STRICT_THINKING=0
@@ -466,6 +510,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --sampling-from-server)
       SAMPLING_FROM_SERVER=1
+      SAMPLING_EXPLICIT=1
+      shift
+      ;;
+    --pack-sampling)
+      SAMPLING_FROM_SERVER=0
+      SAMPLING_EXPLICIT=1
       shift
       ;;
     --enable-thinking)
@@ -491,6 +541,10 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       shift 2
+      ;;
+    --pack-budgets)
+      PACK_BUDGETS=1
+      shift
       ;;
     --thinking-budget)
       THINKING_BUDGET="${2:-}"
@@ -592,6 +646,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Whether YOU chose the thinking cap (flag or env). Recorded before anything below
+# derives one (--thinking-budget, the server budget readback, the defaults), so
+# only a real choice is ever kept over the server's budget.
+THINKING_MAX_TOKENS_EXPLICIT=0
+if [[ -n "$THINKING_MAX_TOKENS" ]]; then THINKING_MAX_TOKENS_EXPLICIT=1; fi
+# The wrapper's thinking cap when nothing else sets one (docs/RUN_EVALS.md).
+DEFAULT_THINKING_MAX_TOKENS=16384
+
 # ---- prerequisite checks -----------------------------------------------------
 
 if [[ "$ENABLE_THINKING" == "1" && "$NO_THINKING" == "1" ]]; then
@@ -635,19 +697,31 @@ if [[ -n "$RESUME" ]]; then
   if [[ -n "$THINKING_MAX_TOKENS" ]]; then _resume_conflicts+=(--thinking-max-tokens); fi
   if [[ -n "$THINKING_BUDGET" ]]; then _resume_conflicts+=(--thinking-budget); fi
   if [[ -n "$MAX_TOKENS" ]]; then _resume_conflicts+=(--max-tokens); fi
-  if [[ "$SAMPLING_FROM_SERVER" == "1" ]]; then _resume_conflicts+=(--sampling-from-server); fi
+  if [[ "$SAMPLING_EXPLICIT" == "1" ]]; then
+    if [[ "$SAMPLING_FROM_SERVER" == "1" ]]; then _resume_conflicts+=(--sampling-from-server); else _resume_conflicts+=(--pack-sampling); fi
+  fi
   if [[ ${#_resume_conflicts[@]} -gt 0 ]]; then
     echo "✗ --resume restores the original run configuration; drop: ${_resume_conflicts[*]}" >&2
     exit 2
   fi
 fi
 
-if ! command -v benchlocal-cli >/dev/null 2>&1; then
+# Not on PATH is not the same as not installed: a non-login shell (cron, a systemd unit, some IDE or tmux
+# setups) often lacks ~/.local/bin, where pip --user / uv tool / pipx put it (scripts/lib/benchlocal-path.sh).
+# shellcheck source=lib/benchlocal-path.sh
+source "${ROOT_DIR}/scripts/lib/benchlocal-path.sh"
+if ! club_benchlocal_on_path; then
   cat >&2 <<EOF
-✗ benchlocal-cli not found on \$PATH
+✗ benchlocal-cli not found on \$PATH, nor in ~/.local/bin (or \$UV_TOOL_BIN_DIR / \$XDG_BIN_HOME)
 
-Install it (one-time):
+Installed already? Then it is somewhere this shell can't see. Run \`command -v benchlocal-cli\` in the shell
+where it works, and add that directory to PATH here.
+
+Install it (one-time; benchlocal-cli needs Python 3.11+):
   pip install git+https://github.com/noonghunna/benchlocal-cli.git
+
+If your system python3 is older (Ubuntu 22.04 ships 3.10), use uv instead:
+  uv tool install --python 3.12 git+https://github.com/noonghunna/benchlocal-cli.git
 
 Or from a local checkout:
   pip install -e /path/to/benchlocal-cli
@@ -665,9 +739,10 @@ fi
 # ---- #983A: --both-modes orchestration ---------------------------------------
 # Two legs around the existing single-run path:
 #   leg 1: --no-thinking  → leg 2: --enable-thinking
-# Each leg is pinned to --sampling-from-server unless already requested (#983C):
-# the compose encodes the model card's sampler rows per mode, so it stays the
-# single source of truth and the legs differ ONLY in the thinking gate. Cards
+# Each leg runs on the server's sampler (#983C) — the default since #1579, so
+# nothing is injected; a --pack-sampling in ORIG_ARGS carries over. The compose
+# encodes the model card's sampler rows per mode, so it stays the single source
+# of truth and the legs differ ONLY in the thinking gate. Cards
 # are namespaced per leg (<report-out>.thinking-off/on.<ext>) so both survive;
 # exit code is the worst leg's. Implemented as a self re-exec with ORIG_ARGS so
 # endpoint autodetect / hermes env / sandbox preflight all rerun per leg.
@@ -695,7 +770,6 @@ if [[ "$BOTH_MODES" == "1" && -z "${QUALITY_BOTH_LEG:-}" ]]; then
     if [[ "$_leg" == "no-thinking" ]]; then _tag="thinking-off"; _label="OFF"; else _tag="thinking-on"; _label="ON"; fi
     echo "[quality-test] --both-modes: leg ${_leg_no}/2 — ${_leg} (thinking ${_label})"
     _leg_args=("${_pre[@]+"${_pre[@]}"}" "--${_leg}")
-    if [[ "$SAMPLING_FROM_SERVER" != "1" ]]; then _leg_args+=(--sampling-from-server); fi
     if [[ -n "$_leg_report_out" && -n "$REPORT" ]]; then
       _sp="$(dirname -- "$_leg_report_out")"
       _bn="$(basename -- "$_leg_report_out")"
@@ -721,8 +795,14 @@ fi
 # HTTP response as "reachable" and abort only when nothing answers at all
 # (http_code 000 = no connection), so cloud/proxy references work without a
 # local compose. The probe sends the bearer key when one is set.
-_probe_code=$(curl -s -m 8 -o /dev/null -w "%{http_code}" \
-  ${API_KEY:+-H "Authorization: Bearer ${API_KEY}"} "${URL}/v1/models" 2>/dev/null || echo "000")
+# The header comes from a process substitution, as engine-auth.sh sends it, not from argv. `command curl`
+# skips engine-auth's wrapper, which would add the same header a second time.
+if [[ -n "$API_KEY" ]]; then
+  _probe_code=$(command curl -s -m 8 -o /dev/null -w "%{http_code}" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$API_KEY") "${URL}/v1/models" 2>/dev/null || echo "000")
+else
+  _probe_code=$(command curl -s -m 8 -o /dev/null -w "%{http_code}" "${URL}/v1/models" 2>/dev/null || echo "000")
+fi
 if [[ "${_probe_code}" == "000" ]]; then
   echo "✗ endpoint ${URL} not responding (no HTTP response on /v1/models)" >&2
   echo "  bring up a compose first: bash scripts/launch.sh  (or check URL= / --api-key for a cloud/proxy endpoint)" >&2
@@ -741,6 +821,8 @@ fi
 #                    the wrong one), and clobbering the user's choice routes the
 #                    whole run at the wrong model (see disc #152, @ampersandru).
 source "${ROOT_DIR}/scripts/lib/served-model.sh"   # #1360: TabbyAPI-aware served id
+source "${ROOT_DIR}/scripts/lib/listen-scope.sh"   # #1578: why a container can't reach the endpoint
+
 DETECTED_MODEL="$(club_served_model_id "${URL}")"
 if [[ -n "$DETECTED_MODEL" && "$DETECTED_MODEL" != "$MODEL" ]]; then
   if [[ "$MODEL_EXPLICIT" == "1" ]]; then
@@ -792,11 +874,12 @@ sys.exit(0 if walk(obj) else 1)
   if [[ -n "${CONTAINER:-}" && "${CONTAINER:-}" != "none" ]] \
      && command -v docker >/dev/null 2>&1 \
      && docker inspect "$CONTAINER" >/dev/null 2>&1; then
-    docker inspect "$CONTAINER" 2>/dev/null \
-      | command grep -Eq -- '(--reasoning[= ]+on|"--reasoning"[[:space:]]*,[[:space:]]*"on")' && return 0
-    # SGLang spells it --reasoning-parser <name>; vLLM spells it --reasoning-parser too.
-    docker inspect "$CONTAINER" 2>/dev/null \
-      | command grep -Eq -- '--reasoning-parser' && return 0
+    local inspect_json
+    if inspect_json="$(docker inspect "$CONTAINER" 2>/dev/null)"; then
+      command grep -Eq -- '(--reasoning[= ]+on|"--reasoning"[[:space:]]*,[[:space:]]*"on")' <<<"$inspect_json" && return 0
+      # SGLang spells it --reasoning-parser <name>; vLLM spells it --reasoning-parser too.
+      command grep -Eq -- '--reasoning-parser' <<<"$inspect_json" && return 0
+    fi
   fi
   # SGLang has no /props, so the probe above cannot see it. /get_model_info carries
   # reasoning_parser; a non-null value means the server splits <think> into
@@ -845,12 +928,12 @@ fi
 # Verification IS the feature. llama.cpp's budget is a boot flag the harness
 # cannot set per request — and the shipped composes always emit
 # `--reasoning-budget "${REASONING_BUDGET:--1}"`, so the flag being PRESENT
-# proves nothing; only its resolved VALUE does. vLLM v0.29.0 and SGLang v0.5.20
-# reject the per-request field outright when their prerequisite is missing, so
-# an unverified run would 400 on every scenario. Either way the run is not
-# what it claims to be, so the wrapper reads the evidence first and refuses
-# with the fix when it does not hold. Mechanism, evidence rules and the
-# per-engine request shapes: scripts/lib/thinking-budget.sh.
+# proves nothing; only its resolved VALUE does. vLLM rejects the per-request
+# field outright without a reasoning parser (every scenario would 400); SGLang
+# IGNORES it silently without --enable-strict-thinking (the run would only look
+# bounded). Either way the run is not what it claims to be, so the wrapper reads
+# the evidence first and refuses with the fix when it does not hold. Mechanism,
+# evidence rules and the per-engine request shapes: scripts/lib/thinking-budget.sh.
 THINKING_BUDGET_EXTRA_BODY=""
 THINKING_MAX_TOKENS_DERIVED=0
 if [[ -n "$THINKING_BUDGET" ]]; then
@@ -940,24 +1023,14 @@ if [[ -n "$THINKING_BUDGET" ]]; then
     exit 2
   fi
 
-  _tb_proc=""
-  if [[ "$_tb_kind" == "sglang" ]]; then
-    _tb_proc="${THINKING_BUDGET_SGLANG_PROCESSOR:-$(thinking_budget_sglang_processor "$THINKING_BUDGET_REASONING_PARSER")}"
-    if [[ -z "$_tb_proc" ]]; then
-      echo "✗ --thinking-budget on SGLang: no ThinkingBudgetLogitProcessor is known for reasoning_parser='${THINKING_BUDGET_REASONING_PARSER}'" >&2
-      echo "  Mapped: qwen3 / qwen3-thinking / glm45 / deepseek-r1. If this model's think-token ids match one of SGLang's" >&2
-      echo "  subclasses, name it: THINKING_BUDGET_SGLANG_PROCESSOR=<subclass>." >&2
-      exit 2
-    fi
-  fi
   if [[ "$_tb_kind" != "llamacpp" ]]; then
-    THINKING_BUDGET_EXTRA_BODY="$(thinking_budget_extra_body "$_tb_kind" "$THINKING_BUDGET" "$_tb_proc")"
+    THINKING_BUDGET_EXTRA_BODY="$(thinking_budget_extra_body "$_tb_kind" "$THINKING_BUDGET")"
   fi
 
   case "$_tb_kind" in
     llamacpp) _tb_mech="llama.cpp --reasoning-budget (boot flag, server-wide)" ;;
     vllm)     _tb_mech="vLLM per-request thinking_token_budget" ;;
-    sglang)   _tb_mech="SGLang per-request custom_logit_processor=${_tb_proc} + custom_params.thinking_budget" ;;
+    sglang)   _tb_mech="SGLang per-request custom_params.thinking_budget (strict thinking)" ;;
     *)        _tb_mech="$_tb_kind" ;;
   esac
   echo "[quality-test] thinking budget: ${THINKING_BUDGET} reasoning tokens via ${_tb_mech}"
@@ -1086,42 +1159,238 @@ if [[ "${BENCHLOCAL_HERMES_RESOLVE_LOCALHOST:-}" == "1" && "$NO_SANDBOX" != "1" 
     # Prefer a direct probe from a throwaway container — that is exactly the path
     # the sandbox will take. Any small image with a fetcher works; try what is
     # already local before pulling anything.
+    # ANY HTTP answer means the path works: a 401 from an engine that wants a key
+    # (Strata 0.2+ answers nothing keyless but /health) proves it as well as a 200.
+    # Only no answer at all is a failure. Counting the 401 as "unreachable" blamed a
+    # firewall and aborted every --full run against a keyed Strata. curl without -f
+    # exits 0 on any status; busybox wget (alpine's too) exits 1 either way, so its
+    # "server returned error: HTTP/…" line is the answer that counts.
     for _img in curlimages/curl:latest alpine:latest busybox:latest; do
       docker image inspect "$_img" >/dev/null 2>&1 || continue
       case "$_img" in
-        curlimages/curl:*) _q_cmd=(curl -sf -m 10 "http://host.docker.internal:${_q_port}/v1/models") ;;
+        curlimages/curl:*) _q_cmd=(curl -s -o /dev/null -m 10 "http://host.docker.internal:${_q_port}/v1/models") ;;
         alpine:*)          _q_cmd=(sh -c "wget -q -T 10 -O /dev/null http://host.docker.internal:${_q_port}/v1/models") ;;
         *)                 _q_cmd=(wget -q -T 10 -O /dev/null "http://host.docker.internal:${_q_port}/v1/models") ;;
       esac
-      if docker run --rm --add-host=host.docker.internal:host-gateway "$_img" "${_q_cmd[@]}" >/dev/null 2>&1; then
+      if _q_out="$(docker run --rm --add-host=host.docker.internal:host-gateway "$_img" "${_q_cmd[@]}" 2>&1)" \
+         || [[ "$_q_out" == *"server returned error: HTTP/"* ]]; then
         _q_reach=ok
       else
         _q_reach=fail
       fi
       break
     done
-    # No suitable image cached → fall back to a host-side bind check, which catches
-    # the exact failure mode (listening on loopback only) without pulling anything.
-    if [[ -z "$_q_reach" ]] && command -v ss >/dev/null 2>&1; then
-      if ss -ltn 2>/dev/null | command grep -qE "LISTEN.*(0\.0\.0\.0|\*|\[::\]):${_q_port}\b"; then
-        _q_reach=ok
-      elif ss -ltn 2>/dev/null | command grep -qE "LISTEN.*(127\.0\.0\.1|\[::1\]):${_q_port}\b"; then
-        _q_reach=fail
-      fi
+    # What the port actually listens on decides WHY a probe failed, and the fix (#1578).
+    # Also the fallback when no probe image is cached: it catches the common failure
+    # (listening on loopback only) without pulling anything.
+    _q_gw="$(docker_bridge_gateway)"
+    _q_scope="$(listen_scope "$_q_port" "$_q_gw")"
+    if [[ -z "$_q_reach" ]]; then
+      case "$_q_scope" in
+        wildcard|bridge)   _q_reach=ok ;;
+        loopback|specific) _q_reach=fail ;;
+      esac
     fi
     if [[ "$_q_reach" == "fail" ]]; then
+      _q_addrs="$(listen_addrs "$_q_port" | paste -sd ' ' -)"
+      _q_gwtxt="${_q_gw:-the Docker bridge address}"
       echo "[quality-test] ✗ endpoint is NOT reachable from a container — hermesagent-20 would return 20 silent server_errors" >&2
       echo "               (and those 20 would be counted as MODEL failures in the TOTAL)" >&2
-      echo "               The server on port ${_q_port} appears bound to loopback only." >&2
-      echo "               Fix: bind it to 0.0.0.0 — the shipped composes already do" >&2
-      echo "                    (\${BIND_HOST:-0.0.0.0}); a hand-rolled 'llama-server --host 127.0.0.1' does not." >&2
-      echo "               Bypass (scores will be wrong): --no-sandbox, or unset BENCHLOCAL_HERMES_RESOLVE_LOCALHOST." >&2
+      echo "               The sandbox reaches the host through host.docker.internal = ${_q_gwtxt} (the Docker bridge)." >&2
+      case "$_q_scope" in
+        loopback)
+          echo "               Port ${_q_port} listens on loopback only (${_q_addrs}), which the bridge cannot reach. Fix one of:" >&2
+          echo "                 · a club compose publishes on \${BIND_HOST:-0.0.0.0}: if you set BIND_HOST=127.0.0.1, set it back to 0.0.0.0" >&2
+          echo "                 · your own container: publish -p ${_q_port}:<port>, not -p 127.0.0.1:${_q_port}:<port>" >&2
+          echo "                 · your own server: --host 0.0.0.0 — 'llama-server --host 127.0.0.1' is the classic case" >&2
+          echo "               To keep it off the LAN instead, bind / publish / set BIND_HOST to ${_q_gwtxt} AND run against" >&2
+          echo "               URL=http://${_q_gwtxt}:${_q_port} — the host's loopback stops answering once it listens only there." >&2
+          ;;
+        specific)
+          _q_first="$(listen_addrs "$_q_port" | command grep -vE '^(127\.|\[::1\])' | head -1)"
+          echo "               Port ${_q_port} listens only on ${_q_addrs}: not loopback and not the bridge, so the rewritten URL misses it." >&2
+          echo "               Fix: run against that address — URL=http://${_q_first}:${_q_port} (a non-loopback URL is used as-is) —" >&2
+          echo "                    or also bind the server to ${_q_gwtxt} or 0.0.0.0." >&2
+          ;;
+        wildcard|bridge)
+          echo "               Port ${_q_port} listens on ${_q_addrs}, so the bind is NOT the problem: traffic from the Docker bridge to" >&2
+          echo "               the host is being dropped — usually a host firewall. With ufw: sudo ufw allow in on docker0 to any port ${_q_port} proto tcp" >&2
+          ;;
+        *)
+          echo "               Could not tell what port ${_q_port} listens on (${_q_scope}). The usual cause is a server bound to 127.0.0.1" >&2
+          echo "               only: bind or publish it on 0.0.0.0 (club composes publish on \${BIND_HOST:-0.0.0.0})." >&2
+          ;;
+      esac
+      # Note: unsetting the variable is NOT a bypass — this wrapper sets it to 1 whenever it is empty.
+      echo "               Bypass (scores will be wrong): --no-sandboxed, or BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=0." >&2
       exit 2
     elif [[ "$_q_reach" == "ok" ]]; then
       echo "[quality-test] endpoint reachable from a container — hermes sandbox can reach the model ✓" >&2
     else
       echo "[quality-test] ⚠  could not verify container reachability (no cached probe image, no ss)." >&2
       echo "               If hermesagent-20 returns 20 server_errors, this is the first thing to check (#960)." >&2
+    fi
+  fi
+fi
+
+# ---- server-side reasoning budget: read it back, size the client cap --------
+# A club vLLM / SGLang compose wired for it can cap reasoning SERVER-side with a
+# budget chosen by the request's effort (scripts/lib/effort_budget.py); its
+# entrypoint prints one `[effort-budget] v1 …` line at boot. A client cap at or
+# below that budget cuts off the answer that follows the server's forced close,
+# and the run then measures the cap — so on a thinking leg the DEFAULT thinking cap grows to
+# budget + THINKING_BUDGET_HEADROOM when that is larger. The budget is also
+# stamped on the Quality: line and recorded by benchlocal (--server-thinking-budget,
+# when the installed benchlocal-cli has it).
+#   Not read on --resume (benchlocal restores the original run's own record) or on
+#   a --no-thinking leg (no reasoning, nothing to bound). Never overrides a choice:
+#   --thinking-budget N (sent per request — the request's budget wins on the
+#   server, so the server's is not the one in effect), an explicit
+#   --thinking-max-tokens / THINKING_MAX_TOKENS, or --pack-budgets.
+# Engine-neutral by design: the readback line is the same on every engine, and
+# effort_budget.py owns its parsing (the LAST line wins: `docker logs` spans restarts).
+# llama.cpp prints no such line; its budget is the --reasoning-budget it boots with
+# (one value for every effort), read from `docker inspect` below.
+SERVER_THINKING_BUDGET=""          # N | off | empty = unknown / not in effect
+SERVER_THINKING_EFFORT=""          # the effort that budget was read for
+THINKING_MAX_TOKENS_FROM_SERVER="" # "server-budget+H" when the cap was raised from it
+if [[ -z "$RESUME" && "$NO_THINKING" != "1" && -n "${CONTAINER:-}" && "${CONTAINER}" != "none" ]] \
+   && command -v docker >/dev/null 2>&1 && docker inspect "$CONTAINER" >/dev/null 2>&1; then
+  _sb_effort="$(printf '%s' "$REASONING_EFFORT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ "$_sb_effort" == "none" ]]; then
+    echo "[quality-test] server budget: not applied — REASONING_EFFORT=none runs with thinking off"
+  else
+    _sb_lines="$(docker logs "$CONTAINER" 2>&1 | command grep -F '[effort-budget]' || true)"
+    _sb_args=(readback-budget --line -)
+    if [[ -n "$_sb_effort" ]]; then _sb_args+=(--effort "$_sb_effort"); fi
+    _sb_rc=0
+    _sb_out="$(printf '%s\n' "$_sb_lines" | python3 "${ROOT_DIR}/scripts/lib/effort_budget.py" "${_sb_args[@]}" 2>&1)" || _sb_rc=$?
+    # llama.cpp prints no [effort-budget] line (rc 2): its budget is the --reasoning-budget
+    # the server booted with, ONE value for every effort. Read it the way --thinking-budget
+    # verifies it — `docker inspect`, with ${REASONING_BUDGET:-N} resolved like the shell —
+    # so a raw `docker run`, an override and a compose default all read alike. -1 or no
+    # flag means unrestricted (`off`). A request's own reasoning_budget_tokens would win
+    # over it on current builds, but the harness sends none unless --thinking-budget.
+    _sb_llamacpp=""
+    if [[ "$_sb_rc" == "2" ]]; then
+      if ! declare -F _thinking_budget_container_facts >/dev/null; then
+        # shellcheck source=lib/thinking-budget.sh
+        source "${ROOT_DIR}/scripts/lib/thinking-budget.sh"
+      fi
+      if [[ "$(thinking_budget_engine_kind)" == "llamacpp" ]]; then
+        _sb_llamacpp="$(docker inspect "$CONTAINER" 2>/dev/null | _thinking_budget_container_facts llamacpp || true)"
+        case "$_sb_llamacpp" in
+          "BUDGET none"|"BUDGET -1") _sb_rc=0; _sb_out="off" ;;
+          BUDGET\ [0-9]*)          _sb_rc=0; _sb_out="${_sb_llamacpp#BUDGET }" ;;
+        esac
+      fi
+    fi
+    if [[ "$_sb_rc" == "0" && "$_sb_out" =~ ^[0-9]+$ ]]; then
+      SERVER_THINKING_BUDGET="$_sb_out"
+      SERVER_THINKING_EFFORT="$_sb_effort"
+      if [[ -n "$_sb_llamacpp" ]]; then
+        SERVER_THINKING_EFFORT=""   # llama.cpp's budget does not depend on the effort
+      elif [[ -z "$SERVER_THINKING_EFFORT" ]]; then
+        # No effort sent: the server's default effort applies — name it from the same line.
+        SERVER_THINKING_EFFORT="$(printf '%s\n' "$_sb_lines" | python3 -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("effort_budget", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+info = m.parse_readback(sys.stdin.read()) or {}
+print(info.get("default_effort") or "")' "${ROOT_DIR}/scripts/lib/effort_budget.py" 2>/dev/null || true)"
+      fi
+      _sb_eff_note=""
+      if [[ -n "$_sb_llamacpp" ]]; then
+        _sb_what="server budget ${SERVER_THINKING_BUDGET} reasoning tokens (llama.cpp --reasoning-budget, the same for every effort), read from ${CONTAINER}'s boot command"
+      else
+        if [[ -n "$_sb_effort" ]]; then
+          _sb_eff_note=" (effort ${_sb_effort})"
+        elif [[ -n "$SERVER_THINKING_EFFORT" ]]; then
+          _sb_eff_note=" (the server's default effort, ${SERVER_THINKING_EFFORT})"
+        fi
+        _sb_what="server budget ${SERVER_THINKING_BUDGET} reasoning tokens${_sb_eff_note}, read from ${CONTAINER}'s boot log"
+      fi
+      if [[ -n "$THINKING_BUDGET" && -n "$_sb_llamacpp" ]]; then
+        # --thinking-budget on llama.cpp was verified above to EQUAL this boot value.
+        echo "[quality-test] ${_sb_what} — the --thinking-budget ${THINKING_BUDGET} this run verified; cap from --thinking-budget"
+        SERVER_THINKING_BUDGET=""; SERVER_THINKING_EFFORT=""
+      elif [[ -n "$THINKING_BUDGET" ]]; then
+        echo "[quality-test] ${_sb_what} — --thinking-budget ${THINKING_BUDGET} is sent per request and wins over it; cap from --thinking-budget"
+        SERVER_THINKING_BUDGET=""; SERVER_THINKING_EFFORT=""
+      elif [[ "$THINKING_MAX_TOKENS_EXPLICIT" == "1" ]]; then
+        echo "[quality-test] ${_sb_what} — your thinking cap ${THINKING_MAX_TOKENS} is kept"
+        if [[ "$THINKING_MAX_TOKENS" -le "$SERVER_THINKING_BUDGET" ]]; then
+          echo "[quality-test] WARN: thinking cap ${THINKING_MAX_TOKENS} is not above the server budget ${SERVER_THINKING_BUDGET}: an answer after the server's forced close has no room (token_limit, not a wrong answer)" >&2
+        fi
+      elif [[ "$PACK_BUDGETS" == "1" ]]; then
+        echo "[quality-test] ${_sb_what} — --pack-budgets keeps benchlocal's own caps (not raised)"
+      else
+        _sb_headroom="${THINKING_BUDGET_HEADROOM:-4096}"
+        if ! [[ "$_sb_headroom" =~ ^[1-9][0-9]*$ ]]; then
+          echo "✗ THINKING_BUDGET_HEADROOM must be a positive integer (answer tokens after the reasoning budget), got '${_sb_headroom}'" >&2
+          exit 2
+        fi
+        _sb_cap=$(( SERVER_THINKING_BUDGET + _sb_headroom ))
+        if [[ "$_sb_cap" -gt "$DEFAULT_THINKING_MAX_TOKENS" ]]; then
+          THINKING_MAX_TOKENS="$_sb_cap"
+          THINKING_MAX_TOKENS_FROM_SERVER="server-budget+${_sb_headroom}"
+          echo "[quality-test] ${_sb_what} — thinking cap raised to ${THINKING_MAX_TOKENS} (= ${SERVER_THINKING_BUDGET} + ${_sb_headroom} answer headroom; the default ${DEFAULT_THINKING_MAX_TOKENS} would cut the answer off)"
+        else
+          echo "[quality-test] ${_sb_what} — the default thinking cap ${DEFAULT_THINKING_MAX_TOKENS} already leaves ≥ ${_sb_headroom} tokens for the answer"
+        fi
+      fi
+    elif [[ "$_sb_rc" == "0" && "$_sb_out" == "off" ]]; then
+      SERVER_THINKING_BUDGET="off"
+      if [[ -n "$_sb_llamacpp" ]]; then
+        echo "[quality-test] server budget: off (${CONTAINER} boots llama.cpp with --reasoning-budget -1 or none: unrestricted) — thinking cap unchanged"
+      else
+        echo "[quality-test] server budget: off (${CONTAINER} booted with THINKING_BUDGETS=off) — thinking cap unchanged"
+      fi
+    elif [[ -n "$_sb_llamacpp" ]]; then
+      echo "[quality-test] server budget: unknown (llama.cpp --reasoning-budget ${_sb_llamacpp#BUDGET } in ${CONTAINER}'s boot command) — thinking cap unchanged"
+    elif [[ "$_sb_rc" == "0" || "$_sb_rc" == "2" ]]; then
+      echo "[quality-test] server budget: unknown (no [effort-budget] v1 line in ${CONTAINER}'s boot log) — thinking cap unchanged"
+    else
+      echo "[quality-test] WARN: could not read the server budget from ${CONTAINER}'s boot log — thinking cap unchanged:" >&2
+      printf '%s\n' "$_sb_out" | sed 's/^/[quality-test]   /' >&2
+    fi
+  fi
+fi
+
+# ---- budget defaults (docs/RUN_EVALS.md) -------------------------------------
+# benchlocal-cli's per-pack budgets (~1024 completion tokens, 300s per sandbox
+# model turn, 300s per hermes episode) cut long answers off into token_limit and
+# timeout rows that read as wrong answers. Every published recipe passed the
+# values below by hand, and a run that forgot them measured the budget rather
+# than the model, so they are the defaults here. Each fills only what nothing
+# set: a flag or env var wins, --pack-budgets keeps benchlocal's own, and
+# --resume keeps the saved run's.
+# --timeout-per-case is deliberately NOT defaulted (see TIMEOUT_PER_CASE_SET
+# above): left unset, benchlocal scales each scenario's clock with the token
+# budget and the rig's measured speed (benchlocal-cli #103), so 4096 tokens get
+# a longer clock on their own. A fixed value switches that scaling off, cuts the
+# thinking arm's clock, and lowers aider-polyglot-30's 1800s.
+BUDGETS_NOTE=""
+if [[ -z "$RESUME" ]]; then
+  if [[ "$PACK_BUDGETS" == "1" ]]; then
+    BUDGETS_NOTE="benchlocal per-pack (--pack-budgets)"
+  else
+    _bd_default=()
+    if [[ -z "$MAX_TOKENS" ]]; then MAX_TOKENS=4096; _bd_default+=(max-tokens); fi
+    # Explicit even though 16384 is benchlocal's own thinking default: once
+    # --max-tokens is set, benchlocal gives thinking packs THAT value instead.
+    if [[ -z "$THINKING_MAX_TOKENS" ]]; then THINKING_MAX_TOKENS=$DEFAULT_THINKING_MAX_TOKENS; _bd_default+=(thinking-max-tokens); fi
+    if [[ -n "$THINKING_MAX_TOKENS_FROM_SERVER" ]]; then _bd_default+=("thinking-max-tokens=${THINKING_MAX_TOKENS_FROM_SERVER}"); fi
+    if [[ -z "${BENCHLOCAL_MODEL_TURN_TIMEOUT:-}" ]]; then
+      export BENCHLOCAL_MODEL_TURN_TIMEOUT=900; _bd_default+=(model-turn)
+    fi
+    if [[ -z "${BENCHLOCAL_HERMES_SUBPROCESS_TIMEOUT_S:-}" ]]; then
+      export BENCHLOCAL_HERMES_SUBPROCESS_TIMEOUT_S=600; _bd_default+=(hermes-episode)
+    fi
+    BUDGETS_NOTE="max ${MAX_TOKENS} · thinking ${THINKING_MAX_TOKENS} · model turn ${BENCHLOCAL_MODEL_TURN_TIMEOUT}s · hermes episode ${BENCHLOCAL_HERMES_SUBPROCESS_TIMEOUT_S}s"
+    if [[ ${#_bd_default[@]} -gt 0 ]]; then
+      BUDGETS_NOTE+=" (wrapper default: ${_bd_default[*]})"
     fi
   fi
 fi
@@ -1215,9 +1484,36 @@ if [[ -n "$SANDBOX_LOG_DIR" ]]; then
   CLI_ARGS+=(--sandbox-log-dir "$SANDBOX_LOG_DIR")
   echo "[quality-test] sandbox logs → ${SANDBOX_LOG_DIR}/sandbox-<pack>.log"
 fi
-if [[ "$SAMPLING_FROM_SERVER" == "1" ]]; then
+# Server sampling by default — but not over choices that already fix the sampler:
+#   --resume       benchlocal restores the original run's sampling itself;
+#   --retry-failed restores its baseline's sampling (passing ours would override it);
+#   --temperature / --top-p / --top-k / --min-p / --repeat-penalty after `--` are an
+#                  explicit sampler, which benchlocal refuses alongside server sampling;
+#   --exit-on-regression is a regression gate, which benchlocal refuses on server sampling
+#                  (sampled runs are not deterministic) — it gets the packs' fixed sampler.
+if [[ "$SAMPLING_EXPLICIT" == "0" && "$SAMPLING_FROM_SERVER" == "1" ]]; then
+  for _sa in "${PASSTHROUGH[@]+"${PASSTHROUGH[@]}"}"; do
+    case "$_sa" in
+      --temperature|--temperature=*|--top-p|--top-p=*|--top-k|--top-k=*|--min-p|--min-p=*|--repeat-penalty|--repeat-penalty=*)
+        SAMPLING_FROM_SERVER=0
+        echo "[quality-test] sampling: explicit sampler flags after -- (${_sa%%=*}) — the server's sampler is not used" ;;
+      --retry-failed|--retry-failed=*)
+        SAMPLING_FROM_SERVER=0
+        echo "[quality-test] sampling: --retry-failed re-runs under its baseline's sampling" ;;
+      --exit-on-regression)
+        SAMPLING_FROM_SERVER=0
+        echo "[quality-test] sampling: --exit-on-regression gates on the reproducible baseline — each pack's own fixed sampler (benchlocal refuses the gate on server sampling)" ;;
+    esac
+    [[ "$SAMPLING_FROM_SERVER" == "0" ]] && break
+  done
+fi
+if [[ -n "$RESUME" ]]; then
+  echo "[quality-test] sampling: restored from the resumed run"
+elif [[ "$SAMPLING_FROM_SERVER" == "1" ]]; then
   CLI_ARGS+=(--sampling-from-server)
-  echo "[quality-test] sampling: inherited from server (non-canonical)"
+  echo "[quality-test] sampling: the server's (the compose's model-card sampler — the default)"
+else
+  echo "[quality-test] sampling: each pack's own fixed sampler (reproducible baseline, --pack-sampling)"
 fi
 # ---- #1396: record the sampling in effect and the rig with the results --------
 # vLLM and SGLang expose no sampling-defaults endpoint and nothing recorded the
@@ -1230,14 +1526,49 @@ fi
 # appended later and wins per key.
 if [[ -z "$RESUME" && -n "${CONTAINER:-}" && "${CONTAINER}" != "none" ]] \
    && command -v docker >/dev/null 2>&1 && docker inspect "$CONTAINER" >/dev/null 2>&1; then
-  if benchlocal-cli run --help 2>/dev/null | command grep -q -- "--run-meta"; then
+  if { _bl_help="$(benchlocal-cli run --help 2>/dev/null)" \
+       && command grep -q -- "--run-meta" <<<"$_bl_help"; }; then
     # shellcheck source=lib/engine-kind.sh
     source "${ROOT_DIR}/scripts/lib/engine-kind.sh"
     _rc_kind="$(engine_kind_from_container "$CONTAINER")"
     if [[ "$_rc_kind" == "unknown" ]]; then
       _rc_kind="$(engine_kind_from_image "$(docker inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || true)")"
     fi
-    _rc_flags=(--engine "$_rc_kind" --container "$CONTAINER" --emit-args)
+    if [[ "$_rc_kind" == "unknown" ]]; then
+      # #2084: the container name and the image ref both said nothing (a run by bare
+      # image ID, or an untagged image under a name with no engine prefix — a
+      # repository-and-digest reference never reaches here, Config.Image keeps the
+      # repository). The endpoint itself declares its engine in /v1/models' owned_by,
+      # the same last resort health.sh, verify-stress.sh and capture.sh use. Same
+      # bearer discipline as the reachability probe above: header from a process
+      # substitution, `command curl` to skip engine-auth's wrapper.
+      if [[ -n "$API_KEY" ]]; then
+        _rc_models="$(command curl -s -m 8 -H @<(printf 'Authorization: Bearer %s\n' "$API_KEY") "${URL}/v1/models" 2>/dev/null || true)"
+      else
+        _rc_models="$(command curl -s -m 8 "${URL}/v1/models" 2>/dev/null || true)"
+      fi
+      _rc_owned="$(printf '%s' "$_rc_models" | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('data') or [{}])[0].get('owned_by',''))" 2>/dev/null || true)"
+      if [[ -n "$_rc_owned" ]]; then
+        _rc_kind="$(engine_kind_from_owned_by "$_rc_owned")"
+      fi
+      if [[ "$_rc_kind" == "unknown" ]]; then
+        # No more silence: today a log reads as "looked and found nothing" when
+        # nothing was looked for. Say the resolver gave up, so no sampler row is claimed.
+        echo "[run-context] no engine recognised (container name, image ref and /v1/models owned_by all said nothing) — no sampler row is claimed" >&2
+      fi
+    fi
+    # #2030: QEngine (1.3.5.3+) prints ONE sampling row per reasoning mode, so the
+    # row recorded has to be the one THIS leg ran under. --both-modes re-execs the
+    # wrapper per leg with --no-thinking / --enable-thinking, so each leg resolves
+    # its own gate here; with neither flag the run mixes packs and the gate is
+    # unknown (run_context.py then claims no row rather than the wrong one).
+    _rc_thinking="unknown"
+    if [[ "$ENABLE_THINKING" == "1" ]]; then
+      _rc_thinking="on"
+    elif [[ "$NO_THINKING" == "1" ]]; then
+      _rc_thinking="off"
+    fi
+    _rc_flags=(--engine "$_rc_kind" --container "$CONTAINER" --emit-args --thinking "$_rc_thinking")
     [[ "$SAMPLING_FROM_SERVER" == "1" ]] || _rc_flags+=(--no-server-defaults)
     _rc_err="$(mktemp)"
     _rc_args=()
@@ -1258,7 +1589,10 @@ if [[ -z "$RESUME" && -n "${CONTAINER:-}" && "${CONTAINER}" != "none" ]] \
       if [[ "$SAMPLING_FROM_SERVER" == "1" ]]; then
         if [[ "$_rc_has_defaults" == "1" ]]; then
           echo "[quality-test] sampling: server defaults resolved from the ${_rc_kind} boot log (recorded with the results)"
-        elif [[ "$_rc_kind" != "llamacpp" ]]; then
+        elif [[ "$_rc_kind" != "llamacpp" && "$_rc_kind" != "unknown" ]]; then
+          # Not for an unknown engine: nothing read its boot log, and the [run-context] note above
+          # has already said no engine was recognised. "Could not resolve … from the boot log" there
+          # read as "looked and found nothing" when nothing was looked for (#2084).
           echo "[quality-test] sampling: could not resolve the server's defaults from the boot log — the report will say 'not exposed'" >&2
         fi
       fi
@@ -1297,14 +1631,26 @@ fi
 #
 # ⚠️ The capability check below is the guard that matters: a benchlocal-cli older
 # than #131 fails SILENTLY on such a model — no error, just a null A/B.
-if ! benchlocal-cli run --help 2>/dev/null | command grep -q -- "--reasoning-effort"; then
+if ! { _bl_help="$(benchlocal-cli run --help 2>/dev/null)" \
+       && command grep -q -- "--reasoning-effort" <<<"$_bl_help"; }; then
   echo "[quality-test] WARN: this benchlocal-cli predates the model-specific thinking fix (#131)." >&2
   echo "[quality-test]   On a model that does not use chat_template_kwargs.enable_thinking (e.g. an" >&2
   echo "[quality-test]   effort-dial model), --no-thinking and --enable-thinking are BOTH ignored and" >&2
   echo "[quality-test]   the two arms are the same reasoning-on run — a silently invalid A/B." >&2
   echo "[quality-test]   Upgrade: pip install --upgrade git+https://github.com/noonghunna/benchlocal-cli.git" >&2
 fi
-if [[ -n "$REASONING_EFFORT" ]]; then
+# Never on a thinking-off leg (#1966). An explicit --reasoning-effort makes
+# benchlocal-cli use the effort control without reading the template, so its
+# thinking-off requests carry `reasoning_effort: "none"` and no
+# `enable_thinking: false`. Templates read that `none` differently: QEngine's
+# rendered it as medium, with thinking on, before 1.3.5.5; ExLlamaV3's and
+# Swift-1.5's reject it. Left out, benchlocal picks the off switch from the
+# template itself (GET /props, where the server has it). This covers
+# --both-modes and rebench-full.sh's thinking-off step too, since both run this
+# with --no-thinking while REASONING_EFFORT is still in the environment.
+if [[ -n "$REASONING_EFFORT" && "$NO_THINKING" == "1" ]]; then
+  echo "[quality-test] reasoning effort: not sent on a --no-thinking leg (REASONING_EFFORT=$REASONING_EFFORT ignored), so benchlocal-cli picks the off switch from the model's template"
+elif [[ -n "$REASONING_EFFORT" ]]; then
   CLI_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
   echo "[quality-test] reasoning effort: $REASONING_EFFORT (forwarded to benchlocal-cli)"
 fi
@@ -1312,13 +1658,40 @@ if [[ -n "$THINKING_MAX_TOKENS" ]]; then
   CLI_ARGS+=(--thinking-max-tokens "$THINKING_MAX_TOKENS")
   echo "[quality-test] thinking max tokens: $THINKING_MAX_TOKENS (applies to thinking-enabled packs)"
 fi
+# The server budget rides with the results so two runs under different budgets are
+# not compared blind. Informational to benchlocal (never sent to the model), and
+# never on --resume: benchlocal restores the original run's value itself and
+# refuses a different one. SERVER_THINKING_BUDGET is only ever a number on a
+# fresh thinking-capable leg (see the readback above).
+if [[ "$SERVER_THINKING_BUDGET" =~ ^[0-9]+$ && -z "$RESUME" ]]; then
+  if { _bl_help="$(benchlocal-cli run --help 2>/dev/null)" \
+       && command grep -q -- "--server-thinking-budget" <<<"$_bl_help"; }; then
+    CLI_ARGS+=(--server-thinking-budget "$SERVER_THINKING_BUDGET")
+    echo "[quality-test] server thinking budget: $SERVER_THINKING_BUDGET (recorded with the results)"
+  else
+    echo "[quality-test] NOTE: this benchlocal-cli predates --server-thinking-budget — the budget is stamped on the Quality: line only"
+  fi
+fi
 if [[ -n "$MAX_TOKENS" ]]; then
   CLI_ARGS+=(--max-tokens "$MAX_TOKENS")
   echo "[quality-test] max tokens: $MAX_TOKENS (overrides the per-pack completion budget for both arms)"
 fi
+if [[ -n "$BUDGETS_NOTE" ]]; then
+  echo "[quality-test] budgets: ${BUDGETS_NOTE}"
+  # Recorded with the results: the JSON keeps no budget of its own, so a
+  # ~1024-token run and a 4096-token run would otherwise read the same later.
+  # A user's own `-- --run-meta budgets=…` comes later and wins.
+  if { _bl_help="$(benchlocal-cli run --help 2>/dev/null)" \
+       && command grep -q -- "--run-meta" <<<"$_bl_help"; }; then
+    CLI_ARGS+=(--run-meta "budgets=${BUDGETS_NOTE}")
+  fi
+fi
 if [[ -n "$API_KEY" ]]; then
-  CLI_ARGS+=(--api-key "$API_KEY")
-  echo "[quality-test] api-key: set (cloud/proxy endpoint auth)"
+  # In benchlocal-cli's environment, not its argv: the key may be the serving engine's own (a keyed
+  # Strata, #1883), and argv is world-readable in /proc. benchlocal-cli has read BENCHLOCAL_API_KEY
+  # since it gained --api-key (benchlocal-cli #63).
+  export BENCHLOCAL_API_KEY="$API_KEY"
+  echo "[quality-test] api-key: set (sent to benchlocal-cli in its environment)"
 fi
 # #1023/#987 promoted first-class flags.
 if [[ "$RETRY_RUNAWAYS" == "1" ]]; then
@@ -1559,65 +1932,17 @@ if [[ -f "$JSON_OUT" ]]; then
   echo "Quality: line for compose schema field (paste into compose YAML header):"
   echo "=========================================================================="
 
-  python3 - "$JSON_OUT" "${PACK:-$MODE}" <<'PYEOF'
-import json, sys, datetime
-path, mode = sys.argv[1], sys.argv[2]
-with open(path) as f:
-    d = json.load(f)
-
-date = datetime.date.today().isoformat()
-mode_short = mode.lstrip("-")
-parts = []
-versions = []
-for p in d.get("packs", []):
-    if p.get("status") == "stubbed" and p.get("total", 0) == 0:
-        continue
-    pid = p["pack_id"]
-    pa = p["passed"]
-    pt = p["total"]
-    pct = round(100 * p["score"]) if pt else 0
-    parts.append(f"{pid} {pa}/{pt} ({pct}%)")
-    # #981: per-pack version provenance — the same responses score 4/15 or 9/15
-    # on dataextract depending only on pack version, so a Quality: line without
-    # versions is untraceable. Compact id per #983E (tc·if·so·de·rm·bf·hm·cli);
-    # unknown packs fall back to their full id. Old schema-v1 JSONs without a
-    # version field omit the stamp rather than inventing one.
-    ver = p.get("version")
-    if ver:
-        base = pid.split("-", 1)[0]
-        short = {"toolcall": "tc", "instructfollow": "if", "structoutput": "so",
-                 "dataextract": "de", "reasonmath": "rm", "bugfind": "bf",
-                 "hermesagent": "hm", "cli": "cli"}.get(base, base)
-        versions.append(f"{short}{ver}")
-
-# Provenance suffix (#983E): mode, thinking gate, sampling source, thinking
-# validity, pack versions, date. Each stamp appears only when the results JSON
-# actually carries it — a missing field stays missing instead of lying.
-suffix_parts = [f"--{mode_short}"]
-tm = d.get("thinking_mode")
-if tm == "force-on":
-    suffix_parts.append("thinking ON")
-elif tm == "force-off":
-    suffix_parts.append("thinking OFF")
-if d.get("sampling_source") == "server":
-    suffix_parts.append("sampling=server")
-# #1396: the topology the scores were measured on (run_meta, from run_context.py).
-tp = (d.get("run_meta") or {}).get("tp")
-if tp:
-    suffix_parts.append(f"tp={tp}")
-validity = d.get("thinking_validity") or {}
-if validity:
-    statuses = {o.get("status") for o in validity.values()}
-    suffix_parts.append("validity=valid" if statuses <= {"ok"} else "validity=CONTAMINATED")
-if versions:
-    suffix_parts.append("packs " + "·".join(versions))
-suffix_parts.append(date)
-suffix = f" ({', '.join(suffix_parts)})"
-if parts:
-    print("Quality:   " + " · ".join(parts) + suffix)
-else:
-    print("Quality:   (no scoreable packs ran)")
-PYEOF
+  # #1579: the emitter lives in scripts/lib/quality_line.py so its sampler stamp
+  # is testable from fixture JSONs. CLI_ARGS rides along for the two sampler
+  # flags benchlocal does not record in the results JSON.
+  # The server budget goes in as arguments for THIS run, never through the
+  # environment, so a stale export cannot stamp a budget the run never had.
+  _ql_opts=()
+  if [[ -n "$SERVER_THINKING_BUDGET" ]]; then
+    _ql_opts+=(--server-budget "$SERVER_THINKING_BUDGET")
+    if [[ -n "$SERVER_THINKING_EFFORT" ]]; then _ql_opts+=(--server-effort "$SERVER_THINKING_EFFORT"); fi
+  fi
+  python3 "${ROOT_DIR}/scripts/lib/quality_line.py" ${_ql_opts[@]+"${_ql_opts[@]}"} "$JSON_OUT" "${PACK:-$MODE}" "${CLI_ARGS[@]}"
 fi
 
 # ---- Results Card v2 pointer (#987/#981/#983E) --------------------------------

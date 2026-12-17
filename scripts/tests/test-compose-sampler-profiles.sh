@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-compose-sampler-profiles.sh — compose ↔ registry sampler drift gate
 # (#984/#1014 Layer 2 guard, same spirit as test-compose-status-drift.sh).
 #
@@ -45,6 +46,7 @@
 #       entrypoint grew no sampler-mode logic. Single-row models (qwen3.6
 #       family) must stay byte-identical in behavior.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -231,6 +233,14 @@ def argv_under(text, env):
             stub = dp / "vllm"
         stub.write_text('#!/bin/bash\nfor a in "$@"; do printf "ARG:%s\\n" "$a"; done\nexit 0\n')
         stub.chmod(0o755)
+        # nvidia-smi too, so an entrypoint that reads the host's cards renders the
+        # same everywhere: no card can be listed, which every such check treats as
+        # "skip". With the real one, vllm/qwen38-flash-next-dual's 64 GB card
+        # check refuses on a 24 GB host before reaching its sampler rows (and
+        # passes on a host with no GPU).
+        smi = dp / "nvidia-smi"
+        smi.write_text("#!/bin/bash\nexit 1\n")
+        smi.chmod(0o755)
         etc = dp / "etc" / "club3090"
         etc.mkdir(parents=True, exist_ok=True)
         (etc / "detect_nvlink.sh").write_text("_NVLINK_ENABLED=0\n")
@@ -239,6 +249,11 @@ def argv_under(text, env):
         for sub in set(re.findall(r"/etc/club3090/([\w.-]+)/install\.sh", body)):
             (etc / sub).mkdir(parents=True, exist_ok=True)
             (etc / sub / "install.sh").write_text("#!/bin/bash\nexit 0\n")
+        # The effort-budget module is RUN by the entrypoint (shell-env), not an
+        # installer — ship the real one, as the compose mounts it.
+        if "/etc/club3090/effort_budget.py" in body:
+            (etc / "effort_budget.py").write_text(pathlib.Path(
+                "scripts/lib/effort_budget.py").read_text(encoding="utf-8"), encoding="utf-8")
         # #1358: the fa2 envelope helper is sourced, not an installer — ship the
         # REAL one, so the entrypoint runs it exactly as the container would.
         if "/etc/club3090/fa2/envelope.sh" in body:
@@ -332,11 +347,19 @@ check(llama_with == {"llamacpp/qwen38-27b-single-iq4xs",
                      # row from the Qwen3.5-9B card, thinking row from MiMo's own
                      # generation_config.json), so it belongs in the coupled set
                      # rather than holding a third private copy in its entrypoint.
-                     "llamacpp/mimo9b-single-vision"},
+                     "llamacpp/mimo9b-single-vision",
+                     # 2026-12-04: Qwen4-35B-A3B's card publishes the same two rows
+                     # (thinking 1.0/0.95/20/0.0, instruct 0.7/0.80/20/1.5) and its
+                     # GGUF carries general.sampling.* = the THINKING row, so the
+                     # rows are registry policy here too — the compose ships thinking
+                     # as the default (`sampler_default_mode: thinking`). The slug is
+                     # 🧪 experimental (booted and measured 2026-12-04); the rows come
+                     # from the card, not a probe.
+                     "llamacpp/qwen4-35b-a3b-dual-udq4km"},
       f"the llama.cpp per-mode-sampler slugs carry sampler_profiles (got {sorted(llama_with)})")
-check(all(k.split("/", 1)[1].startswith(("qwen38-27b-", "thinkingcap38-27b-", "qwen38-flash-next-", "mimo9b-"))
+check(all(k.split("/", 1)[1].startswith(("qwen38-27b-", "thinkingcap38-27b-", "qwen38-flash-next-", "mimo9b-", "qwen4-35b-a3b-"))
           for k in with_profiles),
-      "only qwen3.8-27b (+ its ThinkingCap replicas) / qwen3.8-flash-next / mimo9b slugs carry sampler_profiles today")
+      "only qwen3.8-27b (+ its ThinkingCap replicas) / qwen3.8-flash-next / mimo9b / qwen4-35b-a3b slugs carry sampler_profiles today")
 
 for slug, entry in sorted(with_profiles.items()):
     profiles = entry["sampler_profiles"]

@@ -104,6 +104,37 @@ def _load_models() -> dict[str, dict[str, Any]]:
                 continue
             model_id = str(data.get("id") or path.stem)
             out[model_id] = data
+    # LOCAL extensions of core models (extends.d/<core-id>.yml, local_extensions.py):
+    # additive weights variants a local slug attaches with. Applied to the core
+    # entry so the variant gets its provider / size like any other. A broken or
+    # non-additive extension is SKIPPED with a warning here: this listing must
+    # never go down for a local file (compat.load_profiles raises on it instead).
+    # weights.py runs as a SCRIPT (setup.sh, preflight.sh, c3's `weights.py list`),
+    # where the package import fails but this file's own dir is sys.path[0].
+    try:
+        from scripts.lib.profiles import local_extensions as _ext
+    except ImportError:
+        try:
+            import local_extensions as _ext  # type: ignore[no-redef]
+        except ImportError:  # pragma: no cover
+            _ext = None
+    if _ext is not None:
+        core_ids = set()
+        try:
+            core_ids = {p.stem for p in (PROFILE_ROOT / "models").glob("*.yml")}
+        except OSError:
+            pass
+        for path in _ext.extension_paths(PROFILE_ROOT.parents[2]):
+            try:
+                with path.open("r", encoding="utf-8") as fh:
+                    data = yaml.safe_load(fh) or {}
+                target = data.get("extends") if isinstance(data, dict) else None
+                ext = _ext.validate(data, path, core_model_ids=core_ids,
+                                    core_weights=(out.get(target) or {}).get("weights"))
+            except (OSError, yaml.YAMLError, _ext.ExtensionError) as exc:
+                print(f"[weights] skipping local extension: {exc}", file=sys.stderr)
+                continue
+            out[ext["extends"]] = _ext.merge_model_dict(out[ext["extends"]], ext)
     return out
 
 
@@ -113,8 +144,9 @@ def _label(model: dict[str, Any], variant: str, meta: dict[str, Any]) -> str:
     return f"{display} {kind} ({variant})"
 
 
-def _recipe(model_id: str, variant: str) -> dict[str, str]:
-    models = _load_models()
+def _recipe(model_id: str, variant: str,
+            models: dict[str, dict[str, Any]] | None = None) -> dict[str, str]:
+    models = models if models is not None else _load_models()
     model = models.get(model_id)
     if not model:
         _die(f"unknown model: {model_id}")
@@ -179,7 +211,8 @@ def _resolve_key(key: str) -> tuple[str, str]:
     _die(f"unknown weight key: {key}")
 
 
-def _lookup_path(rel: str) -> tuple[str, str]:
+def _lookup_path(rel: str, model_hint: str | None = None,
+                 models: dict[str, dict[str, Any]] | None = None) -> tuple[str, str]:
     rel = rel.split(" (", 1)[0].strip()
     rel = rel.removeprefix("./").removeprefix("/")
     rel = rel.removeprefix("models/")
@@ -189,9 +222,25 @@ def _lookup_path(rel: str) -> tuple[str, str]:
         rel = rel[: -len("/config.json")]
     rel = rel.split(":", 1)[0]
 
-    models = _load_models()
-    matches: list[tuple[int, str, str]] = []
+    # Several entries can share one download dir (`local_subdir`): the three Maya quants
+    # under glm-5.3-flash-maya-gguf/, the unsloth UD-* quants of one model, a main
+    # artifact and the drafter shipped inside it. Matching on that dir alone tied them,
+    # and the tie went to the alphabetically LAST variant, so preflight told a Maya-L
+    # user to download Maya-S. Each entry also knows a more specific dir of its own —
+    # its `path` and the dir its `files` live in — and the longest of those that
+    # contains `rel` decides. An exact file match beats any dir.
+    #
+    # Two models can also declare the same dir: the DFlash2 drafter is a weights entry of
+    # both qwen3.8-27b and thinkingcap-qwen3.8-27b. That tie went to the alphabetically
+    # last model, so a Qwen3.8-27B slug's fetch ran ThinkingCap's setup, which then said
+    # "ThinkingCap downloaded" and suggested an SGLang ThinkingCap slug (#1742). The
+    # caller's model (`--model`, from the compose's models/<id>/ dir) now breaks it.
+    models = models if models is not None else _load_models()
+    matches: list[tuple[int, int, int, str, str]] = []
+    # Entries whose dir sits BELOW `rel`, for the parent-mount fallback further down.
+    below: list[tuple[int, int, str, str]] = []
     for model_id, model in models.items():
+        own = 1 if model_hint and model_id == model_hint else 0
         for variant, meta in (model.get("weights") or {}).items():
             subdir = str(meta.get("local_subdir") or meta.get("path") or "")
             if not subdir:
@@ -200,14 +249,65 @@ def _lookup_path(rel: str) -> tuple[str, str]:
             if isinstance(files, str):
                 files = [files]
             exact_files = {f"{subdir}/{name}" for name in files}
+            dirs = {subdir}
+            if meta.get("path"):
+                dirs.add(str(meta["path"]).strip("/"))
+            if exact_files:
+                files_dir = os.path.dirname(os.path.commonprefix(sorted(exact_files)) + "x") \
+                    if len(exact_files) == 1 else os.path.commonpath(sorted(exact_files))
+                if files_dir == subdir or files_dir.startswith(f"{subdir}/"):
+                    dirs.add(files_dir)
+            # On an equal match a model's own weights beat the companions (a drafter or a
+            # vision projector) that share their dir.
+            primary = 0 if meta.get("kind") in ("draft", "mmproj") else 1
             if rel in exact_files:
-                matches.append((len(rel) + 1000, model_id, variant))
-            elif rel == subdir or rel.startswith(f"{subdir}/"):
-                matches.append((len(subdir), model_id, variant))
-    if not matches:
-        _die(f"no recipe for path: {rel}")
-    _, model_id, variant = sorted(matches, reverse=True)[0]
-    return model_id, variant
+                matches.append((len(rel) + 1000, primary, own, model_id, variant))
+                continue
+            hit = [len(d) for d in dirs if rel == d or rel.startswith(f"{d}/")]
+            if hit:
+                matches.append((max(hit), primary, own, model_id, variant))
+            elif any(d.startswith(f"{rel}/") for d in dirs):
+                below.append((own, primary, model_id, variant))
+    if matches:
+        *_, model_id, variant = sorted(matches, reverse=True)[0]
+        return model_id, variant
+    # A compose can mount the dir ABOVE the weights: HyperQwen mounts
+    # qwen3.8-27b-hyperqwen/ because its prepare step writes a "-fast" copy next to
+    # Qwen3.8-27B-W4A16-AutoRound/ inside it. No entry is that dir, so preflight found
+    # no recipe and never offered the 19 GB base (#1742). Take the one entry below it,
+    # preferring the caller's model and then main weights over companions; if that
+    # still leaves several, say there is no recipe rather than guess one.
+    for want_own in (1, 0):
+        for want_primary in (1, 0):
+            pool = [b for b in below if b[0] >= want_own and b[1] >= want_primary]
+            if len(pool) == 1:
+                return pool[0][2], pool[0][3]
+    _die(f"no recipe for path: {rel}")
+
+
+def lookup_many(items: list[tuple[str, str | None]]) -> list[tuple[dict[str, str], dict[str, Any]] | None]:
+    """`lookup` for many mounted paths in one process: [(rel, model_hint)] →
+    [(recipe, raw weights entry) | None], in order.
+
+    The same `_lookup_path` + `_recipe` as the CLI, over ONE load of the profiles
+    (each CLI call re-reads every model YAML). scripts/weights.sh (#1814) maps
+    every slug's mounts to folders through this, so a removal and a launch's
+    preflight agree on which recipe a path belongs to. ``None`` = no recipe.
+    """
+    _require_yaml()
+    models = _load_models()
+    out: list[tuple[dict[str, str], dict[str, Any]] | None] = []
+    for rel, hint in items:
+        try:
+            model_id, variant = _lookup_path(rel, hint, models)
+            recipe = _recipe(model_id, variant, models)
+        except SystemExit:
+            out.append(None)
+            continue
+        meta = (models.get(recipe["WEIGHT_MODEL"]) or {}).get("weights", {}).get(
+            recipe["WEIGHT_VARIANT"]) or {}
+        out.append((recipe, meta if isinstance(meta, dict) else {}))
+    return out
 
 
 def _print_env(recipe: dict[str, str]) -> None:
@@ -223,6 +323,9 @@ def main(argv: list[str] | None = None) -> int:
     p_entry.add_argument("variant", nargs="?")
     p_lookup = sub.add_parser("lookup")
     p_lookup.add_argument("path")
+    # The model whose compose mounts the path; breaks a tie between models that share
+    # a dir. An id that isn't a model just matches nothing.
+    p_lookup.add_argument("--model", default=None)
     # `list --json` — batch static weights metadata for every (model, variant)
     # with a local_subdir, for the TUI's download-state join (it stats the dirs
     # itself against its configured model dir).  Pure profile read, no FS check.
@@ -303,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             model_id, variant = _resolve_key(args.key)
     else:
-        model_id, variant = _lookup_path(args.path)
+        model_id, variant = _lookup_path(args.path, args.model)
 
     _print_env(_recipe(model_id, variant))
     return 0

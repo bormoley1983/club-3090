@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # M4 round-trip guard — the typed ModelSpec is the CANONICAL write-path input.
 #
 # Proven by unit tests below (no repo writes):
@@ -8,6 +9,7 @@
 #   3. ModelSpec.to_dict/from_dict is lossless for the Fact set (the artifact
 #      carries provenance even though registry.yaml stores plain kwargs).
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"

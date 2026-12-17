@@ -170,9 +170,10 @@ class FitVerdict:
     #   fits-clean | fits-constrained | wont-fit | incompatible-hw | unknown
     # plus the cockpit-internal "skip" (ik/llama kvcalc_key=SKIP — no vLLM fit).
     # "incompatible-hw" = the registry's required_sm exceeds the local card's
-    # compute capability (e.g. NVFP4 on Ampere) — VRAM is irrelevant, the
-    # kernels don't exist here. Drives the catalog default-hide + the
-    # download/serve hardware warning.
+    # compute capability (e.g. NVFP4 on Ampere), or the card's SM is missing
+    # from the registry's supported_sm list (e.g. an sm_80-only slug on a
+    # 3090) — VRAM is irrelevant, the kernels don't run here. Drives the
+    # catalog default-hide + the download/serve hardware warning.
     verdict: str = "unknown"          # fits-clean | fits-constrained | wont-fit | incompatible-hw | unknown | skip
     vram_est_gb: Optional[float] = None
     band_gb: Optional[float] = None
@@ -182,6 +183,9 @@ class FitVerdict:
     # Populated only for verdict == "incompatible-hw".
     required_sm: Optional[float] = None
     card_sm: Optional[float] = None
+    # The exact SMs a slug supports, when that (not required_sm) is what ruled
+    # this card out.
+    supported_sm: Optional[list[float]] = None
     # Populated when the card sits in a registry fallback band
     # (fallback_sm <= card_sm < required_sm): the slug RUNS here via a
     # weight-only fallback kernel (e.g. NVFP4 -> Marlin W4A16 on Ampere,
@@ -208,6 +212,15 @@ class FitVerdict:
             "unknown": "·",
         }.get(self.verdict, "·")
 
+    def hw_requirement(self) -> str:
+        """What an incompatible-hw slug needs, as a verb phrase for the
+        download/serve warnings: "runs only on sm 8.0" for a supported_sm list,
+        else "requires sm ≥ 9 (Hopper/Blackwell class)" for the required_sm floor."""
+        if self.supported_sm:
+            return "runs only on sm " + " / ".join(f"{x:.1f}" for x in self.supported_sm)
+        req = f"sm ≥ {self.required_sm:g}" if self.required_sm is not None else "a newer GPU architecture"
+        return f"requires {req} (Hopper/Blackwell class)"
+
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None, card: str = "") -> "FitVerdict":
         if not d:
@@ -221,6 +234,10 @@ class FitVerdict:
             error=str(d.get("error", "")),
             required_sm=_as_float(d.get("required_sm")),
             card_sm=_as_float(d.get("card_sm")),
+            supported_sm=(
+                [x for x in (_as_float(v) for v in d["supported_sm"]) if x is not None] or None
+                if isinstance(d.get("supported_sm"), list) else None
+            ),
             hw_fallback=d.get("hw_fallback") if isinstance(d.get("hw_fallback"), dict) else None,
         )
 
@@ -563,6 +580,9 @@ class DoctorRead:
     recent_errors: Optional[int] = None
     raw: str = ""
     parse_source: str = "health.sh-text"
+    # #1939: several models are up and none is the target, so there is no one
+    # model to check — Doctor says so instead of showing a script's own pick.
+    pick_target: bool = False
 
 
 @dataclass
@@ -601,6 +621,12 @@ class EstateState:
     matched_slug: str = ""              # slug the running engine matched, if any
     served: ServedProbe = field(default_factory=ServedProbe)  # A7: probed running config
     error: str = ""
+    # #1939: container -> served model id for each running model whose port
+    # answered /v1/models this poll ("" absent = not answering yet).
+    model_ready: dict[str, str] = field(default_factory=dict)
+    # #1939: pod containers (club3090-<name>) that exited on their own (a
+    # non-zero exit that isn't a stop's 137 / 143): shown as crashed.
+    exited_pods: list[str] = field(default_factory=list)
 
     @property
     def api_booting(self) -> bool:
@@ -613,6 +639,226 @@ class EstateState:
         if self.doctor.reachable:
             return False
         return any(c.kind == "engine" and c.status == "running" for c in self.containers)
+
+
+# ── Every model on the rig (#1939) ──────────────────────────────────────────────
+
+
+@dataclass
+class ModelRow:
+    """One model on the rig, whatever started it: a pod (an estate instance,
+    container ``club3090-<name>``, up or down) or an engine container started
+    another way (``switch.sh`` / the Catalog, a launcher, ``docker compose``).
+
+    ``state``: ``serving`` (its port answers ``/v1/models``) · ``booting``
+    (running, port not answering yet) · ``down`` (a pod with no container) ·
+    ``crashed`` (a pod whose container exited) · ``unknown`` (liveness not read).
+    ``cards`` are the card indices it holds (a running model: nvidia-smi's card
+    map, joined with a pod's declared cards) or will hold (a down pod: the
+    estate file's)."""
+
+    name: str
+    container: str
+    is_pod: bool
+    slug: str = ""
+    cards: list[int] = field(default_factory=list)
+    port: int = 0
+    state: str = "unknown"
+    placement: str = ""             # ok | mismatch | unknown (pods) · "" (others)
+    model: str = ""                 # served model id, when its port answered
+
+    @property
+    def url(self) -> str:
+        return f"http://localhost:{self.port}" if self.port else ""
+
+    @property
+    def is_up(self) -> bool:
+        return self.state in ("serving", "booting")
+
+    @property
+    def cards_label(self) -> str:
+        return ",".join(str(c) for c in self.cards)
+
+
+def rig_models(
+    state: "EstateState",
+    card_map: Optional[dict[str, set[int]]] = None,
+) -> list[ModelRow]:
+    """#1939: every model on the rig in one list: the estate's pods first (in
+    estate-file order, up or down), then each running engine container that is
+    not a pod. Pure: reads the estate poll (``state``) and the card -> container
+    map from the telemetry read (``card_map``, None when not read yet)."""
+    card_map = card_map or {}
+    rows: list[ModelRow] = []
+    seen: set[str] = set()
+    ready = getattr(state, "model_ready", None) or {}
+    exited = set(getattr(state, "exited_pods", None) or [])
+    est = (getattr(state, "estate_report", None) or {}).get("active_estate") or {}
+    instances = est.get("instances") if isinstance(est, dict) else None
+    for inst in instances or []:
+        name = str(inst.get("name") or "").strip()
+        if not name:
+            continue
+        container = f"club3090-{name}"
+        declared = sorted({int(g) for g in (inst.get("gpus") or []) if str(g).strip().isdigit()})
+        running = inst.get("running")
+        port = int(inst.get("port") or 0)
+        if running is True:
+            st = "serving" if ready.get(container) else "booting"
+            cards = sorted(set(declared) | card_map.get(container, set()))
+        elif running is False:
+            st = "crashed" if container in exited else "down"
+            cards = declared
+        else:
+            st, cards = "unknown", declared
+        rows.append(ModelRow(
+            name=name, container=container, is_pod=True,
+            slug=str(inst.get("compose") or inst.get("slug") or ""),
+            cards=cards, port=port, state=st,
+            placement=str((inst.get("placement") or {}).get("placement", "unknown")),
+            model=str(ready.get(container) or ""),
+        ))
+        seen.add(container)
+    for c in getattr(state, "containers", None) or []:
+        if getattr(c, "kind", "") != "engine" or not getattr(c, "is_running", True):
+            continue
+        if c.name in seen:
+            continue
+        seen.add(c.name)
+        rows.append(ModelRow(
+            name=c.name, container=c.name, is_pod=False, slug=c.slug or "",
+            cards=sorted(card_map.get(c.name, set())), port=c.host_port or 0,
+            state="serving" if ready.get(c.name) else "booting",
+            model=str(ready.get(c.name) or ""),
+        ))
+    return rows
+
+
+def busy_cards(rows: list[ModelRow]) -> set[int]:
+    """The cards held by any model that is up (#1939: a card a switch.sh model
+    holds is not free just because no pod claims it)."""
+    return {c for r in rows if r.is_up for c in r.cards}
+
+
+# ── #1939 §4: the Catalog's "Add as pod" ────────────────────────────────────────
+
+# Engines whose pinned vLLM build can't take the GPU UUID a pod pins its cards
+# with (a bare int() on CUDA_VISIBLE_DEVICES): a pod of one crash-loops a few
+# seconds into start-up (D#1936). docs/PODS.md, "Known incompatibility", names the
+# same engines; test_pod_incompatible_engines_match_pods_md keeps the two in step.
+POD_UUID_INCOMPATIBLE_ENGINES = frozenset({"vllm-gemma-stable", "vllm-gemma4-unified"})
+
+
+@dataclass(frozen=True)
+class PodOffer:
+    """What the Catalog serve card's "Add as pod" would do, worked out before the
+    user presses it: the cards (free ones, as many as the slug's TP), a port that
+    no pod, running model or host process holds, and a pod name. ``blocked`` says
+    why it can't be offered ("" = it can)."""
+
+    slug: str
+    name: str = ""
+    cards: tuple = ()
+    port: int = 0
+    tp: int = 1
+    blocked: str = ""
+
+
+def pod_card_block(tp: int, free: list[int]) -> list[int]:
+    """The cards an "Add as pod" pre-fills: the first run of ``tp`` consecutive
+    free cards, else the first ``tp`` free ones (estate_cli's default_gpu_block
+    rule). [] when fewer than ``tp`` are free."""
+    cards = sorted(set(free))
+    if tp < 1 or len(cards) < tp:
+        return []
+    for start in cards:
+        block = list(range(start, start + tp))
+        if all(c in cards for c in block):
+            return block
+    return cards[:tp]
+
+
+@dataclass(frozen=True)
+class StartCards:
+    """The cards a Catalog Start names (#1939). ``cards`` empty = it names none
+    and checks every card, as before: nothing else is running, or ``note`` says
+    why it can't name them."""
+
+    cards: tuple = ()
+    note: str = ""
+
+
+def start_cards(
+    tp: int,
+    n_cards: int,
+    rows: list[ModelRow],
+    replaced: set[str],
+    *,
+    engine: str = "",
+) -> StartCards:
+    """Which cards a Catalog Start of a ``tp``-card slug names, given the models
+    on the rig (``rig_models``) and the containers switch.sh would replace.
+
+    Only when a model that isn't replaced is up: then the Start names ``tp``
+    cards that are free or held by a replaced model (a consecutive run first),
+    so the gate and switch.sh's preflight check only those and leave the others
+    running. A card a pod declares, up or down, is never picked. Pure."""
+    staying = [r for r in rows if r.is_up and r.container not in replaced]
+    if not staying:
+        return StartCards()
+    if engine in POD_UUID_INCOMPATIBLE_ENGINES:
+        return StartCards(note=(
+            "this engine can't run on cards pinned by UUID (docs/PODS.md, "
+            "Known incompatibility)"))
+    if any(not r.cards for r in staying):
+        return StartCards(note="a running model's cards couldn't be read")
+    taken = {c for r in staying for c in r.cards}
+    taken |= {c for r in rows if r.is_pod for c in r.cards}
+    candidates = [i for i in range(n_cards) if i not in taken]
+    cards = pod_card_block(tp, candidates)
+    if not cards:
+        have = ",".join(str(c) for c in candidates) or "none"
+        return StartCards(note=(
+            f"it needs {tp} GPU{'s' if tp != 1 else ''} that no other model holds; "
+            f"available: {have}"))
+    return StartCards(cards=tuple(cards))
+
+
+def host_port_free(port: int) -> bool:
+    """True when nothing on this host holds ``port``: a TCP bind on every
+    interface fails while a container publishes it or any process listens on it,
+    on any address. SO_REUSEADDR so connections still closing (TIME_WAIT, e.g. a
+    model stopped seconds ago) don't count; a listener still does."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+
+
+def pod_port(base: int, slot: int, used: set[int], is_free=None) -> int:
+    """A pod's port: estate_cli's default (the slug's port + 20 per pod), moved up
+    past every port in ``used`` and every port the host already holds.
+    estate_cli only steps around other pods' ports, so a pod added next to a
+    switch.sh model of the same slug took that model's port."""
+    is_free = is_free or host_port_free   # looked up per call: tests stub it
+    port = base + 20 * slot
+    while port <= 65535 and (port in used or not is_free(port)):
+        port += 1
+    return port
+
+
+def pod_name_for(slug: str, taken: set[str]) -> str:
+    """A pod name from the slug's last part, in estate_cli's safe_name alphabet
+    ([a-z0-9_-]), unique among ``taken``."""
+    base = re.sub(r"[^a-z0-9_-]+", "-", slug.rsplit("/", 1)[-1].lower()).strip("-_") or "pod"
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}-{n}", n + 1
+    return name
 
 
 # ── Reconcile gate ──────────────────────────────────────────────────────────────
@@ -645,6 +891,21 @@ class ReconcileResult:
     estate_claims: list[dict[str, Any]] = field(default_factory=list)  # estate instances in the way
     pending_claim_tokens: list[str] = field(default_factory=list)  # in-flight writes (HARD block, non-forceable)
     note: str = ""
+    # #1939: the one container a stop / restart acts on ("" for a serve, a scene,
+    # stop-all). It is the action's subject, never one of its collisions.
+    target: str = ""
+    # Every other running GPU container the write leaves alone, so a confirm can
+    # say which models stay up, not only which ones stop.
+    stays_up: list[ContainerInfo] = field(default_factory=list)
+    # False when the card -> container map (nvidia-smi compute apps) couldn't be
+    # read: no container's cards are known, and the gate falls back to treating
+    # every container on a busy wanted card as a collision (fail closed).
+    card_map_ok: bool = True
+    # #1939: the Catalog models a switch.sh serve replaces. switch.sh stops every
+    # container the registry names (down_running) on any card, so these stop
+    # whichever cards the serve names. Not collisions: switch.sh stops them itself,
+    # then checks the cards are free.
+    replaces: list[ContainerInfo] = field(default_factory=list)
 
     @property
     def conflict_summary(self) -> str:
@@ -796,7 +1057,7 @@ class ActionPlan:
     The reconcile gate is consulted BEFORE execution.
     """
 
-    kind: str                           # "serve" | "set_default" | "clear_default" | "scene" | "estate_down" | "container" | "validation" | "submit_bench" | "power_cap" | "power_cap_sweep" | "prune" | "container_rm" | "pod_create"
+    kind: str                           # "serve" | "set_default" | "clear_default" | "scene" | "estate_down" | "container" | "validation" | "submit_bench" | "power_cap" | "power_cap_sweep" | "prune" | "container_rm" | "pod_create" | "pod_up" | "pod_add" | "weights_remove"
     cmd: list[str]
     description: str = ""
     is_write: bool = True
@@ -815,6 +1076,17 @@ class ActionPlan:
     # / GPU_MEMORY_UTILIZATION / SERVED_NAME to `docker compose up` — the compose
     # interpolates ${VAR}, so no compose rewrite per serve.
     env: Optional[dict[str, str]] = None
+    # #1939: the GPU indices this write needs. None = not known, which the gate
+    # reads as EVERY detected card (never "0 and 1"): a serve whose compose takes
+    # `count: all`, a scene, stop-all. A pod's up names its own cards.
+    gpus: Optional[list[int]] = None
+    # #1939: the one container a stop / restart acts on. Set, the gate checks the
+    # cards that container holds, and nothing else running is a collision.
+    target: str = ""
+    # #1939: a Catalog Start that names its cards. It runs switch.sh, which stops
+    # the model switch.sh last started wherever it runs: the gate lists that model
+    # as replaced, and checks only ``gpus`` for everything else.
+    replaces_catalog: bool = False
 
 
 # ── Phase 4: Doctor (estate + profile triage reads) ──────────────────────────────
@@ -2075,6 +2347,8 @@ def _canon_engine_family(label: str) -> str:
         return "beellama"
     if norm.startswith("sglang"):
         return "sglang"
+    if norm.startswith("strata"):
+        return "strata"
     return norm
 
 

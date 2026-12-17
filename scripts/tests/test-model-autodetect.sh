@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-model-autodetect — MODEL resolution must never invent a name (#1330).
 #
 # THE BUG THIS LOCKS OUT. `preflight_autodetect_model` no-op'd SILENTLY on an
@@ -12,6 +13,7 @@
 # refuses too eagerly breaks the BYO case (llama.cpp ignores the request's model
 # field entirely, #371), so every refusal case is paired with a keep case.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"

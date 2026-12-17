@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # registry-emit.sh --json — structured JSON catalog emit (shape assertions).
 #
 # Exercises the ADDITIVE direct-invocation path
@@ -8,6 +9,7 @@
 # still produces byte-identical tab output (the JSON path must be purely
 # additive).
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -96,6 +98,14 @@ VARIANT_KEYS = {
     # as a first-class fact: registry override wins, else plain-text compose
     # parse, else None (llamacpp-family slugs).
     "served_name",
+    # Catalogued launch settings the slug's compose reads (#1465 phase 3a) —
+    # sorted list, [] for none; scanned from the compose by launch_knobs.py.
+    # Its per-slug correctness is guarded by test-launch-knobs.sh.
+    "knobs",
+    # Per-variant reasoning-effort facts (#1951): the model's ladder + this
+    # engine pair's fold/refuse/default, emitted so the gateway and omp render
+    # the same surface. None when the slug's model+engine pair declares none.
+    "effort",
 }
 v0 = d["variants"][0]
 need(set(v0.keys()) == VARIANT_KEYS,
@@ -110,6 +120,12 @@ need(v0["source"] == "curated", f"variant.source default must be 'curated' (got 
 # configured_ctx is an int (or None) — the exact registry max_ctx behind ctx_label.
 need(v0["configured_ctx"] is None or isinstance(v0["configured_ctx"], int),
      f"variant.configured_ctx must be int|None (got {type(v0['configured_ctx']).__name__})")
+# knobs: a sorted list of strings on every variant (None only when the catalogue is
+# unusable, which the checked-in one never is).
+bad_knobs = [v["slug"] for v in d["variants"]
+             if not (isinstance(v["knobs"], list) and all(isinstance(k, str) for k in v["knobs"])
+                     and v["knobs"] == sorted(v["knobs"]))]
+need(not bad_knobs, f"variant.knobs must be a sorted list of names (bad: {bad_knobs[:5]})")
 
 # --- served_name: first-class emitted fact ------------------------------------
 # Precedence: a registry override (_entry served_name=) wins when set; otherwise
@@ -154,6 +170,9 @@ need(by_slug.get("vllm/qwen38-27b-dual-fast", {}).get("served_name") == "qwen3.8
      "vllm/qwen38-27b-dual-fast: served_name != qwen3.8-27b")
 need(by_slug.get("vllm/gemma-12b-dual-bf16-mtp", {}).get("served_name") == "gemma-4-12b",
      "vllm/gemma-12b-dual-bf16-mtp: ${SERVED_NAME:-...} did not unwrap to gemma-4-12b")
+# The same fallback inside an SGLang shell command (`--served-model-name ${SERVED_NAME:-…} \`).
+need(by_slug.get("sgl/qwen38-27b-dual-fast", {}).get("served_name") == "qwen3.8-27b",
+     "sgl/qwen38-27b-dual-fast: shell-form ${SERVED_NAME:-...} did not unwrap to qwen3.8-27b")
 # Null-safe: composes with no --served-model-name (llama.cpp family) emit None,
 # never "" / "None" / a braced literal.
 nulls = [v for v in d["variants"] if v["served_name"] is None]

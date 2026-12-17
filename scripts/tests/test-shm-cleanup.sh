@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# test-shm-cleanup — scripts/lib/shm-cleanup.sh removes ONLY orphaned engine shared-memory segments,
-# and switch.sh runs it before every boot.
+# c3-test-tier: docker-image
+# test-shm-cleanup — scripts/lib/shm-cleanup.sh removes ONLY orphaned engine shared-memory segments.
+# That switch.sh runs it before every boot is test-shm-cleanup-wiring.sh, which needs no docker.
 #
 # WHY THIS TEST EXISTS
 # --------------------
@@ -12,15 +13,14 @@
 #   removed : root-owned, engine-named, old, unmapped (psm_* and vllm_offload_*.mmap)
 #   kept    : too young; not root-owned; not an engine name; held open by a live process.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1
 fails=0
 fail() { echo "✗ $*" >&2; fails=$((fails+1)); }
 
-# Static: switch.sh must call the helper before `compose up`, and never let it fail the boot.
-sw="$(command grep -nE 'lib/shm-cleanup\.sh" \|\| true' scripts/switch.sh | head -1 | cut -d: -f1)"
-up="$(command grep -nE 'COMPOSE_BIN\} -f "\$\{file\}" up -d' scripts/switch.sh | head -1 | cut -d: -f1)"
-[[ -n "$sw" && -n "$up" && "$sw" -lt "$up" ]] || fail "switch.sh must run lib/shm-cleanup.sh (|| true) before compose up (cleanup line='${sw}', up line='${up}')"
+# The static half (switch.sh runs the helper before `compose up`) is test-shm-cleanup-wiring.sh,
+# which needs no docker.
 
 IMG=""
 if docker info >/dev/null 2>&1; then
@@ -29,8 +29,8 @@ if docker info >/dev/null 2>&1; then
   done
 fi
 if [[ -z "$IMG" ]]; then
-  [[ "$fails" -eq 0 ]] && { echo "test-shm-cleanup: ok (static only — no docker or no local alpine/busybox image, functional leg skipped)"; exit 0; }
-  exit 1
+  echo "test-shm-cleanup: skipped (no docker or no local alpine/busybox image; the static half is test-shm-cleanup-wiring.sh)"
+  exit 0
 fi
 
 scratch="$(mktemp -d)"; holder=""
@@ -72,4 +72,4 @@ if [[ "$fails" -gt 0 ]]; then
   echo "test-shm-cleanup: $fails failure(s)" >&2
   exit 1
 fi
-echo "test-shm-cleanup: ok (switch.sh runs it before compose up; 2 orphans removed; young / held / user-owned / non-engine kept; opt-out honoured)"
+echo "test-shm-cleanup: ok (2 orphans removed; young / held / user-owned / non-engine kept; opt-out honoured)"

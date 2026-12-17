@@ -96,6 +96,58 @@ def parse_container_config(blob: dict | None) -> dict:
     }
 
 
+# The vLLM flags parse_container_config reads off the command line. Another engine (llama.cpp,
+# SGLang, Strata, QEngine, Project Maya, TabbyAPI) has none of them there, so every row read "?"
+# (#1878's Strata report). Whether ANY was read decides which config table the report shows; the
+# engine itself is never guessed from a name here (scripts/lib/engine-kind.sh owns that).
+VLLM_FLAG_KEYS = ("tensor_parallel_size", "max_model_len", "gpu_memory_utilization", "max_num_seqs",
+                  "max_num_batched_tokens", "kv_cache_dtype", "dtype", "quantization", "speculative_config")
+
+
+def vllm_flags_read(c: dict) -> bool:
+    return any(c.get(k) not in (None, "", "?") for k in VLLM_FLAG_KEYS)
+
+
+def parse_fingerprint(bench_log: str) -> dict:
+    """bench.sh's CONFIG FINGERPRINT block as {label: value}, in order. It is engine-aware already
+    (capture.sh reads each engine's argv, /props and boot log), so the report reuses it rather than
+    re-deriving any engine's settings."""
+    out, inside = {}, False
+    for line in bench_log.splitlines():
+        if "CONFIG FINGERPRINT" in line:
+            inside, out = True, {}          # the last block wins (a resumed bench prints it again)
+            continue
+        if not inside:
+            continue
+        if line.startswith("=") or not line.strip():
+            if out:
+                inside = False
+            continue
+        m = re.match(r"\s{2}([A-Za-z][A-Za-z -]*?)\s*:\s(.*)$", line)
+        if m:
+            out[m.group(1).strip()] = m.group(2).strip()
+    return out
+
+
+def served_as(c: dict, fp: dict) -> tuple[str, str]:
+    """(served name, model path) for the report. vLLM's command line has --served-model-name / --model;
+    another engine (QEngine, llama.cpp, Strata, ...) has neither there, so the name falls back to the
+    model the server reported in bench.sh's fingerprint and the path to its `serving argv` model= token.
+    Either can stay "?" (#2011: "Served as: `?` from `?`" on a QEngine run)."""
+    c = c or {}
+    fp = fp or {}
+    name = c.get("served_model_name")
+    if name in (None, "", "?"):
+        name = fp.get("model") or "?"
+    path = c.get("model")
+    if path in (None, "", "?"):
+        path = "?"
+        m = re.search(r"(?:^|\s)model=(\S+)", fp.get("serving argv", ""))
+        if m:
+            path = m.group(1)
+    return name, path
+
+
 def parse_model_config_json(model_dir: Path) -> dict:
     """Read config.json from the served model dir to get quant metadata."""
     cfg_path = model_dir / "config.json"
@@ -133,6 +185,25 @@ def parse_vllm_boot(boot_log: str) -> dict:
     if m:
         out["model_load_gib"] = float(m.group(1))
     return out
+
+
+# --- section: concurrency rungs (#1577) --------------------------------------
+
+def parse_concurrency_slots(text: str) -> dict:
+    """Read rebench-full.sh's concurrency-slots.txt: what the concurrency step ran
+    and why. slots is an integer string or "undetected"; override is "1" when the
+    rungs came from CONCURRENCY_RUNGS."""
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def concurrency_n1_only(cs: dict) -> bool:
+    """True when the N>1 rungs were skipped because the slot count was unreadable."""
+    return cs.get("slots") == "undetected" and cs.get("override", "0") != "1"
 
 
 # --- section: bench.sh ------------------------------------------------------
@@ -281,6 +352,40 @@ def parse_quality(blob: dict | None) -> dict:
     }
 
 
+def _quality_section(lines: list, quality: dict, heading: str) -> None:
+    """One quality block: the table, the paste-ready schema line and the failure examples.
+
+    Pulled out of the renderer so the thinking-OFF and thinking-ON legs can share it —
+    `--with-8pack-thinking=both` writes `quality-full.json` and `quality-full-thinking.json`,
+    and only the first used to be rendered (the ON leg then looked unmeasured)."""
+    lines.append(heading)
+    lines.append("")
+    if quality.get("packs"):
+        lines.append("| Pack | Pass / Total | Score | p50 latency | p95 latency |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for p in quality["packs"]:
+            p50 = f"{p['p50_latency_s']:.2f}s" if p.get("p50_latency_s") is not None else "—"
+            p95 = f"{p['p95_latency_s']:.2f}s" if p.get("p95_latency_s") is not None else "—"
+            lines.append(f"| {p['pack_id']} | {p['passed']} / {p['total']} | {p['score_pct']}% | {p50} | {p95} |")
+        lines.append(f"| **TOTAL** | **{quality['total_passed']} / {quality['total_total']}** | **{quality['total_pct']}%** | | |")
+        if quality.get("one_liner"):
+            lines.append("")
+            lines.append("**Paste-ready compose `Quality:` schema line:**")
+            lines.append("```")
+            lines.append(quality["one_liner"])
+            lines.append("```")
+        if quality.get("failure_examples"):
+            lines.append("")
+            lines.append("**Failure examples (top 3 per pack):**")
+            for pack, examples in sorted(quality["failure_examples"].items()):
+                lines.append(f"- `{pack}`:")
+                for ex in examples:
+                    lines.append(f"  - {ex}")
+    else:
+        lines.append("_(quality JSON missing or unparsed)_")
+    lines.append("")
+
+
 # --- section: soak ----------------------------------------------------------
 
 def parse_soak(log: str) -> dict:
@@ -387,8 +492,9 @@ def render(report: dict) -> str:
         lines.append(f"- **Quant:** {mc.get('quant_method', '?')} {mc.get('bits', '?')}-bit, group_size {mc.get('group_size', '?')}")
     if meta.get("container"):
         c = meta["container"]
-        lines.append(f"- **Served as:** `{c.get('served_model_name')}` from `{c.get('model')}`")
-        lines.append(f"- **vLLM image:** `{c.get('image')}`")
+        name, path = served_as(c, meta.get("fingerprint"))
+        lines.append(f"- **Served as:** `{name}`" + (f" from `{path}`" if path != "?" else ""))
+        lines.append(f"- **Image:** `{c.get('image')}`")
         lines.append(f"- **Container:** `{c.get('name')}`")
     rig = meta.get("rig", {})
     if rig:
@@ -403,10 +509,20 @@ def render(report: dict) -> str:
     # --- config ---
     lines.append("## Config")
     lines.append("")
+    fp = meta.get("fingerprint") or {}
+    if fp:
+        lines.append("As the running server reported it (`bench.sh`'s CONFIG FINGERPRINT):")
+        lines.append("")
+        lines.append("| Setting | Value |")
+        lines.append("|---|---|")
+        for k, v in fp.items():
+            lines.append(f"| {k} | {v} |")
+        lines.append("")
     if meta.get("container"):
         c = meta["container"]
         lines.append("| Setting | Value |")
         lines.append("|---|---|")
+    if meta.get("container") and vllm_flags_read(c):
         lines.append(f"| `--tensor-parallel-size` | {c.get('tensor_parallel_size')} |")
         lines.append(f"| `--max-model-len` | {c.get('max_model_len')} |")
         lines.append(f"| `--gpu-memory-utilization` | {c.get('gpu_memory_utilization')} |")
@@ -416,6 +532,7 @@ def render(report: dict) -> str:
         lines.append(f"| `--dtype` | `{c.get('dtype')}` |")
         lines.append(f"| `--quantization` | `{c.get('quantization')}` |")
         lines.append(f"| `--speculative-config` | `{c.get('speculative_config')}` |")
+    if meta.get("container"):
         patches = c.get("patches") or []
         lines.append(f"| Patches mounted | {', '.join(f'`{p}`' for p in patches) if patches else 'none'} |")
         # Genesis detection
@@ -465,6 +582,20 @@ def render(report: dict) -> str:
     boot = report.get("vllm_boot", {})
     lines.append("## Concurrency + VRAM")
     lines.append("")
+    cs = report.get("concurrency_slots", {})
+    if concurrency_n1_only(cs):
+        lines.append(
+            "> ⚠ **Concurrency rungs: N=1 only.** The served slot count could not be read "
+            "(a vLLM endpoint reached by `--url` reports none), so the N=2/4 rungs did not run. "
+            "Re-run with `CONCURRENCY_RUNGS='1 2 4'` — rungs above the server's real slot count "
+            "measure queue wait, not concurrency."
+        )
+        lines.append("")
+    elif cs.get("rungs"):
+        how = ("set by `CONCURRENCY_RUNGS`" if cs.get("override") == "1"
+               else f"served slots {cs.get('slots', '?')}, from {cs.get('source', '?')}")
+        lines.append(f"Concurrency rungs run: **N={cs['rungs'].replace(' ', '/')}** ({how}).")
+        lines.append("")
     if boot:
         kv_tokens = boot.get("kv_cache_tokens")
         max_conc = boot.get("max_concurrency")
@@ -515,33 +646,22 @@ def render(report: dict) -> str:
     lines.append("")
 
     # --- quality ---
+    # A `=both` (or `=on`) run writes a second leg. Render it, and name the mode on both so a
+    # reader can tell which leg a number came from. A run with only the OFF leg keeps the
+    # original heading and wording, so existing reports do not change shape.
     quality = report.get("quality", {})
-    lines.append("## Quality — `quality-test.sh --full`")
-    lines.append("")
-    if quality.get("packs"):
-        lines.append("| Pack | Pass / Total | Score | p50 latency | p95 latency |")
-        lines.append("|---|---:|---:|---:|---:|")
-        for p in quality["packs"]:
-            p50 = f"{p['p50_latency_s']:.2f}s" if p.get("p50_latency_s") is not None else "—"
-            p95 = f"{p['p95_latency_s']:.2f}s" if p.get("p95_latency_s") is not None else "—"
-            lines.append(f"| {p['pack_id']} | {p['passed']} / {p['total']} | {p['score_pct']}% | {p50} | {p95} |")
-        lines.append(f"| **TOTAL** | **{quality['total_passed']} / {quality['total_total']}** | **{quality['total_pct']}%** | | |")
-        if quality.get("one_liner"):
-            lines.append("")
-            lines.append("**Paste-ready compose `Quality:` schema line:**")
-            lines.append("```")
-            lines.append(quality["one_liner"])
-            lines.append("```")
-        if quality.get("failure_examples"):
-            lines.append("")
-            lines.append("**Failure examples (top 3 per pack):**")
-            for pack, examples in sorted(quality["failure_examples"].items()):
-                lines.append(f"- `{pack}`:")
-                for ex in examples:
-                    lines.append(f"  - {ex}")
+    quality_on = report.get("quality_thinking") or {}
+    off_has = bool(quality.get("packs"))
+    on_has = bool(quality_on.get("packs"))
+    if off_has and on_has:
+        _quality_section(lines, quality, "## Quality (thinking OFF) — `quality-test.sh --full --no-thinking`")
+        _quality_section(lines, quality_on, "## Quality (thinking ON) — `quality-test.sh --full --enable-thinking`")
+    elif on_has:
+        _quality_section(lines, quality_on, "## Quality (thinking ON) — `quality-test.sh --full --enable-thinking`")
+        lines.append("_(no thinking-OFF leg in this tag: the run passed `--with-8pack-thinking=on`)_")
+        lines.append("")
     else:
-        lines.append("_(quality JSON missing or unparsed)_")
-    lines.append("")
+        _quality_section(lines, quality, "## Quality — `quality-test.sh --full`")
 
     # --- soak ---
     soak = report.get("soak", {})
@@ -640,9 +760,14 @@ def render_discuss(report: dict) -> str:
         mc = meta.get("model_config", {}) or {}
         quant_str = f"{mc.get('quant_method', c.get('quantization', '?'))} {mc.get('bits', '?')}-bit" \
             if mc.get("bits") else c.get("quantization", "?")
-        lines.append(f"Config: `{c.get('image')}` · {quant_str} · "
-                     f"`{c.get('kv_cache_dtype')}` KV · `{c.get('max_model_len')}` ctx · "
-                     f"`{c.get('speculative_config')}` · TP={c.get('tensor_parallel_size')}")
+        if vllm_flags_read(c):
+            lines.append(f"Config: `{c.get('image')}` · {quant_str} · "
+                         f"`{c.get('kv_cache_dtype')}` KV · `{c.get('max_model_len')}` ctx · "
+                         f"`{c.get('speculative_config')}` · TP={c.get('tensor_parallel_size')}")
+        else:
+            fp = meta.get("fingerprint") or {}
+            parts = [f"`{c.get('image')}`"] + [f"{k} {fp[k]}" for k in ("KV cache type", "served ctx", "drafter") if fp.get(k)]
+            lines.append("Config: " + " · ".join(parts))
         lines.append("")
     # bench
     bench = report.get("bench", {})
@@ -670,9 +795,17 @@ def render_discuss(report: dict) -> str:
         lines.append(f"**Stress:** {passed}/{total} checks PASS.")
         lines.append("")
     q = report.get("quality", {})
+    q_on = report.get("quality_thinking") or {}
+    both_legs = bool((q_on or {}).get("packs"))
     if q.get("packs"):
         rows = " · ".join(f"{p['pack_id']} {p['passed']}/{p['total']} ({p['score_pct']}%)" for p in q["packs"])
-        lines.append(f"**Quality:** {q['total_passed']}/{q['total_total']} ({q['total_pct']}%) — {rows}")
+        label = "Quality (thinking OFF)" if both_legs else "Quality"
+        lines.append(f"**{label}:** {q['total_passed']}/{q['total_total']} ({q['total_pct']}%) — {rows}")
+        lines.append("")
+    if q_on.get("packs"):
+        rows = " · ".join(f"{p['pack_id']} {p['passed']}/{p['total']} ({p['score_pct']}%)" for p in q_on["packs"])
+        lines.append(f"**Quality (thinking ON):** {q_on['total_passed']}/{q_on['total_total']} "
+                     f"({q_on['total_pct']}%) — {rows}")
         lines.append("")
     soak = report.get("soak", {})
     if soak:
@@ -716,15 +849,27 @@ def compute_tldr(report: dict) -> list[str]:
             f"KV pool **{boot['kv_cache_tokens']:,} tokens** — "
             f"**{boot['max_concurrency']:.2f}×** concurrency @ {boot.get('max_concurrency_request_size', 0):,} tokens/req."
         )
+    if concurrency_n1_only(report.get("concurrency_slots", {})):
+        bullets.append(
+            "⚠ Concurrency: **N=1 only** — the served slot count was unreadable over `--url`; "
+            "re-run with `CONCURRENCY_RUNGS='1 2 4'` for the N>1 rungs."
+        )
     stress = report.get("verify_stress", {})
     if stress.get("checks"):
         passed = sum(1 for c in stress["checks"] if c["verdict"] == "PASS")
         total = len(stress["checks"])
         bullets.append(f"Verify-stress: **{passed}/{total}** boundary checks PASS.")
     q = report.get("quality", {})
+    q_on = report.get("quality_thinking") or {}
     if q.get("total_total"):
+        mode = " (thinking OFF)" if q_on.get("total_total") else ""
         bullets.append(
-            f"Quality (8 packs, {q['total_total']} scenarios): **{q['total_passed']}/{q['total_total']} ({q['total_pct']}%)**."
+            f"Quality{mode} (8 packs, {q['total_total']} scenarios): **{q['total_passed']}/{q['total_total']} ({q['total_pct']}%)**."
+        )
+    if q_on.get("total_total"):
+        bullets.append(
+            f"Quality (thinking ON) (8 packs, {q_on['total_total']} scenarios): "
+            f"**{q_on['total_passed']}/{q_on['total_total']} ({q_on['total_pct']}%)**."
         )
     soak = report.get("soak", {})
     if soak.get("verdict"):
@@ -763,12 +908,14 @@ def compute_reproducer(meta: dict) -> dict:
     """Render bash commands to re-run this exact config."""
     c = meta.get("container", {})
     cmds = []
+    fp = meta.get("fingerprint") or {}
     if c.get("image"):
-        cmds.append("# Same vLLM nightly + KV class + ctx + MTP n as this run:")
+        cmds.append("# Same engine image + KV class + ctx + drafter as this run:")
         cmds.append(f"# image: {c['image']}")
     cmds.append("")
     cmds.append("# Bring the model up via gpu-mode (or docker compose -f <compose>.yml up -d):")
-    cmds.append(f"# served_model_name = {c.get('served_model_name', '?')}")
+    served = served_as(c, fp)[0]               # not a vLLM command line: the name the server reported
+    cmds.append(f"# served_model_name = {served}")
     cmds.append("")
     cmds.append("bash scripts/rebench-full.sh")
     cmds.append("")
@@ -858,11 +1005,17 @@ def extract_date(tag_dir: Path) -> str:
 
 
 def extract_quality_oneliner(qfull_log: str) -> str | None:
-    """Grep the paste-ready Quality: line from quality-test.sh stdout."""
+    """Grep the paste-ready Quality: line from quality-test.sh stdout.
+
+    quality-test.sh prints a header first -- "Quality: line for compose schema field (paste into
+    compose YAML header):" -- and the line itself after it. The header used to be returned, so the
+    report's paste-ready line was the header (#1878). The last match wins, as in a resumed run."""
+    found = None
     for line in qfull_log.splitlines():
-        if line.lstrip().startswith("Quality:"):
-            return line.strip()
-    return None
+        s = line.strip()
+        if s.startswith("Quality:") and not s.startswith("Quality: line for"):
+            found = s
+    return found
 
 
 def main(argv=None):
@@ -883,6 +1036,8 @@ def main(argv=None):
     stress_log = read_file(tag_dir / "verify-stress.log")
     quality_blob = read_json(tag_dir / "quality-full.json")
     quality_log = read_file(tag_dir / "quality-full.log")
+    quality_thinking_blob = read_json(tag_dir / "quality-full-thinking.json")
+    quality_thinking_log = read_file(tag_dir / "quality-thinking.log")
     soak_log = read_file(tag_dir / "soak.log")
     aider_blob = read_json(tag_dir / "aider-polyglot.json")
     container_blob = read_json(tag_dir / "container-config.json")
@@ -914,6 +1069,12 @@ def main(argv=None):
     if one_liner:
         quality["one_liner"] = one_liner
 
+    # the thinking leg (`--with-8pack-thinking=on|both`) — its own JSON and log, rendered separately
+    quality_thinking = parse_quality(quality_thinking_blob)
+    one_liner_on = extract_quality_oneliner(quality_thinking_log)
+    if one_liner_on:
+        quality_thinking["one_liner"] = one_liner_on
+
     report = {
         "tag": tag_dir.name,
         "tag_dir": str(tag_dir),
@@ -923,11 +1084,14 @@ def main(argv=None):
             "container": parse_container_config(container_blob),
             "model_config": model_config,
             "rig": parse_rig(rig_txt),
+            "fingerprint": parse_fingerprint(bench_log),
         },
         "vllm_boot": parse_vllm_boot(boot_log),
+        "concurrency_slots": parse_concurrency_slots(read_file(tag_dir / "concurrency-slots.txt")),
         "bench": parse_bench(bench_log),
         "verify_stress": parse_verify_stress(stress_log),
         "quality": quality,
+        "quality_thinking": quality_thinking,
         "soak": parse_soak(soak_log),
         "aider": parse_aider(aider_blob),
         "timings": timings_blob,
@@ -952,6 +1116,12 @@ def main(argv=None):
             "total_total": report["quality"].get("total_total"),
             "total_pct": report["quality"].get("total_pct"),
             "packs": report["quality"].get("packs"),
+        },
+        "quality_thinking": {
+            "total_passed": report["quality_thinking"].get("total_passed"),
+            "total_total": report["quality_thinking"].get("total_total"),
+            "total_pct": report["quality_thinking"].get("total_pct"),
+            "packs": report["quality_thinking"].get("packs"),
         },
         "aider": {
             "passed_count": report["aider"].get("passed_count"),

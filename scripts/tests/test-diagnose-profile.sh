@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -105,7 +107,18 @@ PY
     # its registry note says "on a 3090 expect an OOM at KV init, which is the
     # config being honest rather than broken"; target class is 32 GB+ (5090 /
     # RTX 6000 Pro / H100), where the A4 groups also actually execute.
-    vllm/qwen38-27b-single-nvfp4)
+    #
+    # vllm/qwen38-27b-single-fast: kv-calc models the FULL tier (W4A8 + MTP, 0.90) on this
+    # 24 GB card and verdicts FAIL (~102% of budget). The compose AUTO-SIZES at boot: on a card
+    # under 30 GiB it runs its lean tier (W4A8, no MTP, no vision tower, 81920 context), which
+    # served a 79,813-token prompt and passed verify-full + verify-stress on one 3090 (2026-10-02).
+    # kv-calc cannot model a boot-time tier choice. Full-tier target: 32 GB+ (a 64 GB CMP 170HX).
+    #
+    # vllm-hyperqwen/qwen38-27b-single-ultrafast: kv-calc sizes the weights as the 19 GB AutoRound download and
+    # leaves 0.27 GB for KV (~100% of budget). HyperQwen's prepare step serves its int8-head "fast"
+    # variant without the vision tower: 15.02 GiB loaded and a pinned 5.2 GiB KV pool (68,605 tokens,
+    # 1.05x at 65,536) on one 3090, verify-full passing (2026-10-14). kv-calc cannot model prepare.
+    vllm/qwen38-27b-single-nvfp4|vllm/qwen38-27b-single-fast|vllm-hyperqwen/qwen38-27b-single-ultrafast)
       if [[ "$rc" -eq 0 ]]; then
         echo "ASSERTION FAILED: $compose triaged GREEN on 1x-rtx-3090 — it is" >&2
         echo "  registered as expected-YELLOW (does not fit 24 GB). If the slug or" >&2

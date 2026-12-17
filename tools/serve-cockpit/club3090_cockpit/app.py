@@ -84,8 +84,10 @@ from textual.coordinate import Coordinate
 from textual.events import Click
 from textual.message import Message
 
+from rich.markup import escape as _markup_escape
 from rich.text import Text
 
+from club3090_tui_core.detect import throttle_tag
 from club3090_tui_core.registry import VariantRow
 from club3090_tui_core.widgets.live_pane import LivePane
 
@@ -96,6 +98,7 @@ from .data import (
     ByoResult,
     CatalogEntry,
     ContainerInfo,
+    DoctorRead,
     EstateState,
     EstateTelemetry,
     EvidenceReport,
@@ -104,7 +107,11 @@ from .data import (
     Measurement,
     MeasureVsBar,
     KvOption,
+    ModelRow,
     OptimizerReport,
+    POD_UUID_INCOMPATIBLE_ENGINES,
+    PodOffer,
+    StartCards,
     PowerCapState,
     PromoteScaffold,
     ReconcileResult,
@@ -118,9 +125,15 @@ from .data import (
     _canon_engine_family,
     _ctx_label,
     _human_gb,
+    busy_cards,
     downgrade_fit_glyph,
     measurement_from_explain_columns,
     parse_ctx_label,
+    pod_card_block,
+    start_cards,
+    pod_name_for,
+    pod_port,
+    rig_models,
     variant_quant,
 )
 from .services import CockpitData
@@ -872,14 +885,17 @@ def profile_templates(
     return out
 
 
-# Card counts that have REAL composes, smallest first.  Scanned from the registry
-# 2026-09-08: single 34 · dual 52 · multi4 17 · multi8 9 — and NO multi3, even
-# though `_TOPO_ORDER` still lists one (that entry is vestigial: `_variant_topology`
-# would accept a multi3 path, but no compose has ever used it).  Deriving the ladder
-# from card counts rather than from `_TOPO_ORDER` keeps a topology nobody ships out
-# of the default path.
+# Card counts the default path walks, smallest first.  Scanned from the registry
+# 2026-09-08: single 34 · dual 52 · multi4 17 · multi8 9, and no multi3.  Since
+# 2026-11-10 the only multi3 composes are QEngine's two (`qengine/qwen38-*-multi3`).
+# Until 2026-11-13 multi3 was left out of this ladder because QEngine was PolyForm
+# Noncommercial: once a multi3 slug was promoted, the rung would have made a
+# non-commercial-licence slug every 3-card rig's default.  QEngine is MIT from 1.3.5.8
+# (pinned 1.3.5.9 in #2014), so 3 cards now try multi3 first.  Both multi3 slugs are
+# 🧪 / 🐣 today, so the status floor still lands a 3-card rig on a functional dual slug;
+# a promoted multi3 slug becomes its default.
 _TOPO_BY_CARDS: tuple[tuple[int, str], ...] = (
-    (1, "single"), (2, "dual"), (4, "multi4"), (8, "multi8"),
+    (1, "single"), (2, "dual"), (3, "multi3"), (4, "multi4"), (8, "multi8"),
 )
 
 
@@ -888,10 +904,12 @@ def _topology_ladder(num_gpus: int) -> list[str]:
 
     The rule is *the largest topology that fits, then degrade*.  A topology needing
     MORE cards than the rig has cannot run at all; one needing fewer always can.  So
-    4 cards → multi4, dual, single; 8 → multi8, multi4, dual, single; 1 → single.
+    3 cards → multi3, dual, single; 4 → multi4, multi3, dual, single; 8 → multi8,
+    multi4, multi3, dual, single; 1 → single.
 
     Counts with no exact topology take the largest that fits rather than inventing a
-    slug: **3 → dual** (there are no multi3 composes) and **5-7 → multi4**.
+    slug: **5-7 → multi4**.  (multi3 joined the ladder 2026-11-13, when QEngine, the
+    only engine with multi3 slugs, became MIT: see `_TOPO_BY_CARDS`.)
 
     The DEGRADING half matters as much as the exact fit.  Before this, a ≥2-card rig
     asked only for "dual" and, when no dual option existed, fell through to "the first
@@ -1114,8 +1132,10 @@ class HelpScreen(ModalScreen):
             "  [cyan]Shift+←/→[/cyan] page-scroll a wide table sideways (faster than the ←/→ column cursor)",
             "",
             "[bold]Run & Operate · Catalog[/bold]",
-            "  [cyan]⏎[/cyan] serve selected slug (reconcile-gated confirm; F to Force the teardown)",
+            "  [cyan]⏎[/cyan] serve selected slug (reconcile-gated confirm; F to Force the teardown) — the card shows where its weights are; x removes them",
             "  [cyan]e[/cyan] explain   [cyan]i[/cyan] model info (metadata popup for the selected slug)",
+            "  [cyan]E[/cyan] launch settings — what the slug's next launch uses, per-slug edits, a running container's drift",
+            "  [cyan]W[/cyan] weights folders — where the slug's weights are, who shares them; x removes them (dry run first)",
             "  [cyan]d[/cyan] set-default   [cyan]D[/cyan] clear-default",
             "  [cyan]O[/cyan] ▸ Optimize for my card (kv-calc recs, advisory)",
             # These six are show=False bindings whose ONLY other teaching surface
@@ -1123,8 +1143,8 @@ class HelpScreen(ModalScreen):
             # terminal.  Help is where they have to be findable.
             "  [cyan]\\ [/cyan]model scope (dropdown)   [cyan]/[/cyan] filter   "
             "[cyan]s[/cyan] sort — group-by-model → TPS ↓ → GB ↑ → ctx ↓",
-            "  [cyan]h[/cyan] reveal 🗑️ deprecated + hardware-incompatible slugs   "
-            "[cyan]w[/cyan] downloaded-only",
+            "  [cyan]h[/cyan] reveal 🗑️ deprecated + hardware-incompatible slugs and those needing more GPUs than this rig   "
+            "[cyan]w[/cyan] downloaded-only (on by default; remembered)",
             "  [cyan]|[/cyan] columns picker (show/hide + reorder; persisted)   "
             "[cyan]u[/cyan] copy the serving API URL",
             "",
@@ -1426,9 +1446,14 @@ class CatalogPane(Container):
         # [h] toggle: hide 🗑️ deprecated slugs by default (mirrors `switch.sh --list`).
         self._show_deprecated: bool = False
         # [w] toggle (#963): narrow to slugs whose weights are already on disk.
-        # OFF by default so the catalog still answers "what COULD I run?" — this
-        # is opt-in for "what can I run right now, without a download?".
-        self._downloaded_only: bool = False
+        # ON by default since 2026-10-05 (maintainer: pressing w on every launch
+        # was the common path) and REMEMBERED — the last choice is persisted as
+        # "catalog_downloaded_only" in c3-settings.json, read here from the app
+        # attribute __main__ sets (a directly-constructed app starts ON). A rig
+        # with NOTHING downloaded falls back to showing everything
+        # (_downloaded_fallback), so a fresh install never opens on an empty list.
+        _dl_pref = getattr(self.app, "catalog_downloaded_only_pref", None)
+        self._downloaded_only: bool = _dl_pref if isinstance(_dl_pref, bool) else True
         # [s] sort cycle: group-by-model (default) → TPS ↓ → GB ↑ → ctx ↓.
         # Seeded from the persisted "catalog_sort" pref (same launch plumbing
         # as the [|] picker's "catalog_columns" — an app attribute the pane
@@ -1456,6 +1481,10 @@ class CatalogPane(Container):
         # failed but the raw-tab fallback still produced rows — they render with
         # reduced columns and the reason shows as a yellow one-liner.
         self._degraded_note: str = ""
+        # refresh_enriched() gate: no re-render before the first populate (the
+        # status line still says "Loading catalog…") or over a hard load error.
+        self._populated: bool = False
+        self._load_error: str = ""
 
     # ── Column picker (#724) ─────────────────────────────────────────────────
 
@@ -1575,8 +1604,10 @@ class CatalogPane(Container):
         status_label = self.query_one("#catalog-status", Label)
         table = self.query_one("#catalog-table", DataTable)
 
+        self._populated = True
         if error and not entries:
             self._degraded_note = ""
+            self._load_error = error
             self._entries = []
             table.clear()
             status_label.update(f"[red]Catalog error:[/red] {error}")
@@ -1586,6 +1617,7 @@ class CatalogPane(Container):
         # Rows + a note = the degraded-catalog path: render the rows, surface
         # the note (yellow) on the status line instead of failing the pane.
         self._degraded_note = (error or "").strip() if entries else ""
+        self._load_error = ""
         self._entries = list(entries)
         self._refresh_model_options()
         self._render_rows()
@@ -1712,11 +1744,14 @@ class CatalogPane(Container):
         # (both 0 when revealed — one toggle, one bucket).
         dep_n = self._deprecated_hidden_count()
         inc_n = self._incompatible_hidden_count()
+        gpu_n = self._gpu_hidden_count()
         _hidden_bits = []
         if dep_n:
             _hidden_bits.append(f"+{dep_n} deprecated")
         if inc_n:
             _hidden_bits.append(f"+{inc_n} incompatible-hw")
+        if gpu_n:
+            _hidden_bits.append(f"+{gpu_n} need more GPUs")
         dep_note = (
             f"  ·  [dim]{' · '.join(_hidden_bits)} hidden — h[/dim]"
             if _hidden_bits else ""
@@ -1732,7 +1767,9 @@ class CatalogPane(Container):
         #   OFF → "+N not on disk — w"   (an invitation to narrow)
         #   ON  → "downloaded only (+N hidden) — w"  (state + how to undo)
         abs_n = self._absent_count_in_pool()
-        if self._downloaded_only:
+        if self._downloaded_only and self._downloaded_fallback():
+            dep_note += "  ·  [dim]nothing downloaded yet — showing all — w[/dim]"
+        elif self._downloaded_only:
             dep_note += (
                 f"  ·  [dim]downloaded only (+{abs_n} not on disk hidden) — w[/dim]"
                 if abs_n else "  ·  [dim]downloaded only — w[/dim]"
@@ -1775,7 +1812,14 @@ class CatalogPane(Container):
 
     def refresh_enriched(self) -> None:
         """Re-render after background enrichment mutated the shared entries in
-        place (fit / measurement), preserving the cursor row + active filter."""
+        place (fit / measurement), preserving the cursor row + active filter.
+
+        A no-op before the first populate and over a hard load error: the
+        early GPU-count sync and the Operate poll both call this, and a
+        re-render there would replace "Loading catalog…" / the red error with
+        "0 variants loaded"."""
+        if not self._populated or self._load_error:
+            return
         table = self.query_one("#catalog-table", DataTable)
         saved = table.cursor_row
         self._render_rows()
@@ -1838,18 +1882,17 @@ class CatalogPane(Container):
         # Hide 🗑️ deprecated slugs by default (mirrors `switch.sh --list`); [h]
         # reveals them. Hardware-INCOMPATIBLE slugs (fit verdict incompatible-hw —
         # the registry's required_sm exceeds this rig's card, e.g. NVFP4 on
-        # Ampere) share the SAME bucket: hidden by default, [h] reveals. The
+        # Ampere, or the card's SM isn't in the slug's supported_sm list, e.g.
+        # an sm_80-only slug on a 3090) share the SAME bucket: hidden by
+        # default, [h] reveals. The
         # verdict lands with async fit enrichment, so such rows may be visible
         # briefly on first paint, then fold away on refresh_enriched.
-        pool = (
-            self._entries
-            if self._show_deprecated
-            else [
-                e for e in self._entries
-                if (e.status or "").strip().lower() != "deprecated"
-                and not self._hw_incompatible(e)
-            ]
-        )
+        # Slugs needing MORE GPUS than this rig has (multi4 / multi8 on a 2-card
+        # rig) join the same bucket — `switch.sh --list` hides them too, and
+        # `--list --all` is its [h]. The GPU count arrives with the first estate
+        # poll, which re-renders the catalog (_poll_estate), so they fold away
+        # the same way. See _h_hidden.
+        pool = self._h_pool()
         # [w] downloaded-only (#963): an INDEPENDENT narrowing, AND-combined with
         # the [h] bucket above — the two answer different questions, so neither
         # subsumes the other. Hides ONLY `absent`; `partial` and `downloading`
@@ -1858,7 +1901,9 @@ class CatalogPane(Container):
         # tell" — most often a self-grabbed GGUF that IS present. Hiding on a
         # guess is the worse failure here: a false hide looks like the slug
         # vanished from the catalog.
-        if self._downloaded_only:
+        # Nothing on disk at all (a fresh install) → show everything rather than an
+        # empty catalog; the status line says so (_downloaded_fallback).
+        if self._downloaded_only and not self._downloaded_fallback():
             pool = [e for e in pool if not self._weights_absent(e)]
         # Model-scope dropdown first — AND-combined with the text filter below.
         base = (
@@ -1930,16 +1975,31 @@ class CatalogPane(Container):
         self._render_rows()
 
     def toggle_deprecated(self) -> None:
-        """[h] show/hide 🗑️ deprecated slugs (hidden by default, mirroring
-        `switch.sh --list`).  Re-renders (cursor resets to the top of the
-        now-widened / narrowed set)."""
+        """[h] show/hide what this rig can't or shouldn't run — 🗑️ deprecated,
+        incompatible-hw, and slugs needing more GPUs than the rig has (hidden by
+        default, mirroring `switch.sh --list`; [h] is its `--list --all`).
+        Re-renders (cursor resets to the top of the now-widened / narrowed set)."""
         self._show_deprecated = not self._show_deprecated
         self._render_rows()
 
     def toggle_downloaded_only(self) -> None:
-        """[w] show only slugs whose weights are already on disk (#963).  OFF by
-        default.  Re-renders (cursor resets to the top of the narrowed set)."""
+        """[w] show only slugs whose weights are already on disk (#963).  ON by
+        default; the choice persists ("catalog_downloaded_only" in
+        c3-settings.json, the same pattern as the [s] sort).  Re-renders (cursor
+        resets to the top of the narrowed set)."""
         self._downloaded_only = not self._downloaded_only
+        try:
+            setattr(self.app, "catalog_downloaded_only_pref", self._downloaded_only)  # in-session remounts
+        except Exception:
+            pass
+        try:
+            from .__main__ import load_settings, save_settings
+
+            s = load_settings()
+            s["catalog_downloaded_only"] = self._downloaded_only
+            save_settings(s)
+        except Exception:
+            pass
         self._render_rows()
 
     @staticmethod
@@ -1950,29 +2010,78 @@ class CatalogPane(Container):
         return (getattr(e, "weights_state", "") or "") == WEIGHTS_ABSENT
 
     def _absent_hidden_count(self) -> int:
-        """How many not-downloaded slugs [w] is currently HIDING (0 when off)."""
-        return self._absent_count_in_pool() if self._downloaded_only else 0
+        """How many not-downloaded slugs [w] is currently HIDING (0 when off, and
+        0 when the nothing-downloaded fallback is showing everything)."""
+        if not self._downloaded_only or self._downloaded_fallback():
+            return 0
+        return self._absent_count_in_pool()
+
+    def _downloaded_fallback(self) -> bool:
+        """[w] is ON but NOTHING in the [h] pool has weights on disk (a fresh
+        install): the filter would empty the catalog, so it shows everything
+        instead and the status line says so. `unknown` / `partial` /
+        `downloading` count as on disk here, exactly as in the filter."""
+        if not self._downloaded_only:
+            return False
+        pool = self._h_pool()
+        return bool(pool) and all(self._weights_absent(e) for e in pool)
+
+    def _h_pool(self) -> list[CatalogEntry]:
+        """The entries [h] leaves visible — everything when revealed."""
+        if self._show_deprecated:
+            return list(self._entries)
+        return [e for e in self._entries if not self._h_hidden(e)]
+
+    def _h_hidden(self, e: CatalogEntry) -> bool:
+        """The [h] bucket, ONE predicate for the filter and every count: 🗑️
+        deprecated, a card this slug's kernels can't run on (incompatible-hw), or
+        more GPUs than this rig has."""
+        return (
+            (e.status or "").strip().lower() == "deprecated"
+            or self._hw_incompatible(e)
+            or self._needs_more_gpus(e)
+        )
+
+    def _rig_gpu_count(self) -> Optional[int]:
+        """This rig's GPU count from the last estate poll (None until polled, or
+        on a pane mounted outside the cockpit app)."""
+        try:
+            n = self.app._known_gpu_count()
+        except Exception:
+            return None
+        return n if isinstance(n, int) and n > 0 else None
+
+    def _needs_more_gpus(self, e: CatalogEntry) -> bool:
+        """The slug's topology needs more GPUs than this rig has (multi4 on 2
+        cards). Unknown GPU count or topology → False: never hide on a guess."""
+        n = self._rig_gpu_count()
+        cards = _TOPO_CARDS.get((getattr(e, "topology", "") or "").strip())
+        return n is not None and cards is not None and cards > n
+
+    def _gpu_hidden_count(self) -> int:
+        """How many slugs [h] hides ONLY for needing more GPUs (rows already
+        hidden as deprecated / incompatible-hw are counted there, not here)."""
+        if self._show_deprecated:
+            return 0
+        return sum(
+            1 for e in self._entries
+            if self._needs_more_gpus(e)
+            and (e.status or "").strip().lower() != "deprecated"
+            and not self._hw_incompatible(e)
+        )
 
     def _absent_count_in_pool(self) -> int:
         """How many not-downloaded slugs are in the [h]-filtered pool, regardless
         of whether [w] is on.  Counted over the SAME pool the filter narrows — i.e.
         excluding rows already hidden by [h] — so the two hints never double-count
         one row.  Drives the hint in BOTH states (see _render_rows)."""
-        pool = (
-            self._entries
-            if self._show_deprecated
-            else [
-                e for e in self._entries
-                if (e.status or "").strip().lower() != "deprecated"
-                and not self._hw_incompatible(e)
-            ]
-        )
-        return sum(1 for e in pool if self._weights_absent(e))
+        return sum(1 for e in self._h_pool() if self._weights_absent(e))
 
     @staticmethod
     def _hw_incompatible(e: CatalogEntry) -> bool:
         """This rig's card can't run the slug's kernels (kv-calc fit verdict
-        incompatible-hw — required_sm above the local card's SM)."""
+        incompatible-hw — required_sm above the local card's SM, or the card's
+        SM missing from the slug's supported_sm list)."""
         try:
             return getattr(e.fit, "verdict", "") == "incompatible-hw"
         except Exception:
@@ -2625,6 +2734,305 @@ class ExplainScreen(_CopyableModal, ModalScreen):
         self.app.pop_screen()
 
 
+# ── Weights folders modal (Catalog · [W], #1814) ──────────────────────────────────
+
+
+def _gib_label(n: Any) -> str:
+    try:
+        return f"{float(n) / 1024 ** 3:,.2f} GiB"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _weights_user_label(u: dict) -> str:
+    status = str(u.get("status") or "")
+    tag = f" [dim]({_markup_escape(status)})[/dim]" if status and status != "production" else ""
+    return f"{_markup_escape(str(u.get('slug') or '?'))}{tag}"
+
+
+def _weights_show_lines(d: dict) -> list[str]:
+    """``weights.sh show --json`` → the modal body.  Display only — every rule
+    (what's a folder, who shares it, its state) was decided by the script."""
+    lines = [f"  [bold]MODEL_DIR[/bold]  {_markup_escape(str(d.get('model_dir') or '—'))}"]
+    folders = d.get("folders") or []
+    if not folders:
+        lines += ["", "  [dim]this slug's compose mounts no weights folder under MODEL_DIR[/dim]"]
+    for f in folders:
+        state = str(f.get("state") or "")
+        color = {"complete": "green", "incomplete": "yellow", "missing": "red"}.get(state, "dim")
+        lines.append("")
+        lines.append(f"  [bold]{_markup_escape(str(f.get('role') or '')):<6}[/bold] {_markup_escape(str(f.get('path') or ''))}")
+        if f.get("linked"):
+            lines.append(f"         [dim]→[/dim] {_markup_escape(str(f.get('resolved') or ''))}")
+        meta = f"[{color}]{_markup_escape(state) or '—'}[/{color}]"
+        if f.get("note"):
+            meta += f" [dim]({_markup_escape(str(f['note']))})[/dim]"
+        meta += f" · {_gib_label(f.get('size_bytes'))} · {int(f.get('file_count') or 0)} file(s)"
+        if (f.get("recipe_bytes") is not None
+                and float(f["recipe_bytes"]) < 0.99 * float(f.get("size_bytes") or 0)):
+            meta += f" [dim](this recipe's files: {_gib_label(f.get('recipe_bytes'))})[/dim]"
+        if f.get("recipes"):
+            meta += f" · [dim]{_markup_escape(', '.join(str(r) for r in f['recipes']))}[/dim]"
+        lines.append("         " + meta)
+        users = f.get("users") or []
+        need = [u for u in users if u.get("needs_files")]
+        beside = [u for u in users if not u.get("needs_files")]
+        if need:
+            lines.append(f"         [yellow]also used by {len(need)}:[/yellow] "
+                         + ", ".join(_weights_user_label(u) for u in need))
+        if beside:
+            lines.append(f"         [dim]other weights in this folder: {len(beside)} slug(s) — "
+                         + ", ".join(_markup_escape(str(u.get("slug") or "?")) for u in beside) + "[/dim]")
+        if not users:
+            lines.append("         [dim]no other slug uses it[/dim]")
+    for w in d.get("warnings") or []:
+        lines.append(f"  [dim]note: {_markup_escape(str(w))}[/dim]")
+    return lines
+
+
+def _weights_plan_lines(p: dict) -> list[str]:
+    """``weights.sh remove --dry-run --json`` → exactly what goes, what it frees,
+    and every refusal.  Nothing here decides anything."""
+    lines: list[str] = []
+    by_folder: dict[str, list[dict]] = {}
+    for t in p.get("targets") or []:
+        by_folder.setdefault(str(t.get("folder") or ""), []).append(t)
+    for folder, ts in by_folder.items():
+        lines.append(f"  [bold]{_markup_escape(folder)}[/bold]")
+        for t in ts:
+            if t.get("bookkeeping"):
+                continue
+            name = str(t.get("path") or "")
+            if folder and name.startswith(folder.rstrip("/") + "/"):
+                name = name[len(folder.rstrip("/")) + 1:]
+            note = f"  [dim]({_markup_escape(str(t['note']))})[/dim]" if t.get("note") else ""
+            lines.append(f"    [red]delete[/red]  {_markup_escape(name)}  {_gib_label(t.get('bytes'))}{note}")
+            if t.get("resolved") and t["resolved"] != t.get("path"):
+                lines.append(f"            [dim]→ {_markup_escape(str(t['resolved']))}[/dim]")
+        bk = sum(1 for t in ts if t.get("bookkeeping"))
+        if bk:
+            lines.append(f"    [red]delete[/red]  {bk} bookkeeping file(s) [dim](hf download records, setup.sh's verify marker)[/dim]")
+    for d in p.get("dirs") or []:
+        lines.append(f"  [red]rmdir[/red]   {_markup_escape(str(d))}  [dim](empty once the files go)[/dim]")
+    for lk in p.get("links") or []:
+        lines.append(f"  [red]unlink[/red]  {_markup_escape(str(lk.get('path') or ''))}  "
+                     f"[dim](→ {_markup_escape(str(lk.get('target') or ''))}, empty once the files go)[/dim]")
+    if not p.get("targets") and not p.get("links") and not p.get("dirs"):
+        lines.append("  [dim]nothing to delete[/dim]")
+    n = sum(1 for t in p.get("targets") or [] if not t.get("bookkeeping"))
+    lines += ["", f"  [bold]total[/bold]  {n} weight file(s), {_gib_label(p.get('total_bytes'))} — "
+                  f"frees [bold]{_gib_label(p.get('freed_bytes'))}[/bold]"]
+    for note in p.get("notes") or []:
+        lines.append(f"  [dim]note: {_markup_escape(str(note))}[/dim]")
+    refusals = p.get("refusals") or []
+    if refusals:
+        lines.append("")
+    for r in refusals:
+        overridden = r.get("overridable") and p.get("allow_shared")
+        head = "[yellow]⚠ overridden[/yellow]" if overridden else "[red]✗ refused[/red]"
+        lines.append(f"  {head} [dim]\\[{_markup_escape(str(r.get('code') or ''))}][/dim] {_markup_escape(str(r.get('message') or ''))}")
+        slugs = r.get("slugs") or []
+        if slugs:
+            lines.append("      " + ", ".join(_weights_user_label(s) for s in slugs))
+    return lines
+
+
+class WeightsScreen(_CopyableModal, ModalScreen):
+    """[W] on the Catalog tab — the selected slug's weights folders (#1814).
+
+    Shows each folder the slug's compose mounts (its own weights and companions
+    such as a drafter or vision projector): path, where a symlink really points,
+    state, size, and every other slug with weights there.  [x] shows exactly what
+    a removal would delete (``weights.sh remove --dry-run``); ⏎ then hands that
+    plan, pinned by its digest, to the standard confirm gate.  Every rule —
+    shared files, running containers, paths outside the model dir — is enforced
+    by scripts/weights.sh, which re-checks all of it when the removal runs; this
+    screen only displays its answers.  The serve card's [x] opens it with
+    ``plan_first``: straight into the dry run once the folders have loaded.
+    """
+
+    DEFAULT_CSS = """
+    WeightsScreen {
+        align: center middle;
+    }
+    WeightsScreen > Vertical {
+        width: 110;
+        max-width: 95%;
+        height: auto;
+        max-height: 85%;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    WeightsScreen .weights-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    WeightsScreen #weights-scroll {
+        height: auto;
+        max-height: 40;
+    }
+    WeightsScreen #weights-body {
+        height: auto;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "dismiss", "Close"),
+        Binding("W", "dismiss", "Close", show=False),
+        Binding("x", "plan", "Remove…", show=True),
+        Binding("A", "allow_shared", "Delete shared too", show=True),
+        Binding("enter", "remove", "Remove", show=True, priority=True),
+        Binding("b", "back", "Back", show=True),
+        Binding("Y", "app.copy_context", "Copy", show=True),
+    ]
+
+    def __init__(self, slug: str, *, status: str = "", plan_first: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self._slug = slug
+        self._status = status
+        self._plan_first = plan_first        # the serve card's [x]: dry run on arrival
+        self._view = "show"                  # show | plan
+        self._show: Optional[dict] = None
+        self._show_err: Optional[str] = None
+        self._plan: Optional[dict] = None
+        self._plan_err: Optional[str] = None
+        self._allow_shared = False
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(f"Weights · {self._slug}", classes="weights-title", id="weights-title")
+            with VerticalScroll(id="weights-scroll"):
+                yield Static("Reading this slug's weights folders… (scripts/weights.sh show)",
+                             id="weights-body")
+            yield Footer()
+
+    def on_mount(self) -> None:
+        self._busy = True
+        self.app.run_weights_show(self, self._slug)  # type: ignore[attr-defined]
+
+    def check_action(self, action: str, parameters: tuple) -> Optional[bool]:
+        if action == "plan":
+            return self._view == "show" and self._show is not None and not self._busy
+        if action == "back":
+            return self._view == "plan" and not self._busy
+        if action == "allow_shared":
+            return (self._view == "plan" and not self._busy and not self._allow_shared
+                    and bool(self._plan) and self._plan.get("exit") == 3)
+        if action == "remove":
+            return self._view == "plan" and not self._busy and self._removable()
+        return True
+
+    def _removable(self) -> bool:
+        p = self._plan or {}
+        # dirs too: a folder left with nothing in it (weights already gone) is still
+        # removable, or its slug stays a "partial download" with nothing to remove.
+        return (p.get("exit") == 0 and bool(p.get("targets") or p.get("links") or p.get("dirs"))
+                and bool(p.get("digest")))
+
+    # ── worker callbacks ─────────────────────────────────────────────────────────
+
+    def set_show(self, data: Optional[dict], error: Optional[str]) -> None:
+        self._busy = False
+        self._show, self._show_err = data, error
+        self._view = "show"
+        self._render_body()
+        if self._plan_first and data is not None:   # (a failed show stays on its error)
+            self._plan_first = False
+            self.action_plan()
+
+    def set_plan(self, data: Optional[dict], error: Optional[str]) -> None:
+        self._busy = False
+        self._plan, self._plan_err = data, error
+        self._view = "plan"
+        self._render_body()
+
+    # ── actions ──────────────────────────────────────────────────────────────────
+
+    def action_plan(self) -> None:
+        if not self.check_action("plan", ()):
+            return
+        self._busy = True
+        self._allow_shared = False
+        self.query_one("#weights-body", Static).update(
+            "Working out exactly what a removal would delete… (weights.sh remove --dry-run)")
+        self.refresh_bindings()
+        self.app.run_weights_plan(self, self._slug, allow_shared=False)  # type: ignore[attr-defined]
+
+    def action_allow_shared(self) -> None:
+        if not self.check_action("allow_shared", ()):
+            return
+        self._busy = True
+        self._allow_shared = True
+        self.refresh_bindings()
+        self.app.run_weights_plan(self, self._slug, allow_shared=True)  # type: ignore[attr-defined]
+
+    def action_back(self) -> None:
+        if not self.check_action("back", ()):
+            return
+        self._view = "show"
+        self._plan = None
+        self._allow_shared = False
+        self._render_body()
+
+    def action_remove(self) -> None:
+        if not self.check_action("remove", ()):
+            return
+        p = self._plan or {}
+        n = sum(1 for t in p.get("targets") or [] if not t.get("bookkeeping"))
+        if n:
+            summary = (f"remove {n} weight file(s) of {self._slug} — frees "
+                       f"{_gib_label(p.get('freed_bytes'))}"
+                       + (" (INCLUDING files other slugs need)" if self._allow_shared else ""))
+        else:   # the weights are already gone: only bookkeeping / empty folders are left
+            bk = len(p.get("targets") or [])
+            summary = (f"clear what is left of {self._slug}'s weights folder — {bk} bookkeeping "
+                       f"file(s), {len(p.get('dirs') or [])} empty folder(s); no weights left to free")
+        plan = self.app._data.weights_remove(  # type: ignore[attr-defined]
+            self._slug, digest=str(p.get("digest") or ""), allow_shared=self._allow_shared,
+            summary=summary)
+        self.app.pop_screen()
+        self.app.push_screen(ConfirmActionScreen(plan))
+
+    def action_dismiss(self) -> None:
+        self.app.pop_screen()
+
+    # ── render ───────────────────────────────────────────────────────────────────
+
+    def _render_body(self) -> None:
+        try:
+            body = self.query_one("#weights-body", Static)
+            title = self.query_one("#weights-title", Label)
+        except Exception:
+            return
+        if self._view == "plan":
+            title.update(f"Remove weights · {self._slug}  (dry run — nothing deleted yet)")
+            if self._plan_err or self._plan is None:
+                lines = [f"[red]dry run failed:[/red] {_markup_escape(self._plan_err or 'no data')}"]
+            else:
+                lines = _weights_plan_lines(self._plan)
+                lines.append("")
+                if self._removable():
+                    lines.append("  [bold]⏎[/bold] remove — asks once more · [bold]b[/bold] back · Esc close")
+                elif self._plan.get("exit") == 3:
+                    lines.append("  Other slugs need these files.  [bold]A[/bold] delete them anyway "
+                                 "(those slugs stop working until re-downloaded) · [bold]b[/bold] back")
+                else:
+                    lines.append("  [dim]Nothing can be removed here — see above.  b back · Esc close[/dim]")
+        else:
+            title.update(f"Weights · {self._slug}" + (f"  ({self._status})" if self._status else ""))
+            if self._show_err or self._show is None:
+                lines = [f"[red]weights.sh show failed:[/red] {_markup_escape(self._show_err or 'no data')}"]
+            else:
+                lines = _weights_show_lines(self._show)
+                lines += ["", "  [bold]x[/bold] remove… (dry run first) · Esc close"]
+        body.update("\n".join(lines))
+        self._copy_payload = "\n".join(Text.from_markup(ln).plain for ln in lines)
+        self.refresh_bindings()
+
+
 # ── Boot-log KV back-solve modal (producer ③ Gate · [K]) ───────────────────────
 
 
@@ -3169,9 +3577,26 @@ class ServeContext(NamedTuple):
     # ``--force`` folds in only on a GPU conflict, per the warned-Start path).
     force_required: bool = False
     weights_state: str = ""                     # present|partial|absent|downloading|unknown
+    # #1939 §4: what [p] "Add as pod" would do — cards, port, name, or why it
+    # can't (start and stop modes; None elsewhere, and the key stays hidden).
+    pod_offer: Optional[PodOffer] = None
+    # #1939: the cards Start names when other models run (the serve plan carries
+    # them), or why it names none. None outside start mode.
+    start_cards: Optional[StartCards] = None
 
 
 # ── Confirm modal (used for serve + scene + container writes) ────────────────────
+
+
+def _stays_up_text(rec: Optional[ReconcileResult], limit: int = 6) -> str:
+    """#1939: one line naming the running GPU containers a write leaves alone, so
+    a confirm says which models stay up, not only which ones stop. "" when none."""
+    ups = [c for c in (getattr(rec, "stays_up", None) or []) if getattr(c, "is_running", True)]
+    if not ups:
+        return ""
+    names = [f"{c.slug or c.name}" + (f" (GPU {c.gpus})" if c.gpus else "") for c in ups]
+    more = f" +{len(names) - limit} more" if len(names) > limit else ""
+    return "  [green]stays up:[/green] " + ", ".join(names[:limit]) + more
 
 
 class ConfirmActionScreen(ModalScreen):
@@ -3251,6 +3676,9 @@ class ConfirmActionScreen(ModalScreen):
         # for a download in flight.  Disjoint with start/stop via check_action
         # (mode-gated), same proven pattern as the dual confirm/start enter.
         Binding("enter", "download", "Download", show=True, priority=True),
+        # #1814 follow-up: [x] this slug's weights → WeightsScreen's dry run (only
+        # while they're on disk and not serving; see _weights_removable).
+        Binding("x", "remove_weights", "Remove weights", show=True),
         Binding("k", "stop", "Stop", show=True, priority=True),
         Binding("k", "cancel_download", "Cancel download", show=True, priority=True),
         Binding("f", "force", "Force", show=True, priority=True),
@@ -3260,13 +3688,18 @@ class ConfirmActionScreen(ModalScreen):
         # registry row carries a 'thinking' sampler profile.  [t] cycles
         # inherit → force-on → force-off; [r] resets the sampler to the card
         # row (offered while thinking resolves ON); [T] persists the CURRENT
-        # choice as the model's .env default (#1014 follow-up — the pin
+        # choice as the model's saved default (#1014 follow-up — the pin
         # switch.sh resolves into ENABLE_THINKING on later launches).  Keys
         # checked against this modal's existing set (enter/k/f/a/escape):
         # t, r and shift-t are free.
         Binding("t", "cycle_thinking", "thinking", show=True),
         Binding("r", "reset_sampler", "reset sampler", show=True),
         Binding("T", "persist_thinking", "save as default", show=True),
+        # #1939 §4: [p] serves the slug as a POD next to what's running, on the
+        # free cards the card names, instead of replacing the Catalog model. Start
+        # and stop (the serving slug: a second copy) modes, only when the card has
+        # an offer (see _render_serve_card).
+        Binding("p", "add_as_pod", "Add as pod", show=True, priority=True),
         Binding("escape", "cancel", "Cancel", show=True),
     ]
 
@@ -3297,8 +3730,8 @@ class ConfirmActionScreen(ModalScreen):
         )
         # Tri-state thinking toggle (#1014 L3) — per-launch choice, defaulting
         # to inherit (the entrypoint's own ENABLE_THINKING=false default).
-        # [T] can PERSIST the choice as CLUB3090_THINKING_<MODEL> in the repo
-        # .env (the --set-default mechanism); switch.sh resolves that pin into
+        # [T] can PERSIST the choice as CLUB3090_THINKING_<MODEL> in the
+        # club-3090 settings (#1466); switch.sh resolves that pin into
         # ENABLE_THINKING=true/false on every later launch of the model
         # (#1014 follow-up), so the persistence outlives this session.
         self._thinking: str = "inherit"          # inherit | on | off
@@ -3306,18 +3739,18 @@ class ConfirmActionScreen(ModalScreen):
 
     def _act8_ships_int8(self) -> bool:
         """True iff this slug SHIPS int8 activations (registry act_format ==
-        "int8", #1010) — the serve-default already carries VLLM_MARLIN_INPUT_DTYPE,
-        so an 'enable' opt-in would be a no-op labelled backwards."""
+        "int8", #1010) — the serve-default already turns them on, so an 'enable'
+        opt-in would be a no-op labelled backwards."""
         row = getattr(getattr(self._serve_ctx, "entry", None), "row", None)
         return str(getattr(row, "act_format", "") or "") == "int8"
 
     def _act8_gate_capable(self) -> bool:
         """True iff the slug's compose wires the #1008 `W4A8=${W4A8:-…}` gate,
-        i.e. OFF is expressible as an env var. Absence of VLLM_MARLIN_INPUT_DTYPE
-        is the only 'off' (vLLM validates it against {int8, fp8}, empty string
-        included), so a ship-int8 slug whose compose hardcodes the dtype instead
-        renders int8 as a FIXED property. Sniffs the compose once off the repo
-        tree; unreadable/unknown → False."""
+        i.e. OFF is expressible as an env var. A ship-int8 slug whose compose
+        hardcodes int8 activations instead (vllm/thinkingcap-dual-w4a8 sets
+        --quantization humming and its int8 input config outright) renders int8
+        as a FIXED property. Sniffs the compose once off the repo tree;
+        unreadable/unknown → False."""
         if self._act8_gate is None:
             self._act8_gate = False
             rel = str(
@@ -3436,11 +3869,11 @@ class ConfirmActionScreen(ModalScreen):
 
     # ── persisted thinking pin (#1014 follow-up) ────────────────────────────────
     #
-    # [T] writes the CURRENT tri-state choice as CLUB3090_THINKING_<MODEL> into
-    # the repo .env — the same write --set-default performs for
-    # CLUB3090_DEFAULT_<MODEL> (switch.sh env_set_key: upsert, all other lines
-    # preserved). switch.sh's launch path reads the pin back and injects
-    # ENABLE_THINKING accordingly, so the modal choice survives the session.
+    # [T] stores the CURRENT tri-state choice as CLUB3090_THINKING_<MODEL> in the
+    # club-3090 settings (club3090.env, through the one writer — #1466), the
+    # store switch.sh reads: its launch path resolves the pin (the shell wins)
+    # and injects ENABLE_THINKING accordingly, so the modal choice survives the
+    # session. An old pin in the repo .env is read last, so the stored one wins.
 
     def _thinking_model(self) -> str:
         """The MODEL-id this serve belongs to (the pin is per-model, like
@@ -3455,68 +3888,65 @@ class ConfirmActionScreen(ModalScreen):
         suffix = "".join(c if c.isalnum() else "_" for c in self._thinking_model()).upper()
         return f"CLUB3090_THINKING_{suffix}"
 
-    def _repo_env_set_key(self, key: str, value: str) -> bool:
-        """Upsert KEY=VALUE in <repo>/.env — the Python mirror of switch.sh's
-        env_set_key (--set-default's write path): replace any existing
-        assignment for KEY (with or without ``export``), else append; every
-        other line is preserved; the file is created when absent.  False when
-        there is no repo root to write to."""
-        from pathlib import Path as _Path
+    def _pin_notify(self, message: str, severity: str = "information") -> None:
+        """Toast via the app when mounted (tests build this modal bare)."""
+        try:
+            self.app.notify(message, title="Thinking default", severity=severity, timeout=6)
+        except Exception:
+            pass
+
+    def _save_thinking_pin(self, key: str, value: str) -> bool:
+        """Store KEY=VALUE in club3090.env through the one writer (replaces any
+        existing assignment, keeps every other line). False — with the reason
+        shown — when the store refuses or can't be written, or when there is no
+        repo root (a bare modal)."""
+        from rich.markup import escape
+
+        from . import settings_store as _ss
 
         if self._repo_root is None:
             return False
-        envf = _Path(self._repo_root) / ".env"
-        lines: list[str] = []
-        if envf.is_file():
-            try:
-                lines = envf.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                lines = []
-        pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=")
-        kept = [ln for ln in lines if not pat.match(ln)]
-        kept.append(f"{key}={value}")
         try:
-            envf.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        except OSError:
+            _ss.save({key: value})
+        except _ss.SettingsError as e:
+            self._pin_notify(f"Not saved: {escape(str(e))}", "error")
             return False
+        if _ss.source(key, self._repo_root) == "shell":
+            self._pin_notify(
+                f"Saved, but {key} is also set in your shell, which wins for this "
+                "session and for launches from it.", "warning")
         return True
 
+    def _thinking_persisted_source(self) -> str:
+        """Where the effective pin comes from (shell / club3090.env / secrets.env
+        / repo .env), '' when unset or without a repo root."""
+        from . import settings_store as _ss
+
+        if self._repo_root is None:
+            return ""
+        return _ss.source(self._thinking_pin_key(), self._repo_root) or ""
+
     def _thinking_persisted(self) -> str:
-        """The model's persisted thinking pin read back from <repo>/.env:
-        'on' | 'off' | '' (absent/unreadable/unparseable → treated as none).
-        Tolerant of an optional ``export`` prefix and CRLF, matching switch.sh's
-        loader."""
-        from pathlib import Path as _Path
+        """The model's thinking pin as switch.sh resolves it (the loader: the
+        shell, the club-3090 settings, then the repo .env): 'on' | 'off' | ''
+        (absent / unparseable → none; no repo root → none)."""
+        from . import settings_store as _ss
 
         key = self._thinking_pin_key()
         if not key.startswith("CLUB3090_THINKING_") or self._repo_root is None:
             return ""
-        try:
-            text = (_Path(self._repo_root) / ".env").read_text(
-                encoding="utf-8", errors="replace"
-            )
-        except OSError:
-            return ""
-        prefix = f"{key}="
-        for raw in text.splitlines():
-            line = raw.strip().rstrip("\r")
-            if line.startswith("export "):
-                line = line[len("export "):].strip()
-            if not line.startswith(prefix):
-                continue
-            val = line[len(prefix):].strip().strip('"').strip("'").lower()
-            return val if val in ("on", "off") else ""
-        return ""
+        val = (_ss.get(key, self._repo_root) or "").strip().lower()
+        return val if val in ("on", "off") else ""
 
     def action_persist_thinking(self) -> None:
         """[T] → persist the CURRENT thinking choice as the model's default
         (#1014 follow-up).  inherit offers nothing to persist (check_action
-        hides the key); on/off upsert the pin and refresh the card so the
+        hides the key); on/off store the pin and refresh the card so the
         persisted line reflects the new value.  A no-op when the repo root is
         unknown — never a silent fake success."""
         if not self._thinking_capable() or self._thinking not in ("on", "off"):
             return
-        if self._repo_env_set_key(self._thinking_pin_key(), self._thinking):
+        if self._save_thinking_pin(self._thinking_pin_key(), self._thinking):
             self._render_serve_card()
 
     def _thinking_env_pairs(self) -> list[str]:
@@ -3569,8 +3999,8 @@ class ConfirmActionScreen(ModalScreen):
         """The serve-card lines for the thinking knob — pure over modal state,
         so tests assert the rendered contract directly.  [] where the knob is
         not offered (profile-less slug / non-START mode) → no toggle rendered.
-        The trailing line surfaces the PERSISTED pin (#1014 follow-up) read
-        back from the repo .env when readable."""
+        The trailing line surfaces the PERSISTED pin (#1014 follow-up) as
+        switch.sh resolves it, and where it comes from."""
         if not self._thinking_capable():
             return []
         prof = self._thinking_profiles() or {}
@@ -3615,12 +4045,14 @@ class ConfirmActionScreen(ModalScreen):
         # later launches. inherit has nothing to save ([T] is gated off there).
         persisted = self._thinking_persisted()
         disp = persisted if persisted else "none"
+        src = self._thinking_persisted_source() if persisted else ""
+        where = f" from {src}" if src else ""
         suffix = (
             f" · \\[T] save '{self._thinking}' as default"
             if self._thinking != "inherit"
             else ""
         )
-        lines.append(f"  [dim]persisted default: {disp} ({self._thinking_pin_key()}){suffix}[/dim]")
+        lines.append(f"  [dim]persisted default: {disp} ({self._thinking_pin_key()}){where}{suffix}[/dim]")
         return lines
 
     # ── presentation predicates ───────────────────────────────────────────────────
@@ -3710,7 +4142,13 @@ class ConfirmActionScreen(ModalScreen):
             return
         # Re-run the gate (fresh detect) before enabling any commit affordance.
         self._set_force_binding_label(self._force_label())   # footer override label
-        self.app.run_reconcile_for_modal(self, self._plan)  # type: ignore[attr-defined]
+        # Gate the plan this card would DISPATCH: in stop mode that is the targeted
+        # Stop (#1939), so the card can say which models stay up.
+        gate_plan = self._plan
+        ctx = self._serve_ctx
+        if self._is_serve and ctx is not None and ctx.mode == "stop" and ctx.stop_plan is not None:
+            gate_plan = ctx.stop_plan
+        self.app.run_reconcile_for_modal(self, gate_plan)  # type: ignore[attr-defined]
         self.refresh_bindings()
 
     def _serve_slug(self) -> str:
@@ -3756,13 +4194,11 @@ class ConfirmActionScreen(ModalScreen):
         _hw_warn = ""
         fv = getattr(entry, "fit", None) if entry is not None else None
         if fv is not None and getattr(fv, "verdict", "") == "incompatible-hw":
-            req = getattr(fv, "required_sm", None)
             got = getattr(fv, "card_sm", None)
-            req_s = f"sm ≥ {req:g}" if req is not None else "a newer GPU architecture"
             got_s = f" — this rig's card is sm_{got:g}" if got is not None else ""
             _hw_warn = (
-                f"  [red]⊘ no compatible hardware detected[/red] — this slug requires "
-                f"[bold]{req_s}[/bold] (Hopper/Blackwell class){got_s}.\n"
+                f"  [red]⊘ no compatible hardware detected[/red] — this slug "
+                f"[bold]{fv.hw_requirement()}[/bold]{got_s}.\n"
                 "  [yellow]It will NOT boot on this machine.[/yellow] You can still "
                 "download the weights\n"
                 "  (e.g. to stage them for another rig), but serving here will be refused.\n\n"
@@ -3783,16 +4219,81 @@ class ConfirmActionScreen(ModalScreen):
         )
         warn = ""
         if (getattr(entry, "weights_state", "") or "") == WEIGHTS_PARTIAL:
-            warn = "  [yellow]⚠ partial download on disk — Download resumes it[/yellow]\n"
+            warn = ("  [yellow]⚠ partial download on disk — Download resumes it[/yellow]"
+                    "  [dim]· \\[x] removes it instead[/dim]\n")
+        dest = self._weights_location(w)
         return (
             f"  [bold]{slug}[/bold]   [dim]weights not on disk[/dim]\n"
             f"{_hw_warn}"
             f"  repo   [dim]{w.hf_repo}[/dim]   ({size})\n"
-            f"{disk}\n"
+            + (f"  to     [dim]{dest}[/dim]\n" if dest else "")
+            + f"{disk}\n"
             f"{warn}\n"
             "  [dim]⏎ Download (streams in the background, progress in the list) · "
             "Esc Cancel[/dim]"
         )
+
+    # ── the slug's weights on this disk (#1814 follow-up) ─────────────────────────
+
+    def _weights_location(self, meta: Any) -> str:
+        """The folder the catalog's on-disk check reads for ``meta``: the model dir
+        + the recipe's subdir (+ the glob's own folder when it names one, the
+        shared-parent layout weights_state_for probes).  Escaped for markup; ""
+        when there's no recipe or no model dir to join."""
+        from pathlib import Path as _Path, PurePosixPath as _PPath
+        if meta is None or not getattr(meta, "subdir", ""):
+            return ""
+        try:
+            p = _Path(self.app._data.weights_model_dir()) / meta.subdir  # type: ignore[attr-defined]
+        except Exception:
+            return ""
+        sub = str(_PPath(getattr(meta, "verify_glob", "") or "").parent)
+        if sub not in ("", "."):
+            p = p / sub
+        return _markup_escape(str(p))
+
+    def _weights_removable(self) -> bool:
+        """[x] Remove weights — offered while the slug's weights (or part of them)
+        are on disk and the card isn't for the slug that's serving them: Start mode
+        with them present, or Download mode over a partial download.  Not while
+        serving (stop mode) or downloading; weights.sh refuses those anyway."""
+        ctx = self._serve_ctx
+        if ctx is None or ctx.entry is None:
+            return False
+        ws = getattr(ctx.entry, "weights_state", "") or ""
+        return ((ctx.mode == "start" and ws == WEIGHTS_PRESENT)
+                or (ctx.mode == "download" and ws == WEIGHTS_PARTIAL))
+
+    def _weights_card_lines(self, entry: Any) -> list[str]:
+        """Where this slug's weights live on this disk, from cached fields: the
+        recipe's folder with its state and size, and each companion the registry
+        lists (a drafter, a vision projector).  [x] opens the full view
+        (weights.sh show), which is the authority on what a removal touches."""
+        w = getattr(entry, "weights", None)
+        ws = getattr(entry, "weights_state", "") or ""
+        loc = self._weights_location(w)
+        if not loc:
+            return ["  [bold]weights[/bold] [dim]not in the weights catalog — "
+                    "the compose names its own files[/dim]"]
+        state = {
+            WEIGHTS_PRESENT: "[green]● on disk[/green]",
+            WEIGHTS_PARTIAL: "[yellow]⚠ partial[/yellow]",
+            WEIGHTS_ABSENT: "[dim]not on disk[/dim]",
+        }.get(ws, "")
+        size = f"  [dim]~{w.size_gb:.0f} GB[/dim]" if getattr(w, "size_gb", None) else ""
+        lines = [f"  [bold]weights[/bold] {loc}  {state}{size}".rstrip()]
+        index = getattr(self.app._data, "_weights_index_cache", None) or {}  # type: ignore[attr-defined]
+        for ck in getattr(entry, "weights_companions", None) or []:
+            cvar = ck.split(":", 1)[1] if ":" in ck else ck
+            cloc = self._weights_location(index.get((entry.model, cvar)))
+            if cloc:
+                lines.append(f"          + {cloc}  [dim]({_markup_escape(cvar)})[/dim]")
+        if self._weights_removable():
+            lines.append("          [dim]\\[x] remove weights — a dry run first lists "
+                         "exactly what goes[/dim]")
+        elif self._serve_mode == "stop" and ws == WEIGHTS_PRESENT:
+            lines.append("          [dim]serving now — stop it before removing its weights[/dim]")
+        return lines
 
     # ── SERVE card (immediate, then reconcile-enriched) ───────────────────────────
 
@@ -3836,15 +4337,15 @@ class ConfirmActionScreen(ModalScreen):
                     fit_line += f" / {float(fv.band_gb):.1f} GiB band"
             lines.append(f"  [bold]fit[/bold]    {fit_line}")
             if fv.verdict == "incompatible-hw":
-                req = fv.required_sm
                 got = fv.card_sm
-                req_s = f"sm ≥ {req:g}" if req is not None else "a newer GPU architecture"
                 got_s = f" — this rig's card is sm_{got:g}" if got is not None else ""
                 lines.append(
-                    f"  [red]⊘ no compatible hardware detected[/red] — requires "
-                    f"{req_s} (Hopper/Blackwell class){got_s}. "
+                    f"  [red]⊘ no compatible hardware detected[/red] — "
+                    f"{fv.hw_requirement()}{got_s}. "
                     "[yellow]Serving here will NOT boot.[/yellow]"
                 )
+            # Where the weights live on this disk, and [x] to remove them (#1814).
+            lines.extend(self._weights_card_lines(entry))
             # int8-activation knob (#609/#1010) — three shapes by slug class:
             # "optin" (16bit + capable, the classic enable), "inverted" (ships
             # int8 + W4A8 gate → ON default, [a] disables via W4A8=0), "fixed"
@@ -3858,7 +4359,7 @@ class ConfirmActionScreen(ModalScreen):
                 if self._act8_on:
                     lines.append(
                         "  [bold]int8 acts[/bold] [green]ON[/green] "
-                        "([green]VLLM_MARLIN_INPUT_DTYPE=int8[/green] — W4A8 prefill "
+                        "([green]W4A8=1[/green] — W4A8 prefill "
                         f"win, quality-tied ⚑{learn}) · \\[a] toggle"
                     )
                 else:
@@ -3882,7 +4383,7 @@ class ConfirmActionScreen(ModalScreen):
             elif mode == "fixed":
                 lines.append(
                     "  [bold]int8 acts[/bold] [green]ON[/green] (shipped — compose "
-                    "hardcodes [green]VLLM_MARLIN_INPUT_DTYPE=int8[/green], no launch "
+                    "hardcodes [green]int8 activations[/green], no launch "
                     f"knob ⚑{learn})"
                 )
             # Tri-state thinking toggle (#1014 L3) — rendered ONLY for slugs
@@ -3903,6 +4404,25 @@ class ConfirmActionScreen(ModalScreen):
                 "  [yellow]⚠ experimental — Force Start serves an UNVALIDATED "
                 "config (not gate-passed).[/yellow]"
             )
+        # #1939 §4: the other way to serve it — a pod next to what's running. The
+        # reconcile line below says what Start stops; this says what a pod would.
+        off = ctx.pod_offer if ctx is not None and ctx.mode in ("start", "stop") else None
+        if off is not None:
+            if off.blocked:
+                lines.append(f"  [bold]p[/bold] Add as pod  [dim]unavailable: {off.blocked}[/dim]")
+            else:
+                cards = ",".join(str(c) for c in off.cards)
+                lines.append(
+                    f"  [bold]p[/bold] Add as pod  runs alongside as pod [bold]{off.name}[/bold] "
+                    f"on GPU {cards}, port {off.port}; stops nothing"
+                )
+        # #1939: the cards Start serves on when other models run (the gate and
+        # switch.sh's preflight check only those), or why it checks every card.
+        sc = ctx.start_cards if ctx is not None and ctx.mode == "start" else None
+        if sc is not None and sc.cards:
+            lines.append(f"  [bold]⏎[/bold] Start  on GPU {','.join(str(c) for c in sc.cards)}")
+        elif sc is not None and sc.note:
+            lines.append(f"  [bold]⏎[/bold] Start  [dim]checks every GPU: {sc.note}[/dim]")
         # The reconcile / teardown line — a placeholder until the detect lands.
         lines.append("")
         lines.append(self._reconcile_line())
@@ -3920,22 +4440,39 @@ class ConfirmActionScreen(ModalScreen):
         ctx = self._serve_ctx
         if rec is None:
             return "  [dim]checking rig state…[/dim]"
+        stays = _stays_up_text(rec)
         if ctx is not None and ctx.mode == "stop":
             con = ctx.serving_container or self._serve_slug() or "the running model"
-            return f"  [yellow]⏹ stops[/yellow] container [red]{con}[/red] (frees its GPUs)"
+            frees = f"GPU {', '.join(map(str, rec.pending_gpus))}" if (
+                rec.target and rec.pending_gpus) else "its GPUs"
+            return (f"  [yellow]⏹ stops[/yellow] container [red]{con}[/red] (frees {frees})"
+                    + (f"\n{stays}" if stays else ""))
+        replaced = [
+            f"[red]{c.slug or c.name}[/red]" + (f" on GPU {c.gpus}" if c.gpus else "")
+            for c in (getattr(rec, "replaces", None) or [])
+        ]
+        if rec.safe and replaced:
+            # #1939: a Start on named cards. switch.sh stops the Catalog model it
+            # last started, wherever it runs, then checks the named cards.
+            return (f"  [yellow]⏹ replaces[/yellow] {', '.join(replaced)} (the Catalog model);"
+                    f" nothing else in the way."
+                    + (f"\n{stays}" if stays else ""))
         if rec.safe:
-            return "  [green]● gate clear[/green] — GPU free, nothing to tear down."
+            return ("  [green]● gate clear[/green] — GPU free, nothing to tear down."
+                    + (f"\n{stays}" if stays else ""))
         # START with a conflict → warn that Start performs teardown-then-serve.
-        parts: list[str] = []
+        parts: list[str] = list(replaced)
         for c in rec.conflicts:
-            g = f" on GPU {c.gpus}" if c.gpus else ""
+            g = f" on GPU {c.gpus}" if c.gpus else (
+                "" if rec.card_map_ok else " (cards unknown)")
             parts.append(f"[red]{c.slug or c.name}[/red]{g}")
         for gc in rec.gpu_conflicts:
             parts.append(f"[red]GPU{gc.gpu_index}[/red] ({gc.mem_used_mib} MiB)")
         for inst in rec.estate_claims:
             parts.append(f"estate [red]{inst.get('name', '?')}[/red] (GPU {inst.get('gpus', [])})")
         who = ", ".join(parts) if parts else "the running model"
-        return f"  [yellow]⚠ Starting this will STOP[/yellow] {who} — then serve."
+        return (f"  [yellow]⚠ Starting this will STOP[/yellow] {who} — then serve."
+                + (f"\n{stays}" if stays else ""))
 
     def _primary_conflict_name(self) -> str:
         """A SHORT, markup-free name for the model a warned-Start would stop —
@@ -3992,11 +4529,13 @@ class ConfirmActionScreen(ModalScreen):
                 # switch.sh needs --force); "(stops <model>)" appended when a live
                 # model holds the GPU.  Both are the SAME --force re-issue.
                 verb = "Force Start" if ctx.force_required else "Start"
-                label = (
-                    f"{verb} (stops {self._primary_conflict_name()})"
-                    if self._has_conflict
-                    else verb
-                )
+                rep = [c.slug or c.name for c in (getattr(rec, "replaces", None) or [])]
+                if self._has_conflict:
+                    label = f"{verb} (stops {self._primary_conflict_name()})"
+                elif rep:
+                    label = f"{verb} (replaces {rep[0]})"
+                else:
+                    label = verb
                 self._set_start_binding_label(label)
             # The destructive Start/Stop is now safe to ENABLE (the fresh detect
             # landed).  Footer reflects it via check_action.
@@ -4012,15 +4551,26 @@ class ConfirmActionScreen(ModalScreen):
         lines: list[str] = [f"  [bold]Command[/bold]  {' '.join(self._plan.cmd)}"]
         wanted = ", ".join(str(g) for g in rec.pending_gpus) if rec.pending_gpus else "—"
         lines.append(f"  [bold]GPUs[/bold]     {wanted}")
+        stays = _stays_up_text(rec)
 
         if rec.safe:
             lines.append("")
-            lines.append("  [green]● gate clear[/green] — nothing live overlaps the requested GPUs.")
+            if rec.target:
+                # A stop / restart of ONE container (#1939): say what it does to
+                # that one, and that the rest stay up.
+                op = self._plan.cmd[1] if len(self._plan.cmd) > 1 else ""
+                verb = {"stop": "⏹ stops", "restart": "↻ restarts"}.get(op, "acts on")
+                lines.append(f"  [yellow]{verb}[/yellow] container [red]{rec.target}[/red] only.")
+            else:
+                lines.append("  [green]● gate clear[/green] — nothing live overlaps the requested GPUs.")
+            if stays:
+                lines.append(stays)
         else:
             lines.append("")
             lines.append("  [yellow]⚠ this will tear down / collide with:[/yellow]")
             for c in rec.conflicts:
-                g = f" (GPU {c.gpus})" if c.gpus else ""
+                g = f" (GPU {c.gpus})" if c.gpus else (
+                    "" if rec.card_map_ok else " (cards unknown)")
                 slug = f"  [{c.slug}]" if c.slug else ""
                 lines.append(f"    • container [red]{c.name}[/red]{g}{slug}")
             for gc in rec.gpu_conflicts:
@@ -4033,6 +4583,8 @@ class ConfirmActionScreen(ModalScreen):
                 lines.append(f"    • estate instance [red]{name}[/red] (GPU {gpus})")
             if rec.note:
                 lines.append(f"  [dim]{rec.note}[/dim]")
+            if stays:
+                lines.append(stays)
             lines.append("")
             lines.append(
                 f"  [dim]Confirm is disabled — press [cyan]f[/cyan] to "
@@ -4124,11 +4676,20 @@ class ConfirmActionScreen(ModalScreen):
                 return mode == "download"
             if action == "cancel_download":
                 return mode == "downloading"
+            # A DISK read first (the dry run), never a GPU write — no reconcile gate.
+            if action == "remove_weights":
+                return self._weights_removable()
             # Start/Stop need the fresh detect to have resolved (GPU writes).
             if action == "stop":
                 return bool(resolved and mode == "stop")
             if action == "start":
                 return bool(resolved and mode == "start")
+            # #1939 §4: [p] opens the pod's own modal and then its own gated
+            # confirm on the pod's cards, so it needs no resolved detect here.
+            # On the serving slug's card (stop) it adds a second copy as a pod.
+            if action == "add_as_pod":
+                off = ctx.pod_offer if ctx is not None else None
+                return bool(mode in ("start", "stop") and off is not None and not off.blocked)
             # W4A8 int8-activation toggle — only where the card binds [a]:
             # the classic opt-in OR the inverted ship-int8 toggle (#609/#1010).
             if action == "toggle_act8":
@@ -4150,14 +4711,14 @@ class ConfirmActionScreen(ModalScreen):
             return True
         if action == "toggle_act8":
             return False
-        if action in ("cycle_thinking", "reset_sampler", "persist_thinking"):
+        if action in ("cycle_thinking", "reset_sampler", "persist_thinking", "add_as_pod"):
             return False
         if action == "confirm":
             return bool(resolved and rec.safe)
         if action == "force":
             return bool(resolved and not rec.safe)
-        # stop/start/download/cancel_download never apply in the legacy modal.
-        if action in ("stop", "start", "download", "cancel_download"):
+        # stop/start/download/cancel_download/remove_weights never apply in the legacy modal.
+        if action in ("stop", "start", "download", "cancel_download", "remove_weights"):
             return False
         return True
 
@@ -4206,6 +4767,17 @@ class ConfirmActionScreen(ModalScreen):
         self.app.pop_screen()
         self.app.start_download(ctx.entry)  # type: ignore[attr-defined]
 
+    def action_add_as_pod(self) -> None:
+        """p → serve the slug as a pod next to what's running (#1939 §4). Closes
+        this card and opens the pod modal pre-filled from the offer; the write
+        then goes through its own confirm, gated on the pod's cards."""
+        ctx = self._serve_ctx
+        off = ctx.pod_offer if ctx is not None else None
+        if ctx is None or ctx.mode not in ("start", "stop") or off is None or off.blocked:
+            return
+        self.app.pop_screen()
+        self.app.open_add_as_pod(off)  # type: ignore[attr-defined]
+
     def action_cancel_download(self) -> None:
         """k in downloading mode → cancel the in-flight download (Esc just closes,
         leaving it running)."""
@@ -4214,6 +4786,17 @@ class ConfirmActionScreen(ModalScreen):
             return
         self.app.pop_screen()
         self.app.cancel_download(ctx.entry.slug)  # type: ignore[attr-defined]
+
+    def action_remove_weights(self) -> None:
+        """[x] → this slug's weights view, straight into its dry run (#1814): what
+        a removal would delete, what it frees, every refusal; ⏎ there hands the
+        plan to the confirm gate.  The card closes first, so the confirm doesn't
+        open over a card that still says the weights are on disk."""
+        if not self._weights_removable():
+            return
+        entry = self._serve_ctx.entry  # type: ignore[union-attr]
+        self.app.pop_screen()
+        self.app.push_screen(WeightsScreen(entry.slug, status=entry.status, plan_first=True))
 
     def action_toggle_act8(self) -> None:
         """[a] → flip the int8-activation toggle (#609/#1010). No-op where the
@@ -4227,21 +4810,21 @@ class ConfirmActionScreen(ModalScreen):
     def _with_act8_env(cmd: list[str], pairs: list[str]) -> list[str]:
         """Prepend `env K=V …` to a serve cmd (#609/#1010). switch.sh runs
         `docker compose`, which reads the env for the compose's passthrough
-        variables (`- VLLM_MARLIN_INPUT_DTYPE`, `- W4A8=${W4A8:-1}`) → the
-        container boots with them. Idempotent per pair."""
+        variables (`- W4A8=${W4A8:-1}`) → the container boots with them.
+        Idempotent per pair."""
         if all(p in cmd for p in pairs):
             return cmd
         return ["env", *pairs, *cmd]
 
     def _act8_env_prefix(self) -> list[str]:
         """Env pairs to inject per the toggle state (#609/#1010): opt-in ON →
-        VLLM_MARLIN_INPUT_DTYPE=int8; ship-int8 OFF → W4A8=0 (the #1008 gate —
-        absence of the dtype var can't turn int8 OFF on a slug that defaults it,
-        and vLLM rejects any explicit non-{int8,fp8} value). [] → launch with
-        the slug's own shipped defaults."""
+        W4A8=1; ship-int8 OFF → W4A8=0. Both ride the #1008 gate. Never
+        VLLM_MARLIN_INPUT_DTYPE: vLLM v0.34.0 removed that path and refuses to
+        start if the variable is set at all. [] → launch with the slug's own
+        shipped defaults."""
         mode = self._act8_mode()
         if mode == "optin" and self._act8_on:
-            return ["VLLM_MARLIN_INPUT_DTYPE=int8"]
+            return ["W4A8=1"]
         if mode == "inverted" and not self._act8_on:
             return ["W4A8=0"]
         return []
@@ -4269,11 +4852,11 @@ class ConfirmActionScreen(ModalScreen):
                 pairs += reset
                 tags.append("card-defaults-sampler")
         if pairs:
-            plan = ActionPlan(
-                kind=plan.kind, cmd=self._with_act8_env(plan.cmd, pairs),
+            # dataclasses.replace keeps every other field: the plan's cards and
+            # target (#1939), its env, its confirm / network flags.
+            plan = dataclasses.replace(
+                plan, cmd=self._with_act8_env(plan.cmd, pairs),
                 description=plan.description + " " + " ".join(tags),
-                is_write=plan.is_write, requires_reconcile=plan.requires_reconcile,
-                force=plan.force, force_reason=plan.force_reason,
             )
         if force and not plan.force:
             # Re-issue the plan as a forced one (with a surfaced reason) so the
@@ -4285,12 +4868,13 @@ class ConfirmActionScreen(ModalScreen):
                 if self._is_serve
                 else "user accepted teardown via Force override"
             )
-            plan = ActionPlan(
-                kind=plan.kind,
+            # dataclasses.replace, not a fresh ActionPlan: a rebuilt plan lost
+            # its cards and target (#1939), so a forced pod up gated on EVERY
+            # card and its teardown stopped every model on the rig.
+            plan = dataclasses.replace(
+                plan,
                 cmd=_with_force(plan),
                 description=plan.description + " (FORCED)",
-                is_write=plan.is_write,
-                requires_reconcile=plan.requires_reconcile,
                 force=True,
                 force_reason=reason,
             )
@@ -4305,6 +4889,26 @@ class ConfirmActionScreen(ModalScreen):
 
     def action_cancel(self) -> None:
         self.app.pop_screen()
+
+
+def _gpu_clock_text(gpu: Any) -> str:
+    """The GPU card's clock line: ``clock: 1,665 / 2,115 MHz`` (#1813).
+
+    A value the driver doesn't report is ``—`` — never 0, which would read as a
+    stalled card.  A busy card the driver is holding back gets a short tag,
+    ``(power cap)`` / ``(thermal)``, from ``clocks_event_reasons.active``.
+    """
+    def _mhz(v: Any) -> str:
+        return f"{v:,}" if isinstance(v, int) and not isinstance(v, bool) else "—"
+
+    cur = getattr(gpu, "clock_sm_mhz", None)
+    peak = getattr(gpu, "clock_max_sm_mhz", None)
+    text = f"clock: {_mhz(cur)} / {_mhz(peak)} MHz"
+    tag = throttle_tag(getattr(gpu, "clock_event_reasons", None),
+                       busy=(getattr(gpu, "utilization", 0) or 0) > 0)
+    if tag:
+        text += f" [yellow]({tag})[/yellow]"
+    return text
 
 
 def _with_force(plan: ActionPlan) -> list[str]:
@@ -4362,6 +4966,9 @@ class OperateOrchPane(Container):
         margin: 0 1 1 1;
         color: $text;
     }
+    OperateOrchPane #models-box {
+        height: auto;
+    }
     OperateOrchPane #scene-heading {
         text-style: bold;
         padding: 0 1;
@@ -4407,10 +5014,23 @@ class OperateOrchPane(Container):
                 yield Label("GPU1", classes="gpu-card-title")
                 yield Static("[dim]querying nvidia-smi…[/dim]", id="gpu1-bar")
             yield Static("[dim]reading estate…[/dim]", id="serving-line")
-            # C1 (#610 Phase C): pods (estate instances) grouped with their
-            # GPUs stacked + a placement health badge. Shown only when the
-            # estate file declares ≥1 pod; empty otherwise.
+            # #1939: every model on the rig — the estate's pods (up or down) and
+            # any engine started another way (switch.sh / the Catalog) — one row
+            # each, with its cards, port, state and (pods) placement badge.  ⏎ on
+            # a row opens its action card (up / down / restart / logs / remove /
+            # make it the target).  #pod-view is the header line above it.
             yield Static("", id="pod-view")
+            models_table: DataTable = DataTable(
+                id="models-table", zebra_stripes=True, show_cursor=True
+            )
+            models_table.cursor_type = "row"
+            models_table.display = False
+            # Its own box, so it is never a SIBLING of #scene-table: when this
+            # pane hides, Textual moves a focused table's focus to a focusable
+            # sibling, and focus landing in a hidden TabPane makes TabbedContent
+            # switch back to it (leaving Orchestration snapped back to it).
+            with Container(id="models-box"):
+                yield models_table
             yield Static("[dim]reading health.sh…[/dim]", id="doctor-line")
             yield Label("Scenes  [dim](⏎ to switch — gated)[/dim]", id="scene-heading")
             scene_table: DataTable = DataTable(
@@ -4428,7 +5048,7 @@ class OperateOrchPane(Container):
             )
             yield Label(
                 "[dim]\\[k] stop this model   \\[b] restart serving   \\[n] switch model   "
-                "\\[⏎] switch scene   \\[o] stop all   \\[c] power cap… "
+                "\\[⏎] a model: its card · a scene: switch   \\[o] stop all   \\[c] power cap… "
                 "(default / clear / custom) — all writes confirm-gated   "
                 "(per-service start/stop → Containers tab)[/dim]",
                 id="orch-hint",
@@ -4441,6 +5061,13 @@ class OperateOrchPane(Container):
         t = self.query_one("#scene-table", DataTable)
         t.add_columns("Scene", "Group", "GPUs", "Services")
         self._scenes: list[Scene] = []
+        mt = self.query_one("#models-table", DataTable)
+        mt.add_columns(" ", "Model", "Kind", "Slug", "GPUs", "Port", "State")
+        # #1939: the rows behind #models-table, the selected target's container,
+        # and the last rendered signature (skip-if-unchanged keeps the cursor).
+        self._model_rows: list[ModelRow] = []
+        self._target_container: str = ""
+        self._models_sig: Optional[tuple] = None
         # #11-ext — per-service running states for the HIGHLIGHTED scene, so the
         # preview can render a live status bullet (● running · ○ stopped) per
         # service.  Read-only for now (per-service actions live in the Containers
@@ -4616,52 +5243,124 @@ class OperateOrchPane(Container):
             return ""
         return "\n   " + "  ·  ".join(bits)
 
+    def card_map(self) -> dict[str, set[int]]:
+        """container -> the cards it holds, from the last telemetry read (#1939).
+        {} until telemetry has been read (or when its attribution failed)."""
+        tel = getattr(self, "_last_telemetry", None)
+        out: dict[str, set[int]] = {}
+        for idx, apps in (getattr(tel, "gpu_apps", None) or {}).items():
+            if idx is None:
+                continue
+            for app in apps or []:
+                name = getattr(app, "container", "") or ""
+                if name:
+                    out.setdefault(name, set()).add(int(idx))
+        return out
+
+    def set_target(self, container: str) -> None:
+        """Mark the selected target's row (#1939)."""
+        if container != getattr(self, "_target_container", ""):
+            self._target_container = container
+            if getattr(self, "_last_state", None) is not None:
+                try:
+                    self._populate_pods(self._last_state)
+                except Exception:
+                    pass
+
+    def selected_model(self) -> Optional[ModelRow]:
+        try:
+            t = self.query_one("#models-table", DataTable)
+        except Exception:
+            return None
+        rows = getattr(self, "_model_rows", []) or []
+        idx = t.cursor_row
+        if t.display and 0 <= idx < len(rows):
+            return rows[idx]
+        return None
+
+    _MODEL_STATE_CELL: dict[str, str] = {
+        "serving": "[green]● serving[/green]",
+        "booting": "[yellow]◐ booting[/yellow]",
+        "down": "[dim]○ down[/dim]",
+        "crashed": "[red]✗ crashed[/red]",
+        "unknown": "[yellow]? liveness unknown[/yellow]",
+    }
+
     def _populate_pods(self, state: EstateState) -> None:
-        """C1 (#610 Phase C): render the estate's PODS (instances) grouped —
-        each pod header (name · slug · :port · state · placement badge) with
-        its member GPUs stacked beneath, and a trailing 'free GPUs' line. Reads
-        the `active_estate.instances` block of the report-state poll (which now
-        carries the per-instance placement verdict, D3). With no pods yet it
-        still shows a one-line affordance ([N] new pod) so the feature is
-        discoverable on a fresh (empty-estate) setup."""
+        """#1939 (was C1, #610 Phase C): every model on the rig in one list — the
+        estate's pods (name · slug · cards · :port · state · placement badge),
+        then each engine container that isn't a pod, marked as such.  A header
+        line counts them and names the FREE cards: a card held by any model is
+        not free, whether or not a pod claims it.  With nothing on the rig it
+        still shows the create key ([N] new pod) so the feature is discoverable."""
         view = self.query_one("#pod-view", Static)
-        est = (getattr(state, "estate_report", None) or {}).get("active_estate") or {}
-        instances = est.get("instances") if isinstance(est, dict) else None
-        if not instances:
-            # Discoverability: no pods is the DEFAULT — surface the create key
-            # rather than rendering nothing (the feature was invisible before).
-            view.update("[bold]Pods[/bold]  [dim]none yet — [/dim][cyan]N[/cyan][dim] new pod (run several models on GPU subsets)[/dim]")
-            return
+        rows = rig_models(state, self.card_map())
+        self._model_rows = rows
+        try:
+            table = self.query_one("#models-table", DataTable)
+        except Exception:
+            table = None
         total_gpus = len(getattr(state, "gpus", []) or [])
-        claimed = {g for inst in instances for g in (inst.get("gpus") or [])}
-        free = sorted(i for i in range(total_gpus) if i not in claimed) if total_gpus else []
-        lines: list[str] = [f"[bold]Pods[/bold]  [dim]({len(instances)} · {len(claimed)}/{total_gpus or '?'} GPUs claimed)[/dim]"]
-        for inst in instances:
-            name = str(inst.get("name") or "?")
-            slug = str(inst.get("compose") or inst.get("slug") or "?")
-            port = inst.get("port")
-            running = inst.get("running")
-            gpus = inst.get("gpus") or []
-            placement = (inst.get("placement") or {}).get("placement", "unknown")
-            # State glyph + placement badge (the C1 health signal, fed by the
-            # Phase-A assertion via D3 — never renders requested-but-not-actual).
-            if running is True:
-                state_glyph = "[green]●[/green]"
-                badge = {
-                    "ok": "  [green]✓ placed[/green]",
-                    "mismatch": "  [red]⚠ PLACEMENT MISMATCH[/red]",
-                }.get(placement, "  [dim]placement …[/dim]")
-            elif running is False:
-                state_glyph, badge = "[dim]○[/dim]", "  [dim]down (plan)[/dim]"
-            else:
-                state_glyph, badge = "[yellow]◐[/yellow]", "  [yellow]liveness unknown[/yellow]"
-            port_s = f":{port}" if port else ""
-            lines.append(f"  {state_glyph} [bold]{name}[/bold]  [dim]{slug}{port_s}[/dim]{badge}")
-            # GPUs stacked under the pod header.
-            gpu_s = " ".join(f"GPU{g}" for g in gpus) if gpus else "[dim](none)[/dim]"
-            lines.append(f"      [dim]└─[/dim] {gpu_s}")
-        lines.append(f"  [dim]free: {('GPU' + ' GPU'.join(map(str, free))) if free else '(none)'}[/dim]")
-        view.update("\n".join(lines))
+        if not rows:
+            view.update("[bold]Models[/bold]  [dim]none yet — [/dim][cyan]N[/cyan][dim] new pod "
+                        "(run several models on GPU subsets)[/dim]")
+            if table is not None:
+                table.clear()
+                table.display = False
+            self._models_sig = None
+            return
+        pods = [r for r in rows if r.is_pod]
+        claimed = {c for r in pods for c in r.cards}
+        taken = claimed | busy_cards(rows)
+        free = sorted(i for i in range(total_gpus) if i not in taken) if total_gpus else []
+        up = sum(1 for r in rows if r.is_up)
+        free_s = ("GPU" + " GPU".join(map(str, free))) if free else "(none)"
+        target = getattr(self, "_target_container", "") or ""
+        trow = next((r for r in rows if target and r.container == target), None)
+        if up > 1:
+            # #1939: with several up, say which one the verbs act on.
+            tline = (f"\n  [cyan]▸ target:[/cyan] [bold]{trow.name}[/bold] [dim](:{trow.port}"
+                     f"{' · GPU ' + trow.cards_label if trow.cards else ''}) — k / b, Doctor, "
+                     f"the Run ladder and Evaluate act on it; ⏎ another model → t to change[/dim]"
+                     if trow is not None else
+                     "\n  [yellow]▸ no target[/yellow] [dim]— ⏎ a model → t makes it the one "
+                     "k / b, Doctor, the Run ladder and Evaluate act on[/dim]")
+        else:
+            tline = ""
+        view.update(
+            f"[bold]Models[/bold]  [dim]({len(rows)} · {up} up · {len(pods)} pod"
+            f"{'' if len(pods) == 1 else 's'} · free: {free_s})   "
+            f"⏎ act on a model · N new pod · o stop all[/dim]" + tline
+        )
+        if table is None:
+            return
+        sig = tuple((r.container, r.state, r.cards_label, r.port, r.placement, r.slug,
+                     r.container == target) for r in rows)
+        table.display = True
+        if sig == self._models_sig:
+            return
+        self._models_sig = sig
+        keep = table.cursor_row
+        table.clear()
+        for r in rows:
+            badge = ""
+            if r.is_pod and r.is_up:
+                badge = {"ok": "  [green]✓ placed[/green]",
+                         "mismatch": "  [red]⚠ PLACEMENT MISMATCH[/red]"}.get(r.placement, "")
+            table.add_row(
+                "[cyan]▸[/cyan]" if r.container == target else "",
+                r.name,
+                "pod" if r.is_pod else "[dim]not a pod[/dim]",
+                r.slug or "[dim]—[/dim]",
+                " ".join(f"GPU{c}" for c in r.cards) or "[dim]?[/dim]",
+                f":{r.port}" if r.port else "[dim]—[/dim]",
+                self._MODEL_STATE_CELL.get(r.state, r.state) + badge,
+            )
+        if 0 <= keep < len(rows):
+            try:
+                table.move_cursor(row=keep)
+            except Exception:
+                pass
 
     def populate_power_cap(self, st: PowerCapState) -> None:
         # #10(a): cache the active cap per GPU so the GPU cards can annotate it.
@@ -4698,6 +5397,11 @@ class OperateOrchPane(Container):
         if getattr(self, "_last_state", None) is not None:
             try:
                 self._populate_gpus(self._last_state)
+            except Exception:
+                pass
+            # #1939: the same map places models that aren't pods on their cards.
+            try:
+                self._populate_pods(self._last_state)
             except Exception:
                 pass
 
@@ -4820,6 +5524,10 @@ class OperateOrchPane(Container):
             lines = [
                 f"  {bar_str}  {used / 1024:.1f} / {total / 1024:.1f} GiB · {pct}%",
                 f"  power: {pwr:.0f} / {pwr_lim:.0f} W{cap_note} · {temp}°C · util {util}%",
+                # #1813: its own line, straight under power: — appended to the power
+                # line it ran 87-96 cells against an 82-cell card at 120 columns and
+                # wrapped mid-number ("… 2,115" / "MHz (power cap)").
+                f"  {_gpu_clock_text(gpu)}",
             ]
             # Batch 5 (GPU-VRAM → container attribution): WHO holds this card's
             # VRAM — closes the Batch-1 "GPU0's 22GB owner is invisible" loop.
@@ -4876,6 +5584,9 @@ class OperateOrchPane(Container):
     def _populate_doctor(self, state: EstateState) -> None:
         dr = state.doctor
         line = self.query_one("#doctor-line", Static)
+        if getattr(dr, "pick_target", False):
+            line.update("[yellow]▸[/yellow] several models up — Doctor checks the target (⏎ a model → t)")
+            return
         if not dr.reachable:
             if dr.booting:
                 line.update("[yellow]⏳[/yellow] API booting — model loading")
@@ -5261,6 +5972,17 @@ class OperateContainersPane(Container):
             return self._containers[idx]
         return None
 
+    def select_container(self, name: str) -> bool:
+        """Move the cursor onto ``name``'s row (#1939: a model card's Logs)."""
+        for i, c in enumerate(self._containers):
+            if c.name == name:
+                try:
+                    self.query_one("#containers-table", DataTable).move_cursor(row=i)
+                except Exception:
+                    return False
+                return True
+        return False
+
 
 # ── Validate panes (Phase 4 — wired to the data layer) ───────────────────────────
 
@@ -5284,12 +6006,15 @@ _TUNE_GOTCHAS = (
 # The launchable ladder + extra tools, in display order.  Each row is
 # (kind, label, blurb).  ``kind`` is the CockpitData.run_validation kind.
 _RUN_LADDER: list[tuple[str, str, str]] = [
-    ("verify-full", "verify-full", "functional smoke (8/8) — does it serve + work"),
-    ("verify-stress", "verify-stress", "boundary matrix (7/7) — long-ctx + tool-prefill OOM"),
+    # Each blurb says what the button's command (services._VALIDATION_KINDS) runs.
+    # No check counts: they drifted (verify-full grew from 8 checks to 10, and
+    # several skip where they don't apply).
+    ("verify-full", "verify-full", "functional smoke — does it serve + work"),
+    ("verify-stress", "verify-stress", "boundary matrix — long-ctx + tool-prefill OOM"),
     ("bench", "bench", "canonical TPS bench (3 warm + 5 measured)"),
-    ("quality-test", "quality-test", "behavioral 8-pack (--quick) — tool / instruct / struct"),
-    ("soak-test", "soak-test", "stability (continuous) — catches Cliff 2b"),
-    ("rebench-full", "rebench-full", "the 5-step orchestrator (bench→stress→quality→soak→aider)"),
+    ("quality-test", "quality-test", "behavioral --quick — ToolCall + InstructFollow (2 packs)"),
+    ("soak-test", "soak-test", "continuous soak, 5 × 5 turns to ~25K ctx — catches Cliff 2b"),
+    ("rebench-full", "rebench-full", "verify→bench→agentic→concurrency→stress→soak (no 8-pack)"),
 ]
 _RUN_EXTRAS: list[tuple[str, str, str]] = [
     ("quality-baseline", "quality-baseline", "regression diff vs the curated baseline (#252)"),
@@ -5737,6 +6462,12 @@ class DoctorPane(Container):
 
     def _render_health(self, dr) -> None:
         body = self.query_one("#doctor-health-body", Static)
+        if getattr(dr, "pick_target", False):
+            body.update(
+                "[yellow]▸[/yellow]  several models are up — pick the one Doctor checks\n"
+                "   [dim]Orchestration → ⏎ a model → [cyan]t[/cyan] makes it the target.[/dim]"
+            )
+            return
         if not dr.reachable:
             if dr.booting:
                 # A model container is up but hasn't bound its port yet — mid-boot,
@@ -6310,9 +7041,11 @@ class ShareBackReportScreen(_CopyableModal, ModalScreen):
 
 class SettingsScreen(ModalScreen):
     """Edit the download settings — the MODEL DIR (weights live under
-    ``<dir>/huggingface/``) and the HF TOKEN (gated/private repos).  Persisted to
-    ``c3-settings.json`` and applied LIVE (re-stats the catalog against the new
-    dir).  HF_HOME is auto-derived under the model dir — not a user field."""
+    ``<dir>/huggingface/``) and the HF TOKEN (gated/private repos).  Saved to the
+    club-3090 settings (MODEL_DIR → club3090.env, HF_TOKEN → secrets.env, 0600 —
+    #1466), which switch.sh and setup.sh read too, and applied LIVE (re-stats the
+    catalog against the new dir).  HF_HOME is auto-derived under the model dir —
+    not a user field."""
 
     DEFAULT_CSS = """
     SettingsScreen {
@@ -6364,11 +7097,17 @@ class SettingsScreen(ModalScreen):
         log_enabled: bool = False,
         log_path: str = "",
         log_env_override: bool = False,
+        model_dir_source: str = "",
+        hf_token_source: str = "",
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._model_dir = model_dir or ""
         self._hf_token_set = hf_token_set
+        # Where each effective value comes from (shell / club3090.env /
+        # secrets.env / repo .env) — "" when unset or unknown.
+        self._model_dir_source = model_dir_source
+        self._hf_token_source = hf_token_source
         self._director_device = director_device if director_device in ("gpu0", "gpu1", "cpu") else "gpu0"
         self._log_enabled = log_enabled
         self._log_path = log_path
@@ -6384,10 +7123,14 @@ class SettingsScreen(ModalScreen):
                             classes="settings-field")
                 yield Input(value=self._model_dir, placeholder="/mnt/models/huggingface",
                             id="set-model-dir")
+                if self._model_dir_source:
+                    yield Label(self._source_note(self._model_dir_source, "club3090.env"))
                 tok_ph = ("hf_…  (leave blank to keep the current token)"
                           if self._hf_token_set else "hf_…  (for gated / private repos)")
                 yield Label("HuggingFace token", classes="settings-field")
                 yield Input(value="", password=True, placeholder=tok_ph, id="set-hf-token")
+                if self._hf_token_set and self._hf_token_source:
+                    yield Label(self._source_note(self._hf_token_source, "secrets.env"))
                 yield Label("Director placement  [dim](ai-studio prompt-crafter · :8090)[/dim]",
                             classes="settings-field")
                 yield Select(
@@ -6423,6 +7166,15 @@ class SettingsScreen(ModalScreen):
                 )
             yield Footer()
 
+    @staticmethod
+    def _source_note(source: str, saves_to: str) -> str:
+        """One dim line under a field: where its current value comes from, and —
+        when the shell sets it — that a saved value won't apply over it."""
+        if source == "shell":
+            return (f"[dim]from your shell, which wins over the saved value · "
+                    f"saving writes {saves_to}[/dim]")
+        return f"[dim]from {source} · saving writes {saves_to}[/dim]"
+
     def action_save(self) -> None:
         mdir = self.query_one("#set-model-dir", Input).value.strip()
         tok = self.query_one("#set-hf-token", Input).value.strip()
@@ -6438,6 +7190,366 @@ class SettingsScreen(ModalScreen):
 
     def action_cancel(self) -> None:
         self.app.pop_screen()
+
+
+class LaunchSettingsScreen(ModalScreen):
+    """[E] Launch settings for ONE slug (club-3090#1465, phase 3d).
+
+    The c3 twin of ``switch.sh --explain / --set / --unset``: every catalogued
+    launch knob the slug's compose reads, the value its NEXT launch uses and the
+    layer that value comes from, the values it allows, and what the next launch
+    would refuse. Rows come from the one resolver (scripts/lib/launch_settings.py,
+    via ``launch_settings_store``) — nothing here validates or writes a value.
+    Per the modal rule the screen only expresses intent: ⏎ hands a new value to
+    the app (``save_launch_setting``), x a removal (``remove_launch_setting``);
+    the app runs the resolver's own save / remove and pushes the fresh view back.
+    A refusal is shown in the resolver's words.
+
+    Writes are PER SLUG (slugs.json). The value for every slug stays a global
+    setting (``bash scripts/settings.sh set KEY=VALUE``), which this form shows
+    as a source but doesn't write.
+
+    A running container of the slug (found by its compose label) is compared,
+    knob by knob, with the next launch: ≠ where it was started with something
+    else. Knobs the compose only puts on the command line can't be read back
+    from the container and say so.
+    """
+
+    DEFAULT_CSS = """
+    LaunchSettingsScreen {
+        align: center middle;
+    }
+    LaunchSettingsScreen > Vertical {
+        width: 108;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: thick $accent;
+        background: $surface;
+        padding: 0 1;
+    }
+    LaunchSettingsScreen .ls-title {
+        text-style: bold;
+        color: $accent;
+    }
+    LaunchSettingsScreen #ls-table {
+        height: auto;
+        max-height: 10;
+        margin-top: 1;
+    }
+    LaunchSettingsScreen #ls-scroll {
+        height: auto;
+        max-height: 14;
+    }
+    LaunchSettingsScreen #ls-input {
+        margin-top: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Close", show=True),
+        Binding("x", "remove", "Remove this slug's value", show=True),
+        Binding("delete", "remove", "Remove", show=False),
+        Binding("r", "reload", "Reload", show=True),
+    ]
+
+    # The running-column glyphs: same / differs / can't be read / unknown.
+    _RUN_GLYPH = {"same": "=", "differs": "≠", "unchecked": "·", "unknown": "?"}
+
+    def __init__(self, slug: str, **kwargs):
+        super().__init__(**kwargs)
+        self._slug = slug
+        self._view = None                 # launch_settings_store.LaunchView
+        self._editing: str = ""           # the knob being edited ("" = none)
+        self._status: str = ""            # the last save / removal, in markup
+
+    # ── layout ──────────────────────────────────────────────────────────────
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(f"Launch settings · {self._slug}", classes="ls-title")
+            yield Static(
+                "[b]Changes apply on the next launch of this slug.[/b] A running "
+                "container keeps the settings it started with.",
+                id="ls-banner",
+            )
+            yield Static("Loading…", id="ls-running")
+            table: DataTable = DataTable(id="ls-table", zebra_stripes=True)
+            table.cursor_type = "row"
+            yield table
+            inp = Input(placeholder="", id="ls-input")
+            inp.display = False           # revealed only while editing a value
+            yield inp
+            # Refusals and the last save first: on a short terminal they are what
+            # must not scroll away; then the highlighted knob; then how it works.
+            with VerticalScroll(id="ls-scroll"):
+                yield Static("", id="ls-notes")
+                yield Static("", id="ls-detail")
+                yield Static("", id="ls-hints")
+            yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#ls-table", DataTable)
+        table.add_columns("setting", "next launch", "from", "running", "allowed")
+        self.app.load_launch_settings(self, self._slug)  # type: ignore[attr-defined]
+
+    # ── data in ─────────────────────────────────────────────────────────────
+
+    def set_view(self, view, status: str = "") -> None:
+        """The resolver's answer (a ``LaunchView``), plus an optional line about
+        the save / removal that produced it."""
+        self._view = view
+        if status:
+            self._status = status
+        keep = self._current_knob()
+        table = self.query_one("#ls-table", DataTable)
+        table.clear()
+        running = self._first_running()
+        for row in (view.knobs if view is not None and view.available else []):
+            name = Text(row.knob)
+            if row.errors:
+                name.append(" ✗", style="bold red")
+            table.add_row(
+                name,
+                Text(row.value),
+                Text(row.source),
+                self._running_cell(running, row.knob),
+                Text(row.allowed or "—"),
+                key=row.knob,
+            )
+        if keep and view is not None:
+            for i, row in enumerate(view.knobs):
+                if row.knob == keep:
+                    try:
+                        table.move_cursor(row=i)
+                    except Exception:
+                        pass
+        self.query_one("#ls-running", Static).update(self._running_text())
+        self._render_detail()
+        self._render_notes()
+        if not self._editing:
+            table.focus()
+
+    def show_status(self, status: str) -> None:
+        self._status = status
+        self._render_notes()
+
+    # ── pieces ──────────────────────────────────────────────────────────────
+
+    def _first_running(self):
+        v = self._view
+        if v is None or not getattr(v, "running", None):
+            return None
+        return v.running[0]
+
+    def _running_cell(self, running, knob: str) -> Text:
+        if running is None:
+            return Text("")
+        if running.error:
+            return Text("?", style="yellow")
+        r = running.knobs.get(knob)
+        if r is None:
+            return Text("")
+        glyph = self._RUN_GLYPH.get(r.status, "?")
+        if r.status == "unchecked":
+            return Text(f"{glyph} can't check", style="dim")
+        if r.status == "unknown":
+            return Text(f"{glyph} not in its env", style="yellow")
+        style = {"same": "green", "differs": "bold yellow", "unknown": "yellow"}.get(r.status, "")
+        return Text(f"{glyph} {r.shown}", style=style)
+
+    def _running_text(self) -> str:
+        from rich.markup import escape
+
+        v = self._view
+        if v is None:
+            return "Loading…"
+        if not v.available or not v.knobs:
+            return ""
+        if v.running_error:
+            return f"[yellow]{escape(v.running_error)}[/yellow]"
+        if not v.running:
+            return "[dim]Not running — nothing to compare.[/dim]"
+        lines = []
+        for rc in v.running:
+            when = f" (started {escape(rc.started_at[:19].replace('T', ' '))})" if rc.started_at else ""
+            head = f"Running: [b]{escape(rc.name)}[/b]{when}"
+            if rc.error:
+                lines.append(f"{head} — [yellow]{escape(rc.error)}[/yellow]")
+                continue
+            diff = rc.differing
+            unchecked = sorted(k for k, r in rc.knobs.items() if r.status == "unchecked")
+            unknown = sorted(k for k, r in rc.knobs.items() if r.status == "unknown")
+            if diff:
+                n = len(diff)
+                part = (f"[bold yellow]≠ {n} setting{'s' if n != 1 else ''} differ"
+                        f"{'s' if n == 1 else ''} from the next launch[/bold yellow] "
+                        f"({escape(', '.join(diff))}) — relaunch to apply")
+            else:
+                part = "[green]= started with the next launch's values[/green]"
+            if unchecked:
+                part += (f" · [dim]can't check {escape(', '.join(unchecked))} (passed on the "
+                         f"command line, not in the container's environment)[/dim]")
+            if unknown:
+                part += f" · [yellow]? {escape(', '.join(unknown))}[/yellow]"
+            lines.append(f"{head} — {part}")
+        if len(v.running) > 1:
+            lines.append("[dim]The running column shows the first container.[/dim]")
+        return "\n".join(lines)
+
+    def _current_knob(self) -> str:
+        v = self._view
+        if v is None or not v.available or not v.knobs:
+            return ""
+        try:
+            i = int(self.query_one("#ls-table", DataTable).cursor_row or 0)
+        except Exception:
+            i = 0
+        return v.knobs[max(0, min(i, len(v.knobs) - 1))].knob
+
+    def _current_row(self):
+        v = self._view
+        name = self._current_knob()
+        return v.knob(name) if (v is not None and name) else None
+
+    def _render_detail(self) -> None:
+        from rich.markup import escape
+
+        det = self.query_one("#ls-detail", Static)
+        row = self._current_row()
+        if row is None:
+            det.update("")
+            return
+        lines = [f"[b]{escape(row.knob)}[/b] — {escape(row.description)}"]
+        src = row.source + (f": {row.detail}" if row.detail else "")
+        over = "; ".join(f"{s}={val}" for s, val in row.overrides)
+        lines.append(f"  next launch  {escape(row.value)}  [dim]({escape(src)}"
+                     + (f"; overrides {escape(over)}" if over else "") + ")[/dim]")
+        lines.append(f"  allowed      {escape(row.allowed or 'not validated (no single catalogued domain)')}")
+        lines.append(f"  unset        {escape(row.unset_means)}")
+        saved = (f"{escape(row.saved)}  [dim](⏎ change · x remove)[/dim]" if row.saved is not None
+                 else "[dim]nothing — ⏎ to set a value for this slug[/dim]")
+        lines.append(f"  this slug    {saved}")
+        running = self._first_running()
+        r = running.knobs.get(row.knob) if (running is not None and not running.error) else None
+        if r is not None:
+            if r.status == "same":
+                lines.append(f"  running      [green]= started with {escape(r.shown)}[/green]")
+            elif r.status == "differs":
+                lines.append(f"  running      [bold yellow]≠ {escape(r.why)}[/bold yellow]")
+            else:
+                lines.append(f"  running      [dim]{escape(r.why)}[/dim]")
+        if row.source == "shell":
+            lines.append(f"  [yellow]⚠ your shell exports {escape(row.knob)}, which wins over saved values "
+                         "for launches from this c3 — a value saved here applies once it is unset there.[/yellow]")
+        for e in row.errors:
+            lines.append(f"  [red]✗ {escape(e)}[/red]")
+        det.update("\n".join(lines))
+
+    def _render_notes(self) -> None:
+        from rich.markup import escape
+
+        notes = self.query_one("#ls-notes", Static)
+        v = self._view
+        lines: list[str] = []
+        if self._status:
+            lines.append(self._status)
+        if v is None:
+            notes.update("\n".join(lines))
+            return
+        if not v.available:
+            lines.append(f"[red]Launch settings unavailable:[/red] {escape(v.reason)}")
+            notes.update("\n".join(lines))
+            return
+        if not v.knobs:
+            lines.append(
+                "This slug's compose reads none of the catalogued launch settings "
+                f"([dim]{escape(', '.join(v.catalogued))}[/dim]) — there is nothing to set for it."
+            )
+        refused = [e for k in v.knobs for e in k.errors]
+        other = v.general_errors
+        if refused or other:
+            lines.append("[red]✗ The next launch would be REFUSED (before the running slug is taken down):[/red]")
+            for e in list(dict.fromkeys(refused)) + other:
+                lines.append(f"  [red]- {escape(e)}[/red]")
+        if v.unread:
+            lines.append("Saved but not read by this slug (no effect here):")
+            for u in v.unread:
+                lines.append(f"  {escape(u.get('knob', ''))}={escape(u.get('value', ''))}  "
+                             f"[dim]({escape(u.get('source', ''))})[/dim]")
+        for w in v.warnings:
+            lines.append(f"[yellow]⚠ {escape(w)}[/yellow]")
+        notes.update("\n".join(lines))
+        self.query_one("#ls-hints", Static).update(
+            f"[dim]Precedence: {escape(' > '.join(v.order))}\n"
+            "⏎ saves a value for THIS slug (slugs.json). The value for every slug: "
+            "bash scripts/settings.sh set KEY=VALUE[/dim]" if v.order else "")
+
+    # ── events / actions ────────────────────────────────────────────────────
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table.id == "ls-table":
+            self._render_detail()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "ls-table":
+            return
+        event.stop()
+        row = self._current_row()
+        if row is None:
+            return
+        self._editing = row.knob
+        inp = self.query_one("#ls-input", Input)
+        inp.placeholder = f"{row.knob} for {self._slug} — allowed: {row.allowed or 'any'}"
+        inp.value = row.saved or ""
+        inp.display = True
+        inp.focus()
+        self.show_status(f"[dim]New value for {row.knob} on this slug — ⏎ save · esc cancel[/dim]")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "ls-input" or not self._editing:
+            return
+        event.stop()
+        knob = self._editing
+        val = event.value
+        if val == "":
+            self.show_status(f"[yellow]Empty value — to go back to the lower layers, press x on "
+                             f"{knob} to remove this slug's value.[/yellow]")
+            return
+        self._end_edit()
+        self.app.save_launch_setting(self, self._slug, {knob: val})  # type: ignore[attr-defined]
+
+    def _end_edit(self) -> None:
+        self._editing = ""
+        inp = self.query_one("#ls-input", Input)
+        inp.value = ""
+        inp.display = False
+        self.query_one("#ls-table", DataTable).focus()
+
+    def action_remove(self) -> None:
+        if self._editing:
+            return
+        row = self._current_row()
+        if row is None:
+            return
+        if row.saved is None:
+            self.show_status(f"[dim]Nothing is saved for {row.knob} on this slug — its value comes "
+                             f"from {row.source}.[/dim]")
+            return
+        self.app.remove_launch_setting(self, self._slug, [row.knob])  # type: ignore[attr-defined]
+
+    def action_reload(self) -> None:
+        if self._editing:
+            return
+        self.app.load_launch_settings(self, self._slug)  # type: ignore[attr-defined]
+
+    def action_cancel(self) -> None:
+        # esc leaves an edit first, then closes the form.
+        if self._editing:
+            self._end_edit()
+            self.show_status("")
+            return
+        self.dismiss(None)
 
 
 class LocalLayerScreen(ModalScreen):
@@ -6733,20 +7845,32 @@ class PodCreateScreen(ModalScreen):
         Binding("escape", "cancel", "Cancel", show=True),
     ]
 
-    def __init__(self, free_gpus: list[int], slugs: list[str], **kwargs):
+    def __init__(self, free_gpus: list[int], slugs: list[str], *, title: str = "New pod",
+                 name: str = "", slug: str = "", cards: Optional[list[int]] = None,
+                 port: Optional[int] = None, boot: bool = False, **kwargs):
         super().__init__(**kwargs)
         self._free_gpus = free_gpus or []
         self._slugs = slugs or []
+        # #1939 §4: the Catalog's "Add as pod" opens this pre-filled (its name, the
+        # slug, the cards and a free port) and with boot=True: the app then creates
+        # AND boots the pod (pod.sh create … --up) instead of only creating it.
+        self._title = title
+        self._name = name
+        self._slug = slug
+        self._cards = list(cards) if cards else list(self._free_gpus)
+        self._port = port
+        self._boot = boot
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label("New pod", classes="cc-title")
+            yield Label(self._title, classes="cc-title")
             yield Label("Name", classes="cc-field")
-            yield Input(placeholder="e.g. coder", id="cc-name")
+            yield Input(value=self._name, placeholder="e.g. coder", id="cc-name")
             yield Label("Model / slug", classes="cc-field")
+            preset = {"value": self._slug} if self._slug in self._slugs else {}
             yield Select(
                 [(s, s) for s in self._slugs],
-                allow_blank=True, id="cc-slug",
+                allow_blank=True, id="cc-slug", **preset,
             )
             free = ",".join(str(g) for g in self._free_gpus)
             yield Label(
@@ -6754,12 +7878,19 @@ class PodCreateScreen(ModalScreen):
                 f"free now: {free or 'none'})[/dim]",
                 classes="cc-field",
             )
-            yield Input(value=free, placeholder="e.g. 1,2", id="cc-gpus")
-            yield Label(
-                "[dim]Ctrl+S create · Esc cancel · the create is fit-checked against the "
-                "selected GPUs and confirmed before it writes[/dim]",
-                classes="cc-field",
-            )
+            yield Input(value=",".join(str(g) for g in self._cards),
+                        placeholder="e.g. 1,2", id="cc-gpus")
+            yield Label("Port  [dim](blank: one no pod or running model uses)[/dim]",
+                        classes="cc-field")
+            yield Input(value=str(self._port) if self._port else "",
+                        placeholder="e.g. 8114", id="cc-port")
+            if self._boot:
+                hint = ("[dim]Ctrl+S add · Esc cancel · the pod is created and booted next "
+                        "to what's running, after a confirm checked on these GPUs only[/dim]")
+            else:
+                hint = ("[dim]Ctrl+S create · Esc cancel · the create is fit-checked against the "
+                        "selected GPUs and confirmed before it writes[/dim]")
+            yield Label(hint, classes="cc-field")
             yield Footer()
 
     def action_save(self) -> None:
@@ -6767,13 +7898,133 @@ class PodCreateScreen(ModalScreen):
         slug_val = self.query_one("#cc-slug", Select).value
         slug = "" if slug_val is Select.BLANK else str(slug_val).strip()
         gpus = self.query_one("#cc-gpus", Input).value.strip()
+        port = self.query_one("#cc-port", Input).value.strip()
         if not (name and slug and gpus):
             self.app.notify(
                 "Name, slug and GPUs are all required.",
-                title="New pod", severity="warning", timeout=4,
+                title=self._title, severity="warning", timeout=4,
             )
             return
-        self.dismiss({"name": name, "slug": slug, "gpus": gpus})
+        if port and not port.isdigit():
+            self.app.notify("The port must be a number, or blank.",
+                            title=self._title, severity="warning", timeout=4)
+            return
+        self.dismiss({"name": name, "slug": slug, "gpus": gpus, "port": port,
+                      "boot": self._boot})
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ModelActionScreen(ModalScreen):
+    """#1939: ⏎ on a row of Orchestration's models table — one model's card.
+
+    Says what the model is (pod or not, slug, cards, port, state, the id it
+    serves) and offers only the verbs that apply to it, as footer keys:
+      - ``u`` Up (a pod that is down or crashed — ``pod.sh up``);
+      - ``k`` Down (a pod, ``pod.sh down``) / Stop (anything else, docker stop);
+      - ``b`` Restart (an up model);
+      - ``l`` Logs (an up or crashed model);
+      - ``x`` Remove from the estate file (a pod that is down);
+      - ``t`` Make it the target (an up model that isn't the target yet).
+    Like every modal here it never touches the rig: it ``dismiss``es the chosen
+    verb and the app routes it through the confirm gate. dismiss: one of
+    ``"up" "down" "restart" "logs" "rm" "target"``, or None."""
+
+    DEFAULT_CSS = """
+    ModelActionScreen {
+        align: center middle;
+    }
+    ModelActionScreen > Vertical {
+        width: 84;
+        height: auto;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    ModelActionScreen .ma-title { text-style: bold; color: $accent; margin-bottom: 1; }
+    """
+
+    BINDINGS = [
+        Binding("u", "pick('up')", "Up", show=True, priority=True),
+        Binding("k", "pick('down')", "Down", show=True, priority=True),
+        Binding("b", "pick('restart')", "Restart", show=True, priority=True),
+        Binding("l", "pick('logs')", "Logs", show=True, priority=True),
+        Binding("x", "pick('rm')", "Remove", show=True, priority=True),
+        Binding("t", "pick('target')", "Make target", show=True, priority=True),
+        Binding("escape", "cancel", "Cancel", show=True),
+    ]
+
+    def __init__(self, row: ModelRow, *, is_target: bool = False, others: int = 0, **kwargs):
+        super().__init__(**kwargs)
+        self._row = row
+        self._is_target = is_target
+        self._others = others        # how many OTHER models are up
+
+    def verbs(self) -> list[str]:
+        """The verbs that apply to this model, in footer order."""
+        r = self._row
+        out: list[str] = []
+        if r.is_pod and r.state in ("down", "crashed"):
+            out.append("up")
+        if r.is_up:
+            out += ["down", "restart"]
+        if r.is_up or r.state == "crashed":
+            out.append("logs")
+        if r.is_pod and r.state in ("down", "crashed"):
+            out.append("rm")
+        if r.is_up and not self._is_target:
+            out.append("target")
+        return out
+
+    def compose(self) -> ComposeResult:
+        r = self._row
+        kind = "pod" if r.is_pod else "not a pod (started with switch.sh, the Catalog or by hand)"
+        lines = [
+            f"  [bold]Kind[/bold]     {kind}",
+            f"  [bold]Slug[/bold]     {r.slug or '—'}",
+            f"  [bold]GPUs[/bold]     {r.cards_label or 'not known yet'}",
+            f"  [bold]Endpoint[/bold] {r.url or '—'}",
+            f"  [bold]State[/bold]    {OperateOrchPane._MODEL_STATE_CELL.get(r.state, r.state)}",
+        ]
+        if r.model:
+            lines.append(f"  [bold]Serves[/bold]   {r.model}")
+        if r.is_pod and r.placement == "mismatch":
+            lines.append("  [red]⚠ placement mismatch: not on the cards the estate file gives it[/red]")
+        if self._is_target:
+            lines.append("")
+            lines.append("  [cyan]▸ the target[/cyan] — Stop/Restart on Orchestration, Doctor, "
+                         "the Run ladder and Evaluate act on it.")
+        elif r.is_up and self._others:
+            lines.append("")
+            lines.append("  [dim]t makes it the target: Stop/Restart on Orchestration, Doctor, "
+                         "the Run ladder and Evaluate then act on it.[/dim]")
+        lines.append("")
+        lines.append("  [dim]Each write opens a confirm that names what stops and what stays up.[/dim]")
+        if r.is_pod:
+            down_label = "Down"
+        else:
+            down_label = "Stop"
+        with Vertical():
+            yield Label(f"{r.name}", classes="ma-title")
+            yield Static("\n".join(lines))
+            yield Footer()
+        self._set_binding_label("down", down_label)
+
+    def _set_binding_label(self, action_arg: str, label: str) -> None:
+        for bindings in self._bindings.key_to_bindings.values():
+            for i, b in enumerate(bindings):
+                if b.action == f"pick('{action_arg}')" and b.description != label:
+                    bindings[i] = dataclasses.replace(b, description=label)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "pick":
+            return bool(parameters) and parameters[0] in self.verbs()
+        return True
+
+    def action_pick(self, verb: str) -> None:
+        if verb in self.verbs():
+            self.dismiss(verb)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -9565,12 +10816,14 @@ _PALETTE_COMMANDS: tuple[tuple[str, str, str], ...] = (
     # Run & Operate · Catalog tab.
     ("primary_action", "Serve selected / primary action", "⏎ — serve the selected slug (reconcile-gated)"),
     ("explain", "Explain selected slug", "Catalog — detail + cross-rig benchmarks"),
+    ("catalog_weights", "Weights folders…", "Catalog — where the selected slug's weights are, who shares them, and remove them (\\[W])"),
+    ("launch_settings", "Launch settings…", "Catalog — see and change what the selected slug's next launch uses (\\[E])"),
     ("model_info", "Model info", "Catalog — metadata popup for the selected slug (\\[i])"),
     ("filter_catalog", "Filter catalog", "Catalog — filter by slug / engine / status"),
     ("toggle_catalog_model", "Model scope (Catalog)", "Catalog — narrow to one model (\\[\\] dropdown)"),
     ("catalog_columns", "Catalog columns…", "Catalog — show/hide + reorder columns (\\[|] · persisted)"),
-    ("toggle_catalog_deprecated", "Show/hide deprecated", "Catalog — reveal 🗑️ deprecated slugs (hidden by default)"),
-    ("toggle_catalog_downloaded", "Show only downloaded", "Catalog — narrow to slugs whose weights are already on disk"),
+    ("toggle_catalog_deprecated", "Show/hide deprecated", "Catalog — reveal 🗑️ deprecated, hardware-incompatible and needs-more-GPUs slugs (hidden by default)"),
+    ("toggle_catalog_downloaded", "Show only downloaded", "Catalog — narrow to slugs whose weights are already on disk (on by default; remembered)"),
     ("copy_endpoint", "Copy the serving API URL", "Run & Operate — copy http://<lan>:<port>/v1 for your agent/client (no auth by default)"),
     ("set_default", "Set default", "Catalog — pin the selected slug as model default"),
     ("clear_default", "Clear default", "Catalog — clear the model default pin"),
@@ -9777,6 +11030,11 @@ class CockpitApp(App):
         Binding("vertical_line", "catalog_columns", "Columns", show=False),
         Binding("u", "copy_endpoint", "API URL", show=False),
         Binding("e", "explain", "Explain", show=False),
+        # #1814 — [W] the selected slug's weights folders (and removing them).
+        Binding("W", "catalog_weights", "Weights", show=False),
+        # #1465 — [E] Launch settings for the selected slug: e explains a slug,
+        # E edits what its next launch uses (the switch.sh --set twin).
+        Binding("E", "launch_settings", "Launch settings", show=False),
         # [i] model-info popup (C6) — local-data metadata modal, sibling of Explain.
         Binding("i", "model_info", "Model info", show=False),
         # 2-mode merge: [1] = merged Run & Operate, [2] = Bring & Validate lane.
@@ -9808,7 +11066,7 @@ class CockpitApp(App):
         # space on screen.  `_relabel_binding` is still useful: it keeps the
         # command-palette/tooltip text truthful.
         Binding("enter", "primary_action", "Select", show=False),
-        # Catalog (Run) — default pin management (.env write, gated=no GPU).
+        # Catalog (Run) — default pin management (a settings write by switch.sh, gated=no GPU).
         Binding("d", "set_default", "Set default", show=False),
         Binding("D", "clear_default", "Clear default", show=False),
         # Operate · Containers — logs (read) + restart/stop (gated writes).
@@ -10077,13 +11335,15 @@ class CockpitApp(App):
     _CONTEXT_KEYS: dict[str, tuple[set[int], Optional[set[str]]]] = {
         # Merged mode 0 · Catalog tab
         "filter_catalog":   ({0}, {"tab-catalog"}),  # Catalog
-        "toggle_catalog_deprecated": ({0}, {"tab-catalog"}),  # Catalog — [h] hide/show deprecated
+        "toggle_catalog_deprecated": ({0}, {"tab-catalog"}),  # Catalog — [h] hide/show deprecated / incompatible / needs-more-GPUs
         "toggle_catalog_downloaded": ({0}, {"tab-catalog"}),  # Catalog — [w] downloaded-only (#963)
         # [u] copy the serving API URL — the endpoint is rig-global, so it's
         # live on EVERY merged-mode tab (F3; guards inside the action when
         # nothing is serving).
         "copy_endpoint":    ({0}, {"tab-catalog", "tab-orchestration", "tab-containers", "tab-doctor"}),
         "explain":          ({0}, {"tab-catalog"}),  # Catalog (guards inside action)
+        "catalog_weights":  ({0}, {"tab-catalog"}),  # #1814 weights folders / remove
+        "launch_settings":  ({0}, {"tab-catalog"}),  # Catalog — [E] form (guards inside action)
         "model_info":       ({0}, {"tab-catalog"}),  # Catalog — [i] popup (guards inside action)
         "set_default":      ({0}, {"tab-catalog"}),  # Catalog
         "clear_default":    ({0}, {"tab-catalog"}),  # Catalog
@@ -10580,6 +11840,9 @@ class CockpitApp(App):
         self._session_log = None
         self._c3_log_enabled = False
         self._c3_log_env_override = False
+        # (severity, text) toasts queued before mount — e.g. the one-time move of
+        # c3-settings.json's model dir / HF token into the settings (#1466).
+        self._startup_notices: list[tuple[str, str]] = []
         self._active_mode = 0  # 0=Run & Operate (merged) · 1=Bring & Validate
         # Containers log-follow (\\[f]) — three states: off / following / paused.
         #   _log_follow_armed   True in BOTH following and paused
@@ -10610,6 +11873,15 @@ class CockpitApp(App):
         self._target_slug: str = ""
         self._target_model: str = ""
         self._target_url: str = ""
+        # #1939: the target's container (passed to the scripts as CONTAINER=, so
+        # their own autodetect never picks among several models), the container
+        # the user made the target (t on a model card; "" = automatic), the
+        # Catalog-served slug (switch.sh's model, which the Catalog marks running),
+        # and the models list from the last poll.
+        self._target_container: str = ""
+        self._picked_target: str = ""
+        self._catalog_serving_slug: str = ""
+        self._model_rows: list[ModelRow] = []
         # F9: the slug match GRADE ("identity" | "shape" | "") from the last
         # estate poll — a shape match must never be presented as an identity.
         self._target_confidence: str = ""
@@ -10802,7 +12074,14 @@ class CockpitApp(App):
         import time as _t
         self._note_activity()                              # fresh launch = user present
         self._docker_burst_until = _t.monotonic() + 15.0   # 15s startup burst → immediate + live
+        for severity, text in self._startup_notices:
+            self.notify(text, title="Settings", severity=severity, timeout=12)
+        self._startup_notices = []
         self.load_catalog()
+        # One fast, docker-free GPU read now (it otherwise waits for the first
+        # 3 s tick): the catalog hides slugs needing more GPUs than the rig has,
+        # and needs the count to do it.
+        self._refresh_gpu_bars()
         # A3: ONE periodic refresh interval, created once.  It is GATED at fire
         # time (_periodic_estate_refresh) to the MERGED Run & Operate mode
         # (_active_mode == 0 — the live estate tabs + host-stats rail + catalog
@@ -10994,6 +12273,10 @@ class CockpitApp(App):
             return
         if not gpus:
             return
+        # The GPU COUNT for the catalog's needs-more-GPUs filter — known here, on
+        # the first fast tick, long before the first estate poll (~20 s).
+        self._fast_gpu_count = len(gpus)
+        self._sync_catalog_gpu_count()
         try:
             self.query_one("#operate-orch-pane", OperateOrchPane).refresh_gpu_cards(gpus)
         except Exception:
@@ -11013,8 +12296,13 @@ class CockpitApp(App):
             if url:
                 try:
                     import httpx
+                    from club3090_tui_core.engine_auth import get_with_engine_key
                     async with httpx.AsyncClient(timeout=1.5) as client:
-                        r = await client.get(f"{url.rstrip('/')}/v1/models")
+                        # with the engine's API key once it asks (Strata 0.2+)
+                        r = await get_with_engine_key(
+                            client, f"{url.rstrip('/')}/v1/models",
+                            getattr(state.target, "container", "") or "",
+                            repo_root=getattr(self._data, "repo_root", None))
                     if r.status_code == 200:
                         import time as _t
                         self._docker_burst_until = _t.monotonic() + 6.0
@@ -11301,6 +12589,12 @@ class CockpitApp(App):
             dl_metas = self._data.download_set_metas(entry, _index)
         except Exception:
             dl_metas = [meta] if meta is not None else []
+        # Artifacts already on disk at the start stay out of the %, so a present core
+        # can't pin the bar at 98-99 % while its companions land (#1508).
+        try:
+            done_at_start = self._data.download_complete_at_start(dl_metas)
+        except Exception:
+            done_at_start = frozenset()
         # Progress loop: refresh ⏳NN% every ~2s until the run signals done.  Read
         # the CURRENT entry from the tracker each tick — a catalog refresh rebuilds
         # entries and _reapply_active_downloads re-points info['entry'] at the
@@ -11310,7 +12604,8 @@ class CockpitApp(App):
             if info is None:
                 return  # cancelled — cancel_download already reset + re-stat'd
             if dl_metas:
-                pct = self._data.weights_download_progress_set(dl_metas)
+                pct = self._data.weights_download_progress_set(
+                    dl_metas, complete_at_start=done_at_start)
                 if pct is not None:
                     info["pct"] = pct                        # slug-keyed → survives refresh
                     cur = info.get("entry", entry)
@@ -11382,13 +12677,28 @@ class CockpitApp(App):
         return out
 
     def _known_gpu_count(self) -> Optional[int]:
-        """Best-known live GPU count (from the last estate poll), or None when the
-        estate hasn't been polled yet (the dropdown default then degrades to the
-        first matching/`dual` template)."""
+        """Best-known live GPU count: the last estate poll's, else the fast
+        docker-free nvidia-smi read (_refresh_gpu_bars), else None. The fast read
+        matters: the first estate poll lands ~20 s after launch (docker + host
+        batch), and the catalog's needs-more-GPUs filter waited for it, so a 2-GPU
+        rig showed every multi4/multi8 slug for those 20 s (#1552 follow-up)."""
         st = self._last_estate_state
         if st is not None and getattr(st, "gpus", None):
             return len(st.gpus)
-        return None
+        n = getattr(self, "_fast_gpu_count", None)
+        return n if isinstance(n, int) and n > 0 else None
+
+    def _sync_catalog_gpu_count(self) -> None:
+        """Re-render the catalog when the known GPU count changes — its [h] bucket
+        hides slugs needing more GPUs than the rig has. Called from BOTH the fast
+        GPU read and the estate poll, so whichever learns the count first wins."""
+        n = self._known_gpu_count()
+        if n != getattr(self, "_catalog_gpu_count_seen", None):
+            self._catalog_gpu_count_seen = n
+            try:
+                self.query_one("#catalog-pane", CatalogPane).refresh_enriched()
+            except Exception:
+                pass
 
     def _refresh_profile_templates(self, *, reapply_default: bool = False) -> None:
         """#6/A12 — (re)derive the profile-template options from the loaded variants
@@ -11505,15 +12815,19 @@ class CockpitApp(App):
                 self._refresh_profile_templates(reapply_default=True)
             except Exception:
                 pass
+        # The catalog's [h] bucket hides slugs needing more GPUs than the rig has;
+        # re-render if this poll changed the count (refresh_enriched keeps the cursor).
+        self._sync_catalog_gpu_count()
         # Capture the live target for profile-triage / validation launches.
-        self._target_slug = state.matched_slug or ""
-        tgt = state.target
-        self._target_model = getattr(tgt, "model", "") or ""
-        self._target_url = getattr(tgt, "url", "") or ""
-        self._target_confidence = getattr(tgt, "match_confidence", "") or ""
-        # Hold the SHARED ServingTarget object (by identity) for the c3t Evaluate
-        # hand-off — design §4/§6.6 requires passing the SAME dataclass instance.
-        self._target_obj = tgt
+        # #1939: with several models up it is the one the user picked (t on a
+        # model card), or the detected engine; with one, that one.
+        self._catalog_serving_slug = state.matched_slug or ""
+        self._catalog_confidence = getattr(state.target, "match_confidence", "") or ""
+        self._apply_target(state)
+        if self._needs_pick():
+            # The poll's health.sh read had no model to aim at and autodetected
+            # one: don't show a script's own pick as "the" model (#1939).
+            state.doctor = self._pick_target_read()
         # A7: look up the matched slug's CONFIGURED ctx so the serving panel can
         # badge a divergence between the probed running ctx and the catalog slug's
         # CONFIGURED ctx.  Both a display label (ctx_label, e.g. "262K") and the
@@ -11528,9 +12842,12 @@ class CockpitApp(App):
         # unmatched or the registry row didn't carry the int.
         catalog_ctx_label = ""
         catalog_ctx = None
-        if self._target_slug:
+        # The serving panel probes the DETECTED engine, so compare it with that
+        # engine's slug — not the target's, which may be a pod (#1939).
+        serving_slug = self._catalog_serving_slug
+        if serving_slug:
             mrow = next(
-                (v for v in (self._variants or []) if getattr(v, "slug", "") == self._target_slug),
+                (v for v in (self._variants or []) if getattr(v, "slug", "") == serving_slug),
                 None,
             )
             if mrow is not None:
@@ -11538,7 +12855,7 @@ class CockpitApp(App):
                 catalog_ctx = getattr(mrow, "configured_ctx", None)
             # The enriched catalog entry is the authoritative source for the
             # configured int (it carries the registry row); prefer it when present.
-            mentry = self._catalog_entry_for(self._target_slug)
+            mentry = self._catalog_entry_for(serving_slug)
             if mentry is not None:
                 ent_cfg = mentry.configured_ctx
                 if ent_cfg is not None:
@@ -11621,7 +12938,10 @@ class CockpitApp(App):
         # the Run marker fresh.
         try:
             cat = self.query_one("#catalog-pane", CatalogPane)
-            cat.set_serving_slug(self._target_slug, self._target_confidence)
+            # The Catalog marks what switch.sh serves (the detected engine), not
+            # the target: with pods up those differ (#1939).
+            cat.set_serving_slug(self._catalog_serving_slug,
+                                 getattr(self, "_catalog_confidence", ""))
             # A6: feed the Run catalog the LIVE per-GPU free-VRAM so a
             # "fits-clean" row that would OOM right now (e.g. GPU0 holding
             # ComfyUI) is downgraded.  Derived from THIS poll's GpuInfo
@@ -11677,7 +12997,11 @@ class CockpitApp(App):
         """Refresh the live Doctor health card (health.sh — READ-only).  The
         heavier verify / verify-full reads are on-demand ([v] / [V]); the
         estate + profile triage moved to the producer Bring & Validate lane."""
-        dr = await self._data.doctor_read(url=self._target_url or None)
+        if self._needs_pick():
+            dr = self._pick_target_read()
+        else:
+            dr = await self._data.doctor_read(url=self._target_url or None,
+                                              container=self._target_container or None)
         try:
             self.query_one("#doctor-pane", DoctorPane).populate_health(dr)
         except Exception:
@@ -11688,6 +13012,8 @@ class CockpitApp(App):
         (verify.sh) and render the per-check verdict.  READ-only (no GPU claim);
         no confirm gate — like [y] doctor_rerun, it only reads."""
         if self._active_mode != 0 or self._active_operate_tab() != "tab-doctor":
+            return
+        if self._refuse_without_target("Verify"):
             return
         try:
             self.query_one("#doctor-pane", DoctorPane).set_verify_running()
@@ -11701,7 +13027,8 @@ class CockpitApp(App):
 
     @work(exclusive=True, group="doctor-verify")
     async def run_doctor_verify(self) -> None:
-        vs = await self._data.verify_smoke()
+        vs = await self._data.verify_smoke(url=self._target_url or None,
+                                           container=self._target_container or None)
         try:
             self.query_one("#doctor-pane", DoctorPane).populate_verify(vs)
         except Exception:
@@ -11711,6 +13038,8 @@ class CockpitApp(App):
         """[V] on Operate · Doctor: run the ~1-2 min functional battery
         (verify-full.sh) and render the per-step verdict.  READ-only."""
         if self._active_mode != 0 or self._active_operate_tab() != "tab-doctor":
+            return
+        if self._refuse_without_target("Verify-full"):
             return
         try:
             self.query_one("#doctor-pane", DoctorPane).set_verify_full_running()
@@ -11724,7 +13053,8 @@ class CockpitApp(App):
 
     @work(exclusive=True, group="doctor-verify-full")
     async def run_doctor_verify_full(self) -> None:
-        vf = await self._data.verify_full()
+        vf = await self._data.verify_full(url=self._target_url or None,
+                                          container=self._target_container or None)
         try:
             self.query_one("#doctor-pane", DoctorPane).populate_verify_full(vf)
         except Exception:
@@ -12558,6 +13888,49 @@ class CockpitApp(App):
         except Exception:
             pass
 
+    @work(group="weights-folders")
+    async def run_weights_show(self, screen: "WeightsScreen", slug: str) -> None:
+        data, err = await self._data.weights_folders(slug)
+        try:
+            screen.set_show(data, err)
+        except Exception:
+            pass
+
+    @work(group="weights-folders")
+    async def run_weights_plan(self, screen: "WeightsScreen", slug: str, *, allow_shared: bool = False) -> None:
+        data, err = await self._data.weights_remove_plan(slug, allow_shared=allow_shared)
+        try:
+            screen.set_plan(data, err)
+        except Exception:
+            pass
+
+    @work(group="weights-remove-watch")
+    async def _watch_weights_remove(self, plan: ActionPlan, state: Any) -> None:
+        """A dispatched removal: wait for weights.sh to finish, say how it went,
+        then re-read the catalog so the weights column (⬇ / ⚠) catches up for
+        every slug the removal touched.  weights.sh re-checks everything itself;
+        a non-zero exit means it refused or stopped, and it deleted nothing it
+        hadn't re-verified."""
+        import asyncio
+
+        done = getattr(state, "done", None)
+        if done is not None:
+            try:
+                await asyncio.wait_for(done.wait(), timeout=900)
+            except asyncio.TimeoutError:
+                pass
+        slug = plan.cmd[3] if len(plan.cmd) > 3 else ""
+        code = getattr(state, "exit_code", None)
+        if code == 0:
+            self.notify(f"✓ {plan.description}", title="Weights", timeout=6)
+        elif code is not None:
+            self.notify(
+                f"weights.sh exited {code} for {slug} — run `bash scripts/weights.sh remove "
+                f"{slug} --dry-run` to see why.",
+                title="Weights", severity="warning", timeout=10,
+            )
+        self.load_catalog()
+
     # ── The reconcile gate (called by the confirm modal on mount) ────────────────────
 
     @work(group="reconcile")
@@ -12585,6 +13958,8 @@ class CockpitApp(App):
             f"{plan.kind}:{plan.description}",
             pending_gpus=pending,
             variants=self._variants or None,
+            target=getattr(plan, "target", "") or "",
+            replaces_catalog=bool(getattr(plan, "replaces_catalog", False)),
         )
         try:
             screen.set_reconcile(rec)
@@ -12592,10 +13967,11 @@ class CockpitApp(App):
             pass
 
     def _pending_gpus_for(self, plan: ActionPlan) -> Optional[list[int]]:
-        """Best-effort GPUs a write wants.  Conservative None → both cards for
-        serve / scene; container ops target whatever the named container holds
-        (unknown → conservative None)."""
-        return None
+        """The GPUs a write wants: the plan's own (a pod's up names its cards).
+        None → the gate checks EVERY card, or a target container's own cards
+        (#1939: the confirm and execute_action read the same plan fields, so the
+        verdict shown is the verdict acted on)."""
+        return list(plan.gpus) if getattr(plan, "gpus", None) is not None else None
 
     # ── Write dispatch (GATED · execution mocked in tests, NEVER live this phase) ────
 
@@ -12690,6 +14066,10 @@ class CockpitApp(App):
         }
         if plan.kind in _REGISTRY_REPOLL_KINDS:
             self.load_catalog()
+        if plan.kind == "weights_remove":
+            # The removal runs in the background; re-read the catalog when it ENDS,
+            # not now (an immediate re-read would race the deletion).
+            self._watch_weights_remove(plan, _state)
         if plan.kind == "serve":
             if live is not None:
                 # Reveal the transient Run boot pane (Fold 2).  Do NOT print the
@@ -13252,15 +14632,21 @@ class CockpitApp(App):
 
     def action_settings(self) -> None:
         """[S] — open Settings (MODEL_DIR + HF_TOKEN + director placement)."""
-        import os as _os
+        hf_src = self._data.setting_source("HF_TOKEN") or ""
+        if hf_src == "shell" and getattr(self._data, "_hf_token_injected", False):
+            hf_src = self._data.saved_setting_source("HF_TOKEN")
         self.push_screen(
             SettingsScreen(
                 self._data.weights_model_dir(),
-                bool(_os.environ.get("HF_TOKEN")),
+                bool(self._data.hf_token()),
                 self._data.director_device(),
                 log_enabled=self._c3_log_enabled,
                 log_path=str(getattr(self._session_log, "path", "") or ""),
                 log_env_override=self._c3_log_env_override,
+                model_dir_source=(
+                    "" if getattr(self._data, "_model_dir", None)
+                    else self._data.setting_source("MODEL_DIR") or ""),
+                hf_token_source=hf_src,
             )
         )
 
@@ -13272,43 +14658,86 @@ class CockpitApp(App):
         director_device: str = "gpu0",
         log_enabled: Optional[bool] = None,
     ) -> None:
-        """Persist + apply Settings.  MODEL_DIR / HF_TOKEN persist to c3-settings.json;
-        the director placement persists to the repo .env (STUDIO_DIRECTOR_DEVICE — what
-        gpu-mode reads, applied on the next ai-studio start).  Empty text fields are
-        no-ops; a model-dir change re-stats the catalog."""
+        """Persist + apply Settings (club-3090#1466).  MODEL_DIR and the director
+        placement (STUDIO_DIRECTOR_DEVICE — applied on the next ai-studio start)
+        are stored in club3090.env and the HF token in secrets.env (0600), through
+        the one writer: the settings switch.sh, setup.sh and gpu-mode read, so c3
+        and the scripts can't disagree about where the weights are.  The master
+        logging switch is c3's own and stays in c3-settings.json.
+
+        Empty text fields are no-ops.  A value the writer refuses (one bash,
+        docker compose and systemd would read differently) is reported — by key
+        and reason, never the value — and not saved.  A value the shell also
+        sets is saved, and c3 says the shell wins (as it does for every script).
+        A model-dir change re-stats the catalog."""
         import os as _os
+
+        from rich.markup import escape
+
         from .__main__ import load_settings, save_settings
-        s = load_settings()
-        json_changed = False
-        if model_dir and model_dir != self._data.weights_model_dir():
-            self._data._model_dir = model_dir
-            s["model_dir"] = model_dir
-            json_changed = True
+        from .settings_store import SettingsError
+
+        data = self._data
+        saved: list[str] = []
+        errors: list[str] = []
+        shell_wins: list[str] = []
+
+        def _store(label: str, values: dict, *, secret: bool = False) -> bool:
+            try:
+                data.store_settings(values, secret=secret)
+            except SettingsError as e:
+                errors.append(f"{label}: {escape(str(e))}")
+                return False
+            return True
+
+        dir_saved = False
+        if model_dir and model_dir != data.weights_model_dir():
+            if _store("model dir", {"MODEL_DIR": model_dir}):
+                saved.append("model dir")
+                dir_saved = True
+                # The settings decide from here on (an explicit override would
+                # keep showing the old dir — e.g. a pre-#1466 fallback).
+                data._model_dir = None
+                if data.setting_source("MODEL_DIR") == "shell":
+                    shell_wins.append("MODEL_DIR")
         if hf_token:
-            _os.environ["HF_TOKEN"] = hf_token
-            s["hf_token"] = hf_token
-            json_changed = True
+            if _store("HF token", {"HF_TOKEN": hf_token}, secret=True):
+                saved.append("HF token")
+                if _os.environ.get("HF_TOKEN") and not getattr(data, "_hf_token_injected", False):
+                    shell_wins.append("HF_TOKEN")
+                else:
+                    # c3's own children (downloads, HF search) inherit it now.
+                    _os.environ["HF_TOKEN"] = hf_token
+                    data._hf_token_injected = True
+        if director_device and director_device != data.director_device():
+            if _store("director placement", {"STUDIO_DIRECTOR_DEVICE": director_device}):
+                saved.append(f"director → {director_device} (next ai-studio start)")
+                if data.setting_source("STUDIO_DIRECTOR_DEVICE") == "shell":
+                    shell_wins.append("STUDIO_DIRECTOR_DEVICE")
+        s = load_settings()
         if (
             log_enabled is not None
             and not self._c3_log_env_override
             and log_enabled != s.get("logging_enabled")
         ):
             s["logging_enabled"] = bool(log_enabled)
-            json_changed = True
-        if json_changed:
             save_settings(s)
-        env_changed = False
-        if director_device and director_device != self._data.director_device():
-            env_changed = self._data.set_repo_env_var("STUDIO_DIRECTOR_DEVICE", director_device)
-        if json_changed or env_changed:
-            msg = (f"Saved · director → {director_device} (next ai-studio start)."
-                   if env_changed else "Settings saved.")
-            self.notify(msg, title="Settings", timeout=4)
-        else:
+            saved.append("logging")
+        if errors:
+            self.notify("Not saved — " + " · ".join(errors), title="Settings",
+                        severity="error", timeout=12)
+        if saved:
+            msg = "Saved: " + ", ".join(saved) + "."
+            if shell_wins:
+                msg += (f" {', '.join(shell_wins)} is also set in your shell, which wins "
+                        "for this session and for launches from it.")
+            self.notify(msg, title="Settings", severity="warning" if shell_wins else "information",
+                        timeout=8 if shell_wins else 4)
+        elif not errors:
             self.notify("No changes.", title="Settings", timeout=2)
         if log_enabled is not None and not self._c3_log_env_override:
             self.configure_session_logging(log_enabled)
-        if model_dir:
+        if dir_saved:
             self.load_catalog()   # re-stat weights against the (possibly new) dir
 
     def configure_session_logging(self, enabled: bool) -> None:
@@ -13512,7 +14941,7 @@ class CockpitApp(App):
                 pass
 
     def action_toggle_catalog_deprecated(self) -> None:
-        """[h] show/hide 🗑️ deprecated slugs (merged mode 0 · Catalog tab)."""
+        """[h] show/hide deprecated, incompatible-hw and needs-more-GPUs slugs (merged mode 0 · Catalog tab)."""
         if self._active_mode == 0 and self._current_subtab() == "tab-catalog":
             try:
                 self.query_one("#catalog-pane", CatalogPane).toggle_deprecated()
@@ -13585,6 +15014,14 @@ class CockpitApp(App):
         widget_id = _TAB_PRIMARY_LIST.get(active_tab, "")
         if not widget_id:
             return None
+        if active_tab == "tab-orchestration":
+            # #1939: the models list leads Orchestration whenever it has rows.
+            try:
+                mt = self.query_one("#models-table", DataTable)
+                if mt.display and mt.row_count:
+                    return mt
+            except Exception:
+                pass
         try:
             return self.query_one(widget_id, DataTable)
         except Exception:
@@ -13663,6 +15100,104 @@ class CockpitApp(App):
                 status=entry.status,
             )
         )
+
+    def action_catalog_weights(self) -> None:
+        """[W] (merged mode 0 · Catalog) → the selected slug's weights folders and
+        the removal flow (#1814).  The modal loads its own data on mount."""
+        if self._active_mode != 0 or self._current_subtab() != "tab-catalog":
+            return
+        try:
+            entry = self.query_one("#catalog-pane", CatalogPane).selected_entry()
+        except Exception:
+            entry = None
+        if entry is None:
+            self.notify("No slug selected.", title="Weights", severity="warning", timeout=3)
+            return
+        self.push_screen(WeightsScreen(entry.slug, status=entry.status))
+
+    def action_launch_settings(self) -> None:
+        """[E] — the Launch settings form for the selected catalog slug (merged
+        mode 0 · Catalog tab): what its next launch uses and where each value
+        comes from, per-slug edits, and a running container's drift."""
+        if self._active_mode != 0 or self._current_subtab() != "tab-catalog":
+            return
+        try:
+            entry = self.query_one("#catalog-pane", CatalogPane).selected_entry()
+        except Exception:
+            entry = None
+        if entry is None:
+            self.notify(
+                "No slug selected.", title="Launch settings", severity="warning", timeout=3
+            )
+            return
+        self.push_screen(LaunchSettingsScreen(entry.slug))
+
+    @work(group="launch-settings")
+    async def load_launch_settings(self, screen: "LaunchSettingsScreen", slug: str,
+                                   status: str = "") -> None:
+        """Resolve the slug's launch settings (+ the running container) and hand
+        them to the form. A resolver that can't run at all shows as unavailable."""
+        from . import launch_settings_store as _ls
+
+        try:
+            view = await self._data.launch_settings(slug)
+        except Exception as exc:          # never take the app down over a read
+            view = _ls.LaunchView(slug=slug, available=False,
+                                  reason=f"{type(exc).__name__}: {exc}")
+        try:
+            screen.set_view(view, status)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _launch_change_status(ch, verb: str) -> str:
+        """One markup block for a save / removal: the resolver's own words."""
+        from rich.markup import escape
+
+        if ch.problems:
+            what = "Not saved" if verb == "saved" else "Nothing removed"
+            lines = [f"[red]✗ {what} for {escape(ch.slug)}:[/red]"]
+            lines += [f"  [red]- {escape(p)}[/red]" for p in ch.problems]
+        elif ch.changed:
+            lines = [f"[green]✓ {verb.capitalize()} {escape(', '.join(ch.changed))} for "
+                     f"{escape(ch.slug)}[/green] [dim]({escape(ch.path)})[/dim] — applies from the "
+                     "next launch; a running container keeps the settings it started with."]
+        else:
+            lines = []
+        lines += [f"[dim]{escape(n)}[/dim]" for n in ch.notes]
+        lines += [f"[yellow]⚠ {escape(w)}[/yellow]" for w in ch.warnings]
+        return "\n".join(lines)
+
+    @work(group="launch-settings-write")
+    async def save_launch_setting(self, screen: "LaunchSettingsScreen", slug: str,
+                                  values: dict) -> None:
+        """Save per-slug values through the resolver (``switch.sh --set``); a
+        refusal comes back in its words and nothing is written."""
+        from rich.markup import escape
+
+        from . import launch_settings_store as _ls
+
+        try:
+            ch = await self._data.save_launch_settings(slug, values)
+        except _ls.LaunchSettingsError as exc:
+            screen.show_status(f"[red]✗ Not saved: {escape(str(exc))}[/red]")
+            return
+        self.load_launch_settings(screen, slug, self._launch_change_status(ch, "saved"))
+
+    @work(group="launch-settings-write")
+    async def remove_launch_setting(self, screen: "LaunchSettingsScreen", slug: str,
+                                    keys: list) -> None:
+        """Remove this slug's own values (``switch.sh --unset``)."""
+        from rich.markup import escape
+
+        from . import launch_settings_store as _ls
+
+        try:
+            ch = await self._data.remove_launch_settings(slug, list(keys))
+        except _ls.LaunchSettingsError as exc:
+            screen.show_status(f"[red]✗ Nothing removed: {escape(str(exc))}[/red]")
+            return
+        self.load_launch_settings(screen, slug, self._launch_change_status(ch, "removed"))
 
     def action_model_info(self) -> None:
         """[i] — the local-data model-info popup for the selected catalog row
@@ -13889,6 +15424,8 @@ class CockpitApp(App):
         # ③ used to open a full confirm dialog with an empty target — "GPUs —",
         # no model, no URL — and only fail once committed. Say so before the
         # dialog, and name the step that produces a target.
+        if self._refuse_without_target("③ Gate"):
+            return
         if not (self._target_model or self._target_url):
             self.notify(
                 "No serving model to validate — finish ② Serve (or start a "
@@ -13953,13 +15490,39 @@ class CockpitApp(App):
         GPU-mutating write; on confirm the boot streams into the re-homed
         LivePane (#serve-live) below the tabs."""
         self._staged_entry = entry
-        plan = self._data.serve(entry.slug)  # gated, NOT --force
+        ctx = self._serve_context_for(entry)
+        # #1939: next to running models, Start names its cards (as many as the
+        # slug's TP, free or held by the Catalog model it replaces), so the gate
+        # and switch.sh's preflight check only those. Otherwise every card.
+        sc = self._start_cards_for(entry) if ctx.mode == "start" else None
+        if sc is not None:
+            ctx = ctx._replace(start_cards=sc)
+        plan = self._data.serve(  # gated, NOT --force
+            entry.slug, cards=list(sc.cards) if sc is not None and sc.cards else None)
         self.push_screen(
             ConfirmActionScreen(
                 plan,
-                serve_ctx=self._serve_context_for(entry),
+                serve_ctx=ctx,
                 repo_root=self._repo_root,   # for the #1010 compose gate sniff
             )
+        )
+
+    def _start_cards_for(self, entry: CatalogEntry) -> StartCards:
+        """The cards a Catalog Start of ``entry`` names (#1939): none when nothing
+        but the Catalog model it replaces is running, or the rig hasn't been
+        read; else ``tp`` cards no other model holds, or why there are none."""
+        st = getattr(self, "_last_estate_state", None)
+        if st is None:
+            return StartCards()
+        rows = rig_models(st, self._models_card_map())
+        managed = {getattr(v, "container", "") for v in (self._variants or [])} - {""}
+        replaced = {
+            r.container for r in rows
+            if not r.is_pod and r.is_up and (r.container in managed if managed else True)
+        }
+        return start_cards(
+            self._data.slug_tp(entry.slug), len(getattr(st, "gpus", None) or []),
+            rows, replaced, engine=entry.engine or "",
         )
 
     def _serve_context_for(self, entry: CatalogEntry) -> ServeContext:
@@ -13975,9 +15538,9 @@ class CockpitApp(App):
         The card itself is rendered from ``entry``'s cached fields; this only picks
         the controls + the stop target.  ALL writes still flow through the modal's
         background detect + the lease (Stop dispatches its own gated plan)."""
-        serving = (self._target_slug or "").strip()
+        serving = (self._catalog_serving_slug or "").strip()
         if serving and entry.slug == serving:
-            con = self._serving_container()
+            con = self._catalog_container()
             if con is not None:
                 # A targeted stop of THE SERVING container would otherwise
                 # reconcile-UNSAFE against ITSELF (it holds the GPU → the gate
@@ -13995,12 +15558,17 @@ class CockpitApp(App):
                     requires_reconcile=True,
                     force=True,
                     force_reason=f"user chose Stop for the serving model {entry.slug}",
+                    # #1939: the stop's subject, so its gate checks this
+                    # container's cards and its teardown stops nothing else.
+                    target=con.name,
                 )
                 return ServeContext(
                     mode="stop",
                     entry=entry,
                     stop_plan=stop_plan,
                     serving_container=con.name,
+                    # #1939 §4: a second copy of the serving model, as a pod.
+                    pod_offer=self._pod_offer_for(entry),
                 )
             # Serving slug matched but we couldn't resolve the container — fall
             # back to a Start presentation (no stop target to offer).
@@ -14020,6 +15588,7 @@ class CockpitApp(App):
             entry=entry,
             weights_state=ws,
             force_required=not _status_is_functional(entry.status),
+            pod_offer=self._pod_offer_for(entry),
         )
 
     def _operate_primary(self) -> None:
@@ -14135,7 +15704,7 @@ class CockpitApp(App):
     def action_set_default(self) -> None:
         """[d] in Run · Catalog: pin the selected slug as its model default.
 
-        A ``.env`` write — no GPU contention — but still routed through the same
+        A settings write (switch.sh) — no GPU contention — but still routed through the same
         ConfirmActionScreen → dispatch_action → execute_action gate so every
         write has one path.  The plan's ``requires_reconcile=False`` makes the
         gate report clear immediately."""
@@ -14152,7 +15721,7 @@ class CockpitApp(App):
 
     def action_clear_default(self) -> None:
         """[D] on the merged mode's Catalog tab: clear the model default pin for
-        the selected slug's model (gated path, .env write)."""
+        the selected slug's model (gated path, a settings write by switch.sh)."""
         if self._active_mode != 0 or self._current_subtab() != "tab-catalog":
             return
         entry = self._selected_catalog_entry()
@@ -14553,7 +16122,8 @@ class CockpitApp(App):
 
         Removing a container frees a GPU it held → the plan requires_reconcile,
         so it routes through the SAME ConfirmActionScreen → dispatch_action gate
-        as stop.  rm of a live container needs Force (which adds -f)."""
+        as stop.  The container is live here, so the plan is ``docker rm -f``,
+        targeted at that container: nothing else is torn down."""
         if self._active_mode != 0 or self._active_operate_tab() != "tab-containers":
             return
         con = self._selected_container()
@@ -14563,7 +16133,13 @@ class CockpitApp(App):
         if self._is_stopped_service(con):
             self.notify(f"{con.name} is not running.", title="Containers", severity="warning", timeout=3)
             return
-        plan = self._data.container_rm(con.name)
+        # The container is running, and docker refuses to rm a running one, so
+        # the plan says -f up front (#1939). It used to rely on the gate calling
+        # the container a collision with ITSELF, so Force docker-stopped it —
+        # and every other container on the wanted cards — before the rm.
+        plan = self._data.container_rm(
+            con.name, force=True,
+            force_reason="the container is running: docker rm -f stops and removes it")
         self.push_screen(ConfirmActionScreen(plan))
 
     def action_context_t(self) -> None:
@@ -14629,6 +16205,7 @@ class CockpitApp(App):
             url=self._target_url or None,
             slug=slug,
             on_line=_on_line,
+            container=self._target_container or None,
         )
         # A9/MUST-FIX 4: run_validation returns the core run state RIGHT AFTER
         # spawning (verdict=='', exit_code=None) — the real verdict is written only
@@ -14951,6 +16528,8 @@ class CockpitApp(App):
         est = (getattr(st, "estate_report", None) or {}).get("active_estate") or {}
         instances = est.get("instances") if isinstance(est, dict) else None
         claimed = {g for inst in (instances or []) for g in (inst.get("gpus") or [])}
+        # #1939: a card a switch.sh model holds isn't free either.
+        claimed |= busy_cards(rig_models(st, self._models_card_map()))
         return [i for i in range(total) if i not in claimed]
 
     def action_new_pod(self) -> None:
@@ -14971,12 +16550,82 @@ class CockpitApp(App):
         )
 
     def _on_pod_create(self, result) -> None:
-        """Modal dismiss → build the pod.sh create WRITE + route through the
-        confirm gate. ``result`` is ``{"name","slug","gpus"}`` or ``None``."""
+        """Modal dismiss → build the write + route it through the confirm gate.
+        ``result`` is ``{"name","slug","gpus","port","boot"}`` or ``None``.
+        ``boot`` (the Catalog's "Add as pod", #1939 §4) → create AND boot as one
+        write gated on the pod's cards; else the plain pod.sh create of [N]. A
+        blank port gets one that no pod or running model holds."""
         if not result:
             return
-        plan = self._data.pod_create_plan(result["name"], result["gpus"], result["slug"])
+        name, slug, gpus = result["name"], result["slug"], str(result["gpus"])
+        try:
+            cards = [int(x) for x in gpus.split(",") if x.strip()]
+        except ValueError:
+            self.notify("GPUs must be card indices, e.g. 1 or 1,2.",
+                        title="Pod", severity="warning", timeout=4)
+            return
+        port_txt = str(result.get("port") or "").strip()
+        port = int(port_txt) if port_txt.isdigit() else self._free_pod_port(slug)
+        if result.get("boot"):
+            plan = self._data.pod_add_plan(name, cards, slug, port)
+        else:
+            plan = self._data.pod_create_plan(name, gpus, slug, port=port)
         self.push_screen(ConfirmActionScreen(plan))
+
+    # ── #1939 §4 · the Catalog's "Add as pod" ─────────────────────────────────────────
+
+    def _estate_pods(self) -> list[dict]:
+        """The estate's pods (up or down) off the last estate poll."""
+        st = getattr(self, "_last_estate_state", None)
+        est = ((getattr(st, "estate_report", None) or {}).get("active_estate") or {}) if st else {}
+        inst = est.get("instances") if isinstance(est, dict) else None
+        return [i for i in (inst or []) if isinstance(i, dict)]
+
+    def _free_pod_port(self, slug: str) -> int:
+        """A port for a new pod of ``slug``: estate_cli's default (the slug's port
+        + 20 per pod), moved past every pod's port, every running model's and any
+        the host holds. estate_cli alone steps around other pods only."""
+        pods = self._estate_pods()
+        used = {int(p["port"]) for p in pods if str(p.get("port") or "").isdigit()}
+        st = getattr(self, "_last_estate_state", None)
+        if st is not None:
+            used |= {r.port for r in rig_models(st, self._models_card_map()) if r.port}
+        base = next((int(r.port) for r in (self._variants or [])
+                     if getattr(r, "slug", "") == slug and getattr(r, "port", 0)), 8000)
+        return pod_port(base, len(pods), used)
+
+    def _pod_offer_for(self, entry: CatalogEntry) -> PodOffer:
+        """What [p] "Add as pod" on ``entry``'s serve card would do: its free cards
+        (as many as the slug's TP, a consecutive run first), a free port and a
+        unique pod name — or why it can't be offered."""
+        slug = entry.slug
+        tp = self._data.slug_tp(slug)
+        if (entry.engine or "") in POD_UUID_INCOMPATIBLE_ENGINES:
+            return PodOffer(slug=slug, tp=tp, blocked=(
+                "this engine can't take the GPU UUID a pod pins its cards with "
+                "(docs/PODS.md, Known incompatibility); Start serves it"))
+        if getattr(self, "_last_estate_state", None) is None:
+            return PodOffer(slug=slug, tp=tp, blocked="the rig's cards haven't been read yet")
+        free = self._pod_free_gpus()
+        cards = pod_card_block(tp, free)
+        if not cards:
+            have = ",".join(str(c) for c in free) or "none"
+            return PodOffer(slug=slug, tp=tp, blocked=(
+                f"needs {tp} free GPU{'s' if tp != 1 else ''}; free now: {have}"))
+        taken = {str(p.get("name") or "") for p in self._estate_pods()}
+        return PodOffer(slug=slug, name=pod_name_for(slug, taken), cards=tuple(cards),
+                        port=self._free_pod_port(slug), tp=tp)
+
+    def open_add_as_pod(self, offer: PodOffer) -> None:
+        """[p] on the Catalog serve card → the pod modal, pre-filled from the offer
+        (its name, this slug, its cards, a free port). Ctrl+S → the create-and-boot
+        write through a confirm checked on the pod's cards only."""
+        self.push_screen(
+            PodCreateScreen(self._pod_free_gpus(), [offer.slug], title="Add as pod",
+                            name=offer.name, slug=offer.slug, cards=list(offer.cards),
+                            port=offer.port, boot=True),
+            self._on_pod_create,
+        )
 
     def action_power_cap(self) -> None:
         """[c] in Operate · Orchestration: open the power-cap MENU — apply the
@@ -15038,6 +16687,187 @@ class CockpitApp(App):
 
     # ── A4 · targeted serving verbs (Operate · Orchestration #serving-line) ────────
 
+    # ── #1939 · every model on the rig, and the one the verbs act on ───────────────
+
+    def _models_card_map(self) -> dict[str, set[int]]:
+        try:
+            return self.query_one("#operate-orch-pane", OperateOrchPane).card_map()
+        except Exception:
+            return {}
+
+    def _resolve_target_row(self, rows: list[ModelRow], state: EstateState) -> Optional[ModelRow]:
+        """The model the verbs act on: the one the user picked while it is up;
+        else the only model up; else the detected engine (switch.sh's model) when
+        it is up; else none (several up, none picked)."""
+        up = [r for r in rows if r.is_up]
+        if self._picked_target:
+            for r in up:
+                if r.container == self._picked_target:
+                    return r
+            self._picked_target = ""        # it went down: automatic again
+        if len(up) == 1:
+            return up[0]
+        det = (getattr(getattr(state, "target", None), "container", "") or "").strip()
+        for r in up:
+            if det and r.container == det:
+                return r
+        return None
+
+    def _apply_target(self, state: EstateState) -> None:
+        """Set the ``_target_*`` fields every verb reads (k / b, Doctor, the Run
+        ladder, Evaluate) from the models list (#1939).  Nothing up: today's
+        detected target, unchanged.  The target IS the detected engine: its
+        detected fields (with its match grade) plus its container.  Otherwise a
+        target built from the model's row: its port, container, slug and the id
+        its /v1/models reported."""
+        from club3090_tui_core.detect import ServingTarget as _ST
+
+        tgt = state.target
+        rows = rig_models(state, self._models_card_map())
+        self._model_rows = rows
+        row = self._resolve_target_row(rows, state)
+        det_container = (getattr(tgt, "container", "") or "").strip()
+        if row is None and any(r.is_up for r in rows):
+            # Several models up and none picked: no target, and say so where
+            # the verbs are (k / b refuse with a hint instead of guessing).
+            self._target_slug = self._target_model = self._target_url = ""
+            self._target_confidence = self._target_container = ""
+            self._target_obj = None
+        elif row is None or row.container == det_container or (
+                row.port and row.port == (getattr(tgt, "host_port", 0) or 0)):
+            # The target IS the detected engine (same container, or the same
+            # published port): keep its detected fields and match grade.
+            self._target_slug = state.matched_slug or ""
+            self._target_model = getattr(tgt, "model", "") or ""
+            self._target_url = getattr(tgt, "url", "") or ""
+            self._target_confidence = getattr(tgt, "match_confidence", "") or ""
+            self._target_container = row.container if row is not None else det_container
+            # Hold the SHARED ServingTarget object (by identity) for the c3t
+            # Evaluate hand-off — design §4/§6.6 requires the SAME instance.
+            self._target_obj = tgt
+        else:
+            self._target_slug = row.slug
+            self._target_model = row.model
+            self._target_url = row.url
+            # A pod's slug is what the estate file launched it as: an identity.
+            self._target_confidence = "identity" if row.is_pod else ""
+            self._target_container = row.container
+            self._target_obj = _ST(
+                url=row.url, model=row.model, container=row.container,
+                host_port=row.port, slug=row.slug,
+                match_confidence=self._target_confidence,
+                health="serving" if row.state == "serving" else "unreachable",
+            )
+        try:
+            self.query_one("#operate-orch-pane", OperateOrchPane).set_target(
+                row.container if row is not None else "")
+        except Exception:
+            pass
+
+    def _needs_pick(self) -> bool:
+        """Several models up and none is the target (#1939)."""
+        return self._several_up() and not self._target_container
+
+    def _refuse_without_target(self, title: str) -> bool:
+        """With several models up and no target, a check would let the script
+        pick a model itself: say how to pick one instead (#1939)."""
+        if not self._needs_pick():
+            return False
+        self.notify("Several models are up — ⏎ one in Orchestration's Models list and "
+                    "press t to make it the target.", title=title, severity="warning", timeout=5)
+        return True
+
+    @staticmethod
+    def _pick_target_read() -> DoctorRead:
+        return DoctorRead(pick_target=True,
+                          summary="several models are up — pick a target")
+
+    def _target_row(self) -> Optional[ModelRow]:
+        c = self._target_container
+        return next((r for r in self._model_rows if c and r.container == c), None)
+
+    def _several_up(self) -> bool:
+        return sum(1 for r in self._model_rows if r.is_up) > 1
+
+    def _open_model_card(self) -> None:
+        """⏎ on a models-table row → that model's action card (#1939)."""
+        try:
+            row = self.query_one("#operate-orch-pane", OperateOrchPane).selected_model()
+        except Exception:
+            row = None
+        if row is None:
+            return
+        others = sum(1 for r in self._model_rows if r.is_up and r.container != row.container)
+        self.push_screen(
+            ModelActionScreen(row, is_target=(row.container == self._target_container
+                                              and bool(self._target_container)),
+                              others=others),
+            lambda verb, _row=row: self._on_model_card(_row, verb),
+        )
+
+    def _on_model_card(self, row: ModelRow, verb: Optional[str]) -> None:
+        """A model card's verb → its write, through the confirm gate (or a read)."""
+        if not verb:
+            return
+        if verb == "target":
+            self._picked_target = row.container
+            st = self._last_estate_state
+            if st is not None:
+                self._apply_target(st)
+                self._refresh_gate_target_banner()
+                self.load_doctor()
+            self.notify(
+                f"{row.name} is the target: Stop/Restart here, Doctor, the Run ladder and "
+                "Evaluate act on it.", title="Target", timeout=5)
+            return
+        if verb == "logs":
+            self._show_logs_for(row.container)
+            return
+        if verb == "up":
+            plan = self._data.pod_up_plan(row.name, row.cards)
+        elif verb == "down":
+            plan = (self._data.pod_down_plan(row.name) if row.is_pod
+                    else self._data.container_action(row.container, "stop"))
+        elif verb == "restart":
+            plan = self._data.container_action(row.container, "restart")
+        elif verb == "rm":
+            plan = self._data.pod_rm_plan(row.name)
+        else:
+            return
+        self.push_screen(ConfirmActionScreen(plan))
+
+    def _show_logs_for(self, container: str) -> None:
+        """Open the Containers tab on ``container`` with its logs streaming."""
+        try:
+            self.query_one("#operate-tabs", TabbedContent).active = "tab-containers"
+        except Exception:
+            pass
+        try:
+            pane = self.query_one("#operate-containers-pane", OperateContainersPane)
+            pane.select_container(container)
+        except Exception:
+            pass
+        try:
+            self.query_one("#drill-tabs", TabbedContent).active = "drill-tab-logs"
+        except Exception:
+            pass
+        self.stream_container_logs(container)
+
+    def _catalog_container(self) -> Optional[ContainerInfo]:
+        """The engine container serving the Catalog's running slug (switch.sh's
+        model) — the serve card's Stop target, whichever model is the target."""
+        state = self._last_estate_state
+        if state is None:
+            return None
+        slug = (getattr(state, "matched_slug", "") or "").strip()
+        cons = [c for c in (getattr(state, "containers", []) or [])
+                if getattr(c, "kind", "") == "engine" and getattr(c, "is_running", True)]
+        for c in cons:
+            if slug and (getattr(c, "slug", "") or "").strip() == slug:
+                return c
+        name = (getattr(getattr(state, "target", None), "container", "") or "").strip()
+        return next((c for c in cons if name and c.name == name), None)
+
     def _serving_container(self) -> Optional[ContainerInfo]:
         """A4: resolve the container running the matched serving model.
 
@@ -15049,6 +16879,14 @@ class CockpitApp(App):
         state = self._last_estate_state
         if state is None:
             return None
+        # #1939: the target's container, whatever started it (a pod is kind
+        # "estate", a switch.sh model "engine").
+        if self._target_container:
+            for c in (getattr(state, "containers", []) or []):
+                if getattr(c, "name", "") == self._target_container and getattr(c, "is_running", True):
+                    return c
+        if self._several_up():
+            return None        # several up, none picked: never guess
         slug = (getattr(state, "matched_slug", "") or "").strip()
         cons = [c for c in (getattr(state, "containers", []) or []) if getattr(c, "kind", "") == "engine"]
         if slug:
@@ -15074,15 +16912,15 @@ class CockpitApp(App):
             return
         con = self._serving_container()
         if con is None:
-            self.notify(
-                "No model serving — nothing to "
-                f"{op}.",
-                title="Serving",
-                severity="warning",
-                timeout=3,
-            )
+            msg = ("Several models are up — ⏎ one in the Models list and press t to make it "
+                   "the target." if self._several_up() else f"No model serving — nothing to {op}.")
+            self.notify(msg, title="Serving", severity="warning", timeout=5)
             return
-        plan = self._data.container_action(con.name, op)
+        row = self._target_row()
+        if op == "stop" and row is not None and row.is_pod and row.container == con.name:
+            plan = self._data.pod_down_plan(row.name)     # a pod stops via pod.sh down
+        else:
+            plan = self._data.container_action(con.name, op)
         self.push_screen(ConfirmActionScreen(plan))
 
     def action_serving_stop(self) -> None:
@@ -15645,7 +17483,8 @@ class CockpitApp(App):
                 mmproj = str(p)
                 break
             # Brought-repo MTP draft (e.g. migtissera Tess: main + mtp-*.gguf).
-            main_name = Path(weights_file).name.lower()
+            from pathlib import Path as _Path
+            main_name = _Path(weights_file).name.lower()
             for p in pull.glob("**/*mtp*.gguf"):
                 n = p.name.lower()
                 if "mmproj" in n:
@@ -15719,10 +17558,24 @@ class CockpitApp(App):
                 brought and self._identity_matches(self._norm_identity(brought), model or url)
             )
             src = "from ② Serve" if from_serve else "Catalog"
+            row = self._target_row()
+            if row is not None and row.is_pod:
+                src = f"pod {row.name}"
             who = model or slug or brought or "serving"
+            # #1939: name the container and cards too — with several models up
+            # that is what tells them apart, and what the scripts are handed.
+            where = ""
+            if self._target_container:
+                cards = f" · GPU {row.cards_label}" if (row is not None and row.cards) else ""
+                where = f" · {self._target_container}{cards}"
             pane.set_target_banner(
                 f"Target: [cyan]{who}[/cyan]  @  [green]{url or '—'}[/green]  "
-                f"[dim]· {src}[/dim]"
+                f"[dim]· {src}{where}[/dim]"
+            )
+        elif self._several_up():
+            pane.set_target_banner(
+                "[yellow]Target: none — several models are up.[/yellow] [dim]Orchestration → "
+                "⏎ a model → t makes it the target.[/dim]"
             )
         else:
             pane.set_target_banner(
@@ -16440,8 +18293,12 @@ class CockpitApp(App):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         """DataTable emits RowSelected when the user presses Enter (select_cursor).
         Route it to the app's primary action so focusing a DataTable doesn't break
-        the ⏎ → primary_action contract that the tests (and help text) document."""
+        the ⏎ → primary_action contract that the tests (and help text) document.
+        Orchestration's models table (#1939) opens the model's card instead."""
         event.stop()
+        if getattr(event.data_table, "id", "") == "models-table":
+            self._open_model_card()
+            return
         self.action_primary_action()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:

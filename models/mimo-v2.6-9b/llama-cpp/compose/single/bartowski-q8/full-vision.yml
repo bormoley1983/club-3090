@@ -7,7 +7,7 @@
 #              has NO PLE / n-gram table, so there is no 31 GB host-RAM tax.
 #   Quant:     bartowski Q8_0 (8.89 GiB) + mmproj-f16 (0.86 GiB).
 #              ⛔ DO NOT USE ggml-org/MiMo-V2.6-Distill-Qwen-9B-GGUF — see Caveats.
-#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-mainline.yml install.spec)
+#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-local.yml install.spec)
 #   Topology:  SINGLE 3090. GPU1 stays free — TP is unnecessary for a 9B and would
 #              pay a PCIe all-reduce per layer on this NVLink-less rig.
 #   Spec-dec:  ⛔ OFF by default, on two separate grounds.
@@ -47,19 +47,19 @@
 #              offered it answers in tool-call XML instead of a requested `<solution>`
 #              block (cli-40 one-shot 0/25, bugfind 2/15) — a model trait, not the
 #              engine; (3) verify-full [7/10] was a harness false-fail on
-#              adaptive-thinking models, fixed 2026-09-26 (see below); (4) thinking is adaptive: with it
+#              adaptive-thinking models, fixed 2026-11-13 (the 2026-09-26 fix wasn't
+#              enough here; see below); (4) thinking is adaptive: with it
 #              ON, three 8-pack packs reasoned on only 1-4 of 15 responses.
 #   Quality:   8-pack, thinking ON: 79/150 p@1, 94/150 p@3 (2026-09-23; IF/SO v2.0.0).
 #   Best for:  a single-card long-context vision assistant that leaves the second
 #              GPU entirely free for another workload.
 #
-# ⚠️ TOOL CALLS NEED THE VENDORED TEMPLATE (2026-09-23, temporary). llama.cpp b10920
-#   routes MiMo's template to its Qwen3-Coder handler, whose grammar requires newlines
-#   MiMo never writes — every tool-calling turn ran to the token cap. The mounted
-#   ../../../patches/qwen3coder-handler-bypass-chat-template/ is MiMo's own template
-#   with one literal split so that routing no longer fires (rendered prompt
-#   byte-identical). Fixed upstream in ggml-org/llama.cpp#29257; DROP the mount and the
-#   --chat-template-file flag in the pin bump past it. Details: that directory's README.
+# TOOL CALLS: the GGUF's own template again (2026-10-06). llama.cpp b10920 routed MiMo's
+#   template to its Qwen3-Coder handler, whose grammar requires newlines MiMo never writes,
+#   so every tool-calling turn ran to the token cap; a vendored template with one literal
+#   split carried tool use from 2026-09-23. Fixed upstream in ggml-org/llama.cpp#29257,
+#   shipped in the engine pin since v0.5.0; the patch was dropped with the v0.6.0 (b11429)
+#   bump after cli-40 CLI-21…26 passed 6/6 without it (thinking on, 230 W).
 #
 # VALIDATED 2026-09-21 on 2x3090 (one card used), engine b10920:
 #   verify-full  8/8 applicable pass (vision 4/4 on ground truth)
@@ -79,7 +79,12 @@
 #                · 1 KNOWN-FALSE FAIL, see below
 #   VRAM         17,426 MiB idle / 17,488 MiB after verify
 #   vision       4/4 on ground truth
-#   ✅ FIXED 2026-09-26: [7/10] now asks a multi-step question; 0 fails on re-check.
+#   2026-09-26: [7/10] moved to a multi-step question (0 fails on that day's re-check).
+#   ⚠️ 2026-11-13: that wasn't enough for this model. On the multi-step question MiMo
+#   reasoned on 4 of 20 asks at temperature 0.3 (5 of 10 at 0.6), so [7/10] still
+#   failed most boots (10-06, 10-31 and both 11-13 boots; 11-04 passed). ✅ FIXED
+#   2026-11-13: [7/10] asks one harder question when the first gets no reasoning, and
+#   MiMo reasoned on that one 10 of 10 (962-2,077 chars, all parsed into its own field).
 #   History: [7/10] "reasoning field empty" was a HARNESS artifact, NOT a regression and
 #   NOT caused by q8_0. The check asserts a non-empty reasoning field using a
 #   trivial prompt ("what is 2+2"), which an ADAPTIVE-thinking model may answer
@@ -201,15 +206,13 @@
 
 services:
   llama-cpp-mimo-9b-single:
-    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:52192a23c7b258044463aebba78826cdff39a7393b713edc313324b343a7b836}
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:e401af28fa80f68225d6190cec7e7d4c2743bb14cbfa0ec201a36abf12a4a620}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-mimo-9b-single}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
     ports:
       - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8094}}:8080"
     volumes:
       - "${MODEL_DIR:-../../../../../../models-cache}:/models:ro"
-      # Temporary — see the header and patches.yml `mimo-qwen3coder-handler-bypass-chat-template`.
-      - "../../../patches/qwen3coder-handler-bypass-chat-template/chat_template.jinja:/etc/club3090/mimo-chat-template.jinja:ro"
     environment:
       # ⚠️⚠️ THE ROW VARS MUST BE DECLARED HERE OR THE FLIP SILENTLY DOES NOTHING.
       # The entrypoint resolves the sampler row INSIDE the container, and docker
@@ -219,6 +222,7 @@ services:
       # Bare form on purpose: `- VAR=${VAR:-}` sets the var EMPTY-but-present,
       # and an empty REASONING_BUDGET would land as `--reasoning-budget ''`.
       - INSTRUCT
+      - ENABLE_THINKING
       - THINKING
       - REASONING
       - REASONING_BUDGET
@@ -253,6 +257,25 @@ services:
         # anyone arriving from a sibling compose. It is WIRED, not decorative: an env
         # var declared but never read is a knob the user can set and silently have
         # ignored (test-compose-env-declared-unused).
+        # ENABLE_THINKING (club-3090's standard switch: true | false) picks the same row: false
+        # selects the INSTRUCT row, true keeps the THINKING row. INSTRUCT / THINKING / REASONING
+        # are this compose's own names and win when set; a boot note says so when they disagree.
+        case "$${ENABLE_THINKING:-}" in
+          ""|true|false) ;;
+          *) echo "[thinking] ENABLE_THINKING='$${ENABLE_THINKING}' must be true or false." >&2; exit 1 ;;
+        esac
+        if [ "$${ENABLE_THINKING:-}" = false ] && [ -z "$${INSTRUCT:-}" ]; then
+          if [ -n "$${THINKING:-}" ]; then
+            echo "[thinking] THINKING=$${THINKING} wins over ENABLE_THINKING=false (this compose's own name)" >&2
+          else
+            INSTRUCT=1
+          fi
+        elif [ "$${ENABLE_THINKING:-}" = true ] && [ -n "$${INSTRUCT:-}" ]; then
+          echo "[thinking] INSTRUCT=$${INSTRUCT} wins over ENABLE_THINKING=true (this compose's own name)" >&2
+        fi
+        if [ -n "$${ENABLE_THINKING:-}" ] && [ -n "$${REASONING:-}" ]; then
+          echo "[thinking] REASONING=$${REASONING} sets --reasoning itself (this compose's own name); ENABLE_THINKING=$${ENABLE_THINKING} picks the sampler row" >&2
+        fi
         if [ -n "$${INSTRUCT:-}" ]; then
           _r="$${REASONING:-off}"; _t="$${TEMP:-$${TEMPERATURE:-0.7}}"
           _p="$${TOP_P:-0.80}";    _pp="$${PRESENCE_PENALTY:-1.5}"
@@ -298,7 +321,6 @@ services:
       --cache-type-v ${KV_TYPE:-q8_0}
       -np ${NP:-1}
       --jinja
-      --chat-template-file /etc/club3090/mimo-chat-template.jinja
       --reasoning-format ${REASONING_FORMAT:-deepseek}
       --top-k ${TOP_K:-20}
       --min-p ${MIN_P:-0.0}

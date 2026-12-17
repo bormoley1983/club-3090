@@ -1,11 +1,19 @@
 schema_version: 1
 id: sglang-stable
-display_name: SGLang stable v0.5.20
+display_name: SGLang stable v0.5.23
 type: sglang
 # #1365: the compose env var this engine's image is injected as.
 image_env: SGLANG_IMAGE
 
 stability: stable
+lineage:
+  relation: "stock"
+  base: "sglang"
+  base_version: "0.5.23"
+  source: "https://github.com/sgl-project/sglang"
+  source_ref: "297e54fd105e974cdf401e5b4d20253a22c16f90"
+  chain: []
+  delta: null
 # ⚠️ IMAGE PINNING: `install.spec` below IS the effective image as of #1365.
 # It did NOT used to be. `export_variant_engine_pin` early-returned unless the
 # slug was `vllm/*` or `beellama/*`, so nothing injected SGLANG_IMAGE and the
@@ -49,13 +57,21 @@ install:
   # ⚠️ An earlier single-boot A/B reported '-10% decode'. That was TWO BOOT
   # EXTREMES differenced, not an effect; the repeat-boot run retired it.
   # W4A8 overlay re-verified on this image: applies, boots, serves.
-  spec: lmsysorg/sglang:v0.5.20
+  # BUMPED v0.5.21 -> v0.5.22 on 2026-10-19 (boot tests only, no bench): both
+  # install-script patches apply unchanged (W4A8 + effort budget; selftest 54/54);
+  # dual-fast + dual-superfast boot, verify-full 9/9 each. docs/UPSTREAM.md pin row.
+  # BUMPED v0.5.22 -> v0.5.23 on 2026-11-03 (boot tests only, no bench): both
+  # install-script patches apply unchanged (W4A8 on 520 layers; effort budget hooks 3/3, selftest PASS);
+  # dual-fast boots, verify-full all pass, probe-effort-budget 15/15 + positive control. dual-superfast
+  # booted the same day once its z-lab DFlash2 drafter (deleted 2026-11-01) was fetched again: verify-full
+  # all pass, acceptance length 4.20, probe-effort-budget 15/15. docs/UPSTREAM.md pin row.
+  spec: lmsysorg/sglang:v0.5.23
 min_sm: 8.0
 supported_drafters:            # ⚠️ keys on spec_method, NOT drafter id.
   - mtp                       # ⭐ native in-checkpoint MTP head — RIG-VALIDATED
                               # 2026-09-10, accept len 2.86 (sgl/…-dual-fast).
   - dflash                    # ⭐ DFlash2 external block drafter — RIG-VALIDATED
-                              # 2026-09-10, accept len 3.71 (sgl/…-dual-superfast).
+                              # 2026-09-10, accept len 3.71 (sgl/…-dual-superfast); 4.20 on the v0.5.23 boot (2026-11-03, pin note above).
                               # ⚠️ REQUIRES an UNQUANTIZED drafter: the
                               # compressed-tensors variant silently collapses to
                               # ~0% acceptance. See drafters/zlab-qwen38-dflash2.yml.
@@ -65,6 +81,9 @@ supported_weight_formats:     # Only formats booted on this engine on this rig.
                               # On sm_86 this serves weight-only via Marlin upcast
                               # (fp8_utils.py::can_auto_enable_marlin_fp8 -> 80<=sm<89).
 supported_model_families:
+  - dense                     # generic dense decoders. RIG-VALIDATED 2026-10-26 on stock v0.5.22:
+                              # sgl/nanbeige43-33b-dual (LlamaForCausalLM, AutoRound INT4, TP=2) —
+                              # verify-full all pass, 206,433-token fp8 KV pool at 204800 ctx.
   - qwen35-dense              # ⭐ the family Qwen3.8-27B declares. RIG-VALIDATED
                               # 2026-09-10 across 3 booted slugs.
   - qwen3-next-hybrid   # 🌐 COMMUNITY-EVIDENCED, not rig-validated: club-3090 discussion
@@ -89,6 +108,9 @@ supported_model_families:
                         #   benching THIRD in a gate chain (after verify-stress), which
                         #   under-reports narrative -27% / code -25% / prefill -8% at
                         #   identical accept len (3.139 vs 3.142). Bench on its own boot.
+                        # ⭐ UPDATE 2026-09-25: dual-fast pins K=20 (MAX_MAMBA_CACHE_SIZE) →
+                        #   KV pool 548,520 = two full 262,144 sessions resident;
+                        #   MAX_MAMBA_CACHE_SIZE=auto restores auto-fit.
                         # jb-seo's three patches are a concurrency/multi-window story and are
                         # NOT vendored. ⚠️ The reason is AVAILABILITY, not concurrency: they do
                         # not exist in stock v0.5.19 (patch 1 does not apply; --decode-passes-
@@ -96,18 +118,17 @@ supported_model_families:
                         # --max-running-requests 1" — that premise died when dual-fast moved to
                         # max-running-requests 2 on 2026-09-15; the conclusion did not.
 #
-# ⛔ glm5-next is NOT a supported family on this pin. An earlier draft of this file
-#    listed it as "experimental via sideload patch"; that is DISPROVEN. The glm5_next
-#    model/config/MTP support landed in sglang MAIN only (sglang#36507, 2026-09-06) and
-#    is absent from v0.5.18, v0.5.19 and `latest` — their bundled transformers rejects
-#    model_type=glm5_next outright. Per-file sideloading onto a release image was tried
-#    on-rig and FAILED: config registration succeeded, then the model import died on
-#    `is_dsa_prefill_cp_interleave` missing from layers/attention/dsa/utils.py. #36507
-#    touches ~50 files, so per-file backporting is a dead end, not an unfinished job.
-#    A glm5_next-capable SGLang engine needs a MAIN-built image (lmsysorg/sglang:dev-cu12)
-#    declared as its OWN engine profile — and even then the Ampere question is open: see
-#    LEARNINGS.md 2026-09-09 (sparse-MLA/DSA is SM90-gated; SGLang's Triton DSA path is
-#    the only Ampere-plausible route and is UNVALIDATED on sm_86).
+# ⛔ glm5-next is NOT a supported family here, and no SGLang GLM slug ships. The model code
+#    is no longer what blocks it: glm5_next shipped in release v0.5.20 (sglang#36507, with
+#    #38621 and the GLM-5.3-Flash kernels #37477), so this pin has it (srt/models/glm5_next.py
+#    in v0.5.23, checked 2026-11-03). What still blocks it is Ampere: see LEARNINGS.md
+#    2026-09-09 (sparse-MLA/DSA is SM90-gated; SGLang's Triton DSA path is the only
+#    Ampere-plausible route and is UNVALIDATED on sm_86).
+#    History: until v0.5.20 it was in sglang main only, absent from v0.5.18 / v0.5.19, whose
+#    bundled transformers rejected model_type=glm5_next. Per-file sideloading onto v0.5.19 was
+#    tried on-rig and FAILED (config registered, then the model import died on
+#    `is_dsa_prefill_cp_interleave`; #36507 touches ~50 files). An earlier draft of this file
+#    listed it as "experimental via sideload patch"; that was disproven.
 features:
   native_mtp: true               # Qwen3.8 native MTP head (n=4). ⭐ RIG-VALIDATED
                                  # 2026-09-10 on stock v0.5.19; accept len 2.86.
@@ -127,7 +148,10 @@ features:
                                  # and crashes on the GDN merged in_proj_ba tensor.
                                  # ⚠️ Applying the patch IS the activation on SGLang
                                  # (it flips experimental_w4a8 unconditionally) — there is
-                                 # no VLLM_MARLIN_INPUT_DTYPE-style gate. Not applied here.
+                                 # no VLLM_MARLIN_INPUT_DTYPE-style gate. This field describes
+                                 # stock SGLang (false); the autoround-int4 composes apply the
+                                 # patch themselves, W4A8=1 by default since 2026-09-19
+                                 # (patches.yml qwen38-sglang-autoround-w4a8-v0519).
   flashinfer_attention: true     # #1178 used flashinfer for full attention on Ampere.
   hybrid_linear_attention: true  # KDA/GDN linear layers via FLA Triton kernels — same
                                  # class as qwen3-next on this engine.
@@ -138,12 +162,66 @@ supported_kv_formats:
 required_overlays: []
 vendored_overlays: []
 required_genesis: false
+# #1951 — what this engine changes about effort (see the model profiles for
+# what the MODEL accepts; the compose keeps the DEFAULT).
+effort:
+  off_switch: "none"
+  supports_none: true
+  by_model:
+    qwen3.8-27b:
+      default_when_unset: xhigh
+      supports_none: true
+      maps: {minimal: low, high: xhigh, max: xhigh}
+      evidence: >-
+        Same Qwen3.8 template family as vllm-stable: the composes mount the
+        vendored qwen38-reasoning-effort-template chat_template.jinja, whose
+        clamps (high->xhigh, minimal->low, max->xhigh, raise_exception outside
+        low|medium|xhigh) are mirrored in effort_budget.py ALIASES; the unset
+        default is the checkpoint template's `reasoning_effort |
+        default('xhigh')`. The model profile carries the probe. The pair's
+        none claim: the engine turns a top-level `none` into
+        enable_thinking=false before this template runs (the engine evidence
+        below), and the template's thinking-off rendering is wire-probed
+        2026-10-20 through the byte-identical GGUF twin
+        (models/qwen3.8-27b/llama-cpp/patches/
+        qwen38-gguf-reasoning-effort-template/PROVENANCE.md:
+        chat_template_kwargs enable_thinking:false turns thinking off).
+    thinkingcap-qwen3.8-27b:
+      default_when_unset: xhigh
+      supports_none: true
+      maps: {minimal: low, high: xhigh, max: xhigh}
+      evidence: >-
+        The same vendored qwen38-reasoning-effort-template mount over the
+        checkpoint's own template — its model profile cites the mount and the
+        fold table that template enforces. Nothing engine-specific changes the
+        fold: SGLang's own difference is HOW the default is passed (below), not
+        what the template folds. The pair's none claim: the same vendored
+        template's thinking-off rendering, wire-probed 2026-10-20 through the
+        byte-identical GGUF twin (models/qwen3.8-27b/llama-cpp/patches/
+        qwen38-gguf-reasoning-effort-template/PROVENANCE.md:
+        chat_template_kwargs enable_thinking:false turns thinking off); the
+        engine feeds it enable_thinking=false (the engine evidence below).
+  evidence: >-
+    The two listed models are the two SGLang slugs' models whose profiles cite
+    that contract. nanbeige4.3-33b also routes here but declares no effort ladder
+    and its template was never read, so it is not listed and gets no fold facts.
+    Engine-wide (off_switch / supports_none): a top-level `none` becomes
+    enable_thinking=false before the template runs.
+    Engine-specific: the composes pass the default as `default_reasoning_effort`,
+    not `reasoning_effort`, because SGLang <= 0.5.20 lets a default
+    reasoning_effort override the request's own (sglang#38104), and the boot
+    case-gates it to low|medium|xhigh — high/minimal/max are refused at boot
+    although the same template would map them (launch-knobs.json,
+    REASONING_EFFORT entry).
+
 notes: >-
-  SGLang stable, REGISTERED BUT NOT YET WIRED: no compose targets this engine and it has
-  never been booted on this rig. It is deliberately absent from arch_patches.yml, so
-  generate_compose/pull-gate will REFUSE an sglang pin ("engine pin has no loads:true
-  match") until a compose is live-validated — that refusal is correct, not a gap to
-  paper over. Add the arch/pin row in the same change as the first working compose.
+  SGLang stable. WIRED: the qwen3.8-27b and thinkingcap-qwen3.8-27b SGLang composes target
+  this engine (23 registered sgl/ slugs); first booted on the reference rig 2026-09-10
+  (v0.5.19) and re-booted on v0.5.21 (dual-fast + dual-superfast, 2026-10-09) and v0.5.22
+  (the same two, 2026-10-19). STILL ABSENT
+  from arch_patches.yml, so generate_compose/pull-gate REFUSE an sglang pin ("engine pin
+  has no loads:true match"): the arch/pin row this note asked to add with the first
+  working compose has not been added yet.
   Patch delivery for this engine follows models/<model>/sglang/patches/ (see the README
   there); it mirrors the vLLM install_script contract rather than the older bare-.py
   sglang patches under models/qwen3.6-27b/sglang/patches/, which are deprecated (#254).

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
+# c3-test-lane: serial-net
 # test-offload-matrix-mocked — TIER 1 guards for scripts/offload-matrix.sh.
 #
 # Drives the REAL sweep end-to-end against a fake llama-server and a fake nvidia-smi,
@@ -18,20 +20,21 @@
 # Asserts STRUCTURE and STATUS only — never a throughput value. Numbers from a fake
 # server mean nothing, and real numbers are not portable across rigs.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"   # repo rule: locale must not decide python decoding
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SWEEP="$ROOT_DIR/scripts/offload-matrix.sh"
 REND="$ROOT_DIR/scripts/offload-matrix-render.py"
 FIX="$ROOT_DIR/scripts/tests/fixtures/offload-matrix"
 # ⚠️⚠️ FIXTURE PORTS LIVE ABOVE THE PRODUCT PORT SPACE, ON PURPOSE.
-# The registry allocates real slug `default_port`s across 8010-8199, so a
+# The registry allocates real slug `default_port`s across 8010-8299, so a
 # fixture base inside that span silently collides: a slug parked on one of
 # these ports makes this guard fail WHENEVER THAT MODEL IS SERVING, and the
 # failure reads as a broken test rather than a port clash. Measured
 # 2026-09-18 on test-bench-capture, whose 8147 base overlapped ELEVEN
 # registry slugs; three suite failures were misdiagnosed as pre-existing
 # before the cause was found. 18xxx is clear — the product never allocates
-# above 8199. Keep the last three digits so the old base stays greppable.
+# above 8299. Keep the last three digits so the old base stays greppable.
 PORT="${TEST_PORT:-18137}"
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -194,10 +197,13 @@ echo "  ✓ renderer flags non-OK arms"
 #   * comm filter, because the bracket trick does NOT save a CALLER whose command
 #     line merely quotes the pattern (a wrapper shell running this suite matched);
 #   * `|| true`, because pgrep exits 1 on no-match and under `set -e` a bare
-#     assignment from a failing substitution aborts the suite instead of asserting.
+#     assignment from a failing substitution aborts the suite instead of asserting;
+#   * THIS run's fixture path only: bench-capture and bench-card run the same
+#     fake-llama-server, and a machine-wide pattern counted (and kill -9'd) the
+#     servers of another checkout's suite running beside this one.
 strays() {
   local p out=""
-  for p in $(pgrep -f "[f]ake-llama-server" 2>/dev/null || true); do
+  for p in $(pgrep -f "${TMP}/bin/[f]ake-llama-server" 2>/dev/null || true); do
     [[ -r "/proc/$p/comm" ]] || continue
     if [[ "$(</proc/$p/comm)" == python3* ]]; then out+="$p "; fi
   done

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Offline contract tests for the prebuilt FlashAttention artifact consumer.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 python3 - "$ROOT_DIR" <<'PY'
@@ -16,6 +18,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+_RealPath = type(Path())  # the concrete class: the harness patches pathlib.Path, and 3.10/3.11 can't build the patched one
 import platform
 import re
 import runpy
@@ -78,7 +81,7 @@ for scenario in ("valid", "identity", "checksum", "abi", "compiled-sm", "unsuppo
         torch.cuda.device_count = lambda: 1 if scenario == "too-few-gpus" else 2
 
         def local_path(value):
-            return {"/opt/club3090/fa2-artifacts": root, "/etc/club3090/fa2-runtime.env": runtime}.get(value, Path(value))
+            return {"/opt/club3090/fa2-artifacts": root, "/etc/club3090/fa2-runtime.env": runtime}.get(value, _RealPath(value))
 
         expected = {"identity": "identity mismatch", "checksum": "checksum mismatch", "abi": "ABI mismatch",
                     "compiled-sm": "no compiled kernel", "unsupported-sm": "No FP8 FlashAttention",
@@ -119,6 +122,11 @@ for name, enabled, level, disabled in (("pcie", 0, "", True), ("pcie-p2p", 1, "P
         for sub in set(re.findall(r"/etc/club3090/([\w.-]+)/install\.sh", body)):
             (etc / sub).mkdir()
             (etc / sub / "install.sh").write_text("exit 0\n", encoding="utf-8")
+        # The effort-budget module is RUN by the entrypoint (shell-env), not an
+        # installer — ship the real one, as the compose mounts it.
+        if "/etc/club3090/effort_budget.py" in body:
+            (etc / "effort_budget.py").write_text(
+                (Path(sys.argv[1]) / "scripts/lib/effort_budget.py").read_text(encoding="utf-8"), encoding="utf-8")
         # #1358: the envelope helper is sourced, not stubbed — run the real one.
         if "/etc/club3090/fa2/envelope.sh" in body:
             (etc / "fa2").mkdir(exist_ok=True)

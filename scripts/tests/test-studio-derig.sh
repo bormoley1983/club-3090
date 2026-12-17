@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: tree-wide
 # Guards against dev-rig defaults leaking into the studio setup scripts.
 # Regression guard for club-3090 #503 + #504 (sumo-dandan, 2026-06-28):
 #   #503 — standalone services/comfyui/download_*.sh fell back to the rig path
@@ -8,6 +9,7 @@
 #   #504 — gpu-mode.sh hard-coded the rig LAN IP 192.168.86.33 in its URL banners.
 #          Fix: auto-detect LANIP (LANIP-overridable), like setup-ai-studio.sh.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 fails=0
 chk() { if [ "$1" = ok ]; then echo "  ok: $2"; else echo "  FAIL: $2"; fails=$((fails+1)); fi; }
@@ -58,7 +60,7 @@ fi
 for f in "$ROOT/services/studio/build_studio_pipe.py" "$ROOT/services/studio/studio_pipe.py"; do
   [ -f "$f" ] || continue
   vline="$(grep -n 'production_video_lane: str' "$f" | head -1 | cut -d: -f2-)"
-  if printf '%s' "$vline" | grep -Eq 'not yet wired|are roadmap'; then
+  if command grep -Eq 'not yet wired|are roadmap' <<<"$vline"; then
     chk fail "$(basename "$f"): production_video_lane valve still calls a wired lane 'not yet wired'"
   else
     chk ok "$(basename "$f"): production video-lane valve text matches wired reality"

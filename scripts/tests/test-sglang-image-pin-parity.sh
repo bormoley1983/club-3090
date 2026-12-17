@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # The sglang engine profile's install.spec is NOT injected by the launchers
 # (launch.sh::export_variant_engine_pin handles vllm/* and beellama/* only), so the
 # compose's own ${SGLANG_IMAGE:-...} default is what actually serves. That makes the
 # two independent sources of truth, and a pin bump that edits only one is a silent
 # no-op. This gate asserts they agree.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"

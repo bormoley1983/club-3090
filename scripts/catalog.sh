@@ -10,11 +10,28 @@
 #   catalog.sh register   --compose <path> [--engine ID] [--model ID]
 #                         [--workload W] [--port N] [--weights PATH]
 #                         [--engine-type T] [--min-sm N] [--hf-repo ID]
-#                         [--dry-run] [-y]
+#                         [--weights-variant V] [--slug S] [--dry-run] [-y]
+#       --model naming a CURATED model attaches the slug to it (extends.d/<id>.yml)
+#       instead of creating a model: --weights-variant reuses one of its variants,
+#       or names a new one (which then needs --weights).
 #   catalog.sh register   --spec-file <path> [--dry-run] [-y]
 #   catalog.sh unregister --slug <engine>/<name> [--dry-run] [-y]
 #   catalog.sh rename     --slug <old> --to <new>  [--dry-run]
 #   catalog.sh update     --slug <slug> --set K=V  [--dry-run]   (repeatable)
+#   catalog.sh register-engine --id ID --type T --image REF [--image-env VAR]
+#                         [--kv-formats a,b] [--families a,b] [--weight-formats a,b]
+#                         [--relation R --base B --base-version V --source URL
+#                          --source-ref REF] [--display-name S] [--min-sm N]
+#                         [--dry-run] [-y]      an engine on its own, before its slugs
+#   catalog.sh unregister-engine --id ID [--dry-run] [-y]
+#                         a local engine no local slug runs on
+#   catalog.sh update-weights --model M --variant V --set K=V [--dry-run] [-y]
+#                         a weights variant in models.d/ or extends.d/ (files:, hf_repo, …)
+#   catalog.sh update-engine --id ID [--set K=V] [--add K=a,b] [--remove K=a,b]
+#                         a local engine: KV formats, families, lineage, image, …
+#   catalog.sh list [--json]   everything in the local layer, and what is broken or unused
+#   catalog.sh prune [--dry-run] [-y]   remove what `list` reports unused (not broken/shadowed)
+#   (`KEY=` with no value removes the key; every command writes only the local layer)
 #
 #   --root <dir>  operate on a throwaway tree instead of this checkout (tests).
 #
@@ -26,18 +43,43 @@ set -uo pipefail
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT="$PWD"
+# The engine port and container-prefix sets come from here (register's detectability
+# warning). Source-time it only assigns variables and defines functions.
+# shellcheck source=lib/club-containers.sh
+source "$ROOT/scripts/lib/club-containers.sh"
 
 die() { printf '[catalog] %s\n' "$*" >&2; exit 2; }
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
 [[ $# -gt 0 ]] || usage 2
 SUB="$1"; shift
 
-COMPOSE="" SPEC_FILE="" ENGINE="" MODEL="" WORKLOAD="" PORT="" SLUG="" DRY="" YES="" RROOT="" WEIGHTS="" HFREPO="" ETYPE="" MINSM="" TO=""; declare -a SETS=()
+# An engine on its own: its flags are its own, so it skips the option loop below
+# (which refuses anything it doesn't know).
+if [[ "$SUB" == "register-engine" ]]; then
+  exec python3 scripts/lib/profiles/register_engine.py "$@"
+fi
+if [[ "$SUB" == "unregister-engine" ]]; then
+  exec python3 scripts/lib/profiles/unregister_engine.py "$@"
+fi
+if [[ "$SUB" == "update-weights" ]]; then
+  exec python3 scripts/lib/profiles/catalog_update.py weights "$@"
+fi
+if [[ "$SUB" == "update-engine" ]]; then
+  exec python3 scripts/lib/profiles/catalog_update.py engine "$@"
+fi
+if [[ "$SUB" == "list" ]]; then
+  exec python3 scripts/lib/profiles/catalog_list.py "$@"
+fi
+if [[ "$SUB" == "prune" ]]; then
+  exec python3 scripts/lib/profiles/catalog_prune.py "$@"
+fi
+
+COMPOSE="" SPEC_FILE="" ENGINE="" MODEL="" WORKLOAD="" PORT="" SLUG="" DRY="" YES="" RROOT="" WEIGHTS="" HFREPO="" ETYPE="" MINSM="" TO="" WVARIANT=""; declare -a SETS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --compose)   COMPOSE="${2:-}"; shift 2 ;;
@@ -47,6 +89,7 @@ while [[ $# -gt 0 ]]; do
     --workload)  WORKLOAD="${2:-}"; shift 2 ;;
     --port)      PORT="${2:-}"; shift 2 ;;
     --weights)   WEIGHTS="${2:-}"; shift 2 ;;
+    --weights-variant) WVARIANT="${2:-}"; shift 2 ;;
     --hf-repo)   HFREPO="${2:-}"; shift 2 ;;
     --engine-type) ETYPE="${2:-}"; shift 2 ;;
     --min-sm)    MINSM="${2:-}"; shift 2 ;;
@@ -64,18 +107,34 @@ done
 case "$SUB" in
   unregister)
     [[ -n "$SLUG" ]] || die "unregister needs --slug <engine>/<name>"
-    python3 scripts/lib/profiles/demote.py --slug "$SLUG" ${RROOT:+--root "$RROOT"} ${DRY:+--dry-run} ${YES:+-y} || exit $?
-    # `register` may have written a LOCAL engine profile for this slug's engine.
-    # demote.py knows nothing about it (engines are not its layer), so removing
-    # the model alone orphans it — and orphans accumulate silently. Drop it only
-    # when NO remaining local row uses that engine, and only from the local layer.
-    [[ -n "$DRY" ]] && exit 0
-    python3 - "${RROOT:-$ROOT}" "$SLUG" <<'PY_ENG' || true
+    # The slug's ENGINE, read from its entry before demote.py removes it. The slug
+    # prefix is not the engine: since #1642 a slug on a curated engine takes core's
+    # prefix (`vllm/…` on vllm-stable), and --slug can name it anything.
+    _eng="$(python3 - "${RROOT:-$ROOT}" "$SLUG" <<'PY_PRE' 2>/dev/null || true
 import json, sys
 from pathlib import Path
+reg = Path(sys.argv[1], "scripts/lib/profiles-local/registry.local.json")
+try:
+    print((json.loads(reg.read_text(encoding="utf-8")).get(sys.argv[2]) or {}).get("engine") or "")
+except Exception:
+    print("")
+PY_PRE
+)"
+    python3 scripts/lib/profiles/demote.py --slug "$SLUG" ${RROOT:+--root "$RROOT"} ${DRY:+--dry-run} ${YES:+-y} || exit $?
+    # `register` may have written a LOCAL engine profile for this slug's engine as a
+    # side effect. demote.py knows nothing about it (engines are not its layer), so
+    # removing the model alone orphans it — and orphans accumulate silently. Drop it
+    # only when NO remaining local row uses that engine, only from the local layer,
+    # and only if `register` wrote it: an engine registered on purpose
+    # (`register-engine`) stays until you remove it.
+    [[ -n "$DRY" || -z "$_eng" ]] && exit 0
+    python3 - "${RROOT:-$ROOT}" "$_eng" <<'PY_ENG' || true
+import json, re, sys
+from pathlib import Path
 
-root, slug = Path(sys.argv[1]), sys.argv[2]
-engine = slug.split("/", 1)[0]
+root, engine = Path(sys.argv[1]), sys.argv[2]
+sys.path.insert(0, str(root / "scripts/lib/profiles"))
+from register_engine import REGISTER_SIDE_EFFECT_MARK  # noqa: E402
 prof = root / "scripts/lib/profiles-local/engines.d" / f"{engine}.yml"
 if not prof.is_file():
     raise SystemExit(0)                       # curated engine, or none written
@@ -86,8 +145,13 @@ if reg.is_file():
         still = json.loads(reg.read_text(encoding="utf-8"))
     except Exception:
         raise SystemExit(0)                   # unreadable: leave it alone, loudly nothing
-if any(str(s).split("/", 1)[0] == engine for s in still):
-    raise SystemExit(0)                       # another local model still needs it
+if any(isinstance(e, dict) and e.get("engine") == engine for e in still.values()):
+    raise SystemExit(0)                       # another local slug still needs it
+m = re.search(r"(?m)^display_name:\s*(.*)$", prof.read_text(encoding="utf-8"))
+if REGISTER_SIDE_EFFECT_MARK not in (m.group(1) if m else ""):
+    print(f"[catalog] kept engines.d/{engine}.yml: it was registered on its own "
+          f"(register-engine); remove it with catalog.sh unregister-engine --id {engine}")
+    raise SystemExit(0)
 prof.unlink()
 print(f"[catalog] removed the now-unused local engine profile: engines.d/{engine}.yml")
 PY_ENG
@@ -132,21 +196,36 @@ PY_ENG
     # a compose is read mechanically and cannot know whether `-ts 1,1` means a
     # layer split or tensor parallelism in the catalog's sense, so a wrong value
     # nobody saw is worse than a prompt.
+    CLUB_ENGINE_PORTS_ANY="$CLUB_ENGINE_PORTS_ANY" \
+    CLUB_CONTAINER_PREFIX_RE_FALLBACK="$CLUB_CONTAINER_PREFIX_RE_FALLBACK" \
     python3 - "$COMPOSE" "$SPEC" "$ENGINE" "$MODEL" "$WORKLOAD" "$PORT" "$WEIGHTS" \
-             "${RROOT:-$ROOT}" "$ETYPE" "$MINSM" "$HFREPO" <<'PY' || exit $?
-import json, os, sys, zlib
+             "${RROOT:-$ROOT}" "$ETYPE" "$MINSM" "$HFREPO" "$WVARIANT" "$SLUG" <<'PY' || exit $?
+import json, os, re, sys, zlib
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from scripts.lib.profiles.compose_facts import derive_compose_facts
+from scripts.lib.profiles.compose_facts import (derive_compose_facts, compose_layout,
+                                                topology_cards, proposed_workload)
 
 (src, out, engine_in, model_in, workload_in, port_in, weights_in, wroot,
- etype_in, minsm_in, hf_repo_in) = sys.argv[1:12]
+ etype_in, minsm_in, hf_repo_in, variant_in, slug_in) = sys.argv[1:14]
 text = Path(src).read_text(encoding="utf-8")
 f = derive_compose_facts(text, src)
 if not f.ok:
     print(f"[catalog] cannot read {src}: {f.error or 'unparseable'}", file=sys.stderr)
     raise SystemExit(2)
+
+def _compose_default(v):
+    """`${VAR:-x}` (nested too) -> x, the value a compose runs with when nothing is
+    set; a bare `${VAR}` -> "" (the compose states none). Curated composes write
+    the KV format as `${KV_CACHE_DTYPE:-fp8_e4m3}`, and that literal string is in
+    no engine's or hardware profile's supported_kv_formats."""
+    v = str(v or "")
+    while (m := re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:-([^${}]*)\}", v)):
+        v = v[:m.start()] + m.group(1) + v[m.end():]
+    return "" if "${" in v else v
+
+kv = _compose_default(f.kv_dtype)
 
 # ENGINE — the one field that cannot be inferred for an image we do not ship.
 # Writing engine="unknown" into the catalog would be worse than refusing, and
@@ -164,9 +243,26 @@ if not mid:
           "Pass --model <id>.", file=sys.stderr)
     raise SystemExit(2)
 
+# ATTACH. A model the catalog already ships gets another slug, not a second
+# model: the slug attaches through extends.d/<id>.yml (local_extensions.py),
+# which holds only the weights variants it adds. Only on an explicit --model: a
+# served name that merely equals a curated id stays a refusal that names the fix.
+_core_models = Path(wroot, "scripts/lib/profiles/models")
+attach = bool(model_in) and (_core_models / f"{model_in}.yml").is_file()
+if not model_in and (_core_models / f"{mid}.yml").is_file():
+    print(f"[catalog] the compose serves {mid!r}, which is a curated model. To add a "
+          f"slug of it, attach: --model {mid} --weights-variant <one of its variants, "
+          f"or a new name>.", file=sys.stderr)
+    raise SystemExit(2)
+if variant_in and not attach:
+    print("[catalog] --weights-variant applies when --model names a curated model.",
+          file=sys.stderr)
+    raise SystemExit(2)
+
 max_ctx = int(f.max_ctx or 0) or 4096
-# workload is pure taxonomy — nothing in a compose states it. Propose from ctx.
-workload = workload_in or ("long-ctx-single" if max_ctx >= 65536 else "fast-chat")
+# workload is pure taxonomy — nothing in a compose states it. Propose from ctx
+# (the same rule `catalog.sh update --set max_ctx=…` re-applies).
+workload = workload_in or proposed_workload(max_ctx)
 
 # LOCAL models live in the 202xx band so a `git pull` of new curated slugs cannot
 # collide with them. promote.py suggests exactly this value on refusal; compute it
@@ -280,7 +376,8 @@ _ARCH_REQUIRED = ("hidden_size", "num_hidden_layers", "num_attn_heads",
                   "num_kv_heads", "max_ctx_supported")
 if "max_ctx_supported" not in arch and max_ctx:
     arch["max_ctx_supported"] = max_ctx      # the compose proves at least this much
-need = [k for k in _ARCH_REQUIRED if arch.get(k) is None]
+# An attached slug writes no model profile: the curated one states the arch.
+need = [] if attach else [k for k in _ARCH_REQUIRED if arch.get(k) is None]
 if need:
     print(f"[catalog] the model profile needs arch dims a compose cannot state: "
           f"{', '.join(need)}.", file=sys.stderr)
@@ -300,54 +397,91 @@ if need:
 sys.path.insert(0, wroot)
 from scripts.lib.profiles.compat import load_profiles  # noqa: E402
 try:
-    known = set(load_profiles().engines)
+    _engines = load_profiles().engines
 except Exception:
-    known = set()
+    _engines = {}
+known = set(_engines)
 
 # ⚠️ TWO VOCABULARIES. compose_facts yields `llama-cpp` (hyphen); engine profiles
-# use `llama.cpp` (dot), and `type` has no enum validation — so passing the
-# derived value through would write something that matches nothing, silently
-# costing the fork its drafter compatibility. Map, never pass through.
-_TYPE_BY_FACT = {"llama-cpp": "llama.cpp", "vllm": "vllm", "ik-llama": "ik-llama"}
+# use `llama.cpp` (dot), and `type` has no enum validation — so passing a value
+# through would write something that matches nothing, silently costing the fork
+# its drafter compatibility. register_engine.normalize_type folds the aliases,
+# shared with `catalog.sh register-engine` so the two write the same profile.
+from scripts.lib.profiles.register_engine import normalize_type, render_engine_yaml, ENGINE_TYPES
 engine_yaml = ""
 if engine not in known:
-    etype = etype_in or _TYPE_BY_FACT.get(f.engine, "")
+    etype = normalize_type(etype_in or f.engine or "")
     if not etype:
-        print(f"[catalog] {engine!r} is not a known engine and its lineage cannot be "
-              f"inferred from image {f.image or '(none)'!r}. Pass --engine-type "
-              f"(llama.cpp | vllm | …) so drafter/feature logic knows what it "
-              f"behaves like.", file=sys.stderr)
+        if etype_in:
+            print(f"[catalog] --engine-type {etype_in!r}: one of {', '.join(ENGINE_TYPES)}.",
+                  file=sys.stderr)
+        else:
+            print(f"[catalog] {engine!r} is not a known engine and its lineage cannot be "
+                  f"inferred from image {f.image or '(none)'!r}. Pass --engine-type "
+                  f"(llama.cpp | vllm | …) so drafter/feature logic knows what it "
+                  f"behaves like.", file=sys.stderr)
         raise SystemExit(2)
-    kvs = [f.kv_dtype] if f.kv_dtype else []
     drafted = ("--model-draft" in text) or (" -md " in text)
-    lines = [
-        "schema_version: 1",
-        f"id: {engine}",
-        f"display_name: {engine} (local, registered from a compose)",
-        f"type: {etype}",
-        "stability: experimental",
-        f"min_sm: {minsm_in or '7.5'}",
-    ]
-    if f.image:
-        lines += ["install:", "  method: docker", f'  spec: "{f.image}"']
-    if kvs:
-        lines += ["supported_kv_formats:"] + [f"  - {k}" for k in kvs]
-    lines += ["notes: >",
-              f"  Registered by catalog.sh from {Path(src).name}. Capabilities are",
-              "  EVIDENCED, not assumed: only what the compose demonstrably uses is",
-              "  declared. Widen supported_kv_formats / supported_drafters / features",
-              "  once measured." + ("" if not drafted else " A drafter flag was seen in the compose.")]
-    engine_yaml = "\n".join(lines) + "\n"
+    # The profile is the source of truth for the image (docs/ADDING_ENGINES.md →
+    # CONTRACT — image provenance): `method: docker_image`, and the spec as one
+    # unquoted token, since engine-pin-bump.sh and resolved_config.py parse it that
+    # way. A `${VAR:-image}` compose default is the image; a bare `${VAR}` names none.
+    _img = f.image or ""
+    if _img.startswith("${") and ":-" in _img and _img.endswith("}"):
+        _img = _img[_img.index(":-") + 2:-1]
+    if "${" in _img or any(c.isspace() for c in _img):
+        _img = ""
+    engine_yaml = render_engine_yaml(
+        eid=engine, display_name=f"{engine} (local, registered from a compose)",
+        etype=etype, min_sm=minsm_in or "7.5", image=_img,
+        kv_formats=[kv] if kv else [],
+        notes=[f"Registered by catalog.sh from {Path(src).name}. Capabilities are",
+               "EVIDENCED, not assumed: only what the compose demonstrably uses is",
+               "declared. Widen supported_kv_formats / supported_drafters / features",
+               "once measured." + ("" if not drafted else " A drafter flag was seen in the compose.")])
 
 fmt = "gguf" if (f.model_path or "").endswith(".gguf") else "safetensors"
 # The emitter splits compose_path on "/compose/" and reads <topology>/<quant>/<file>
 # from the tail — so the segment after /compose/ IS the topology in every listing.
 # Writing ".../compose/local/base.yml" made "local" render as the topology.
+# A compose filed in that layout already says its topology and its serving name,
+# so the copy keeps both (#2028): `multi4/…/mtp.yml` stays `multi4/…/mtp.yml`.
+# Only a compose outside the layout gets the topology from its TP and `base.yml`.
+_layout = compose_layout(os.path.abspath(src))
 _tp = int(f.tp or 1)
-_topo = "single" if _tp <= 1 else ("dual" if _tp == 2 else f"multi{_tp}")
-cpath = (f"scripts/lib/profiles-local/composes/{mid}/{engine}"
-         f"/compose/{_topo}/{fmt}/base.yml")
-slug = f"{engine}/{mid}"
+_tp_src = "derived" if f.tp else "defaulted"
+if _layout:
+    _topo = _layout[0]
+    if not f.tp:
+        # QEngine, Strata and Maya set TP at boot, so the compose states none; the
+        # directory it is filed in names the card count.
+        _tp, _tp_src = topology_cards(_topo), "from its directory"
+    elif topology_cards(_topo) != _tp:
+        print(f"[catalog] note: the compose states TP {_tp} but is filed under {_topo}/; "
+              f"the entry keeps both. Check which one it serves with.", file=sys.stderr)
+else:
+    _topo = "single" if _tp <= 1 else ("dual" if _tp == 2 else f"multi{_tp}")
+_cfile = _layout[2] if _layout else "base.yml"
+# Where core keeps this engine's composes, and the slug prefix it uses there
+# (core_layout.py, shared with export_pr.py), so a slug registered here exports
+# under the name it already has. `vllm-stable` slugs are `vllm/…`, filed under
+# `vllm/`; an engine core doesn't have keeps its id for both. This named every
+# slug after the engine ID, and export_pr.py refuses `vllm-stable/…`.
+sys.path.insert(0, str(Path(wroot, "scripts/lib/profiles")))
+import core_layout
+from scripts.lib.profiles.compose_registry import COMPOSE_REGISTRY as _CORE_REG
+_by_engine, _ = core_layout.engine_layout(_CORE_REG)
+_pair, _pairs = core_layout.pick_pair(_by_engine, engine, f.engine or "")
+if _pairs and _pair is None:
+    print(f"[catalog] core keeps {engine} composes in "
+          f"{', '.join(d + '/' for d, _ in _pairs)}, and this compose reads as "
+          f"{f.engine!r}, which picks none of them.", file=sys.stderr)
+    raise SystemExit(2)
+_edir, _eprefix = _pair if _pair else (engine, engine)
+
+cpath = (f"scripts/lib/profiles-local/composes/{mid}/{_edir}"
+         f"/compose/{_topo}/{fmt}/{_cfile}")
+slug = slug_in or f"{_eprefix}/{mid}"
 
 
 # Weights FACTS, not placeholders. size_gb was hardcoded 1.0 and hf_repo "",
@@ -357,13 +491,13 @@ _wdir = None
 if weights_in:
     _wp = Path(weights_in)
     _wdir = _wp if _wp.is_dir() else _wp.parent
-_size_gb = 1.0
+_size_gb, _size_src = 1.0, "defaulted"
 if _wdir and _wdir.is_dir():
     try:
         _b = sum(x.stat().st_size for x in _wdir.rglob("*")
                  if x.is_file() and ".cache" not in x.parts)
         if _b:
-            _size_gb = round(_b / 2**30, 1)
+            _size_gb, _size_src = round(_b / 2**30, 1), "derived"
     except OSError:
         pass
 # ⚠️ RELATIVE TO MODEL_DIR, never absolute. The launcher's preflight joins
@@ -412,12 +546,18 @@ elif f.cpu_offload_gb and int(f.cpu_offload_gb) > 0:
 # satisfy it. WARN, never refuse: the registration is correct, our detector is
 # the narrow part. Tracked in club-3090-todo.md (registry-first detection).
 #
-# ⚠️ These two constants MIRROR club3090_tui_core.detect. They are duplicated
-# because catalog.sh must run on the launcher's no-extra-deps path;
-# test-catalog-detectability.sh asserts they still match, so a change there
-# cannot silently strand this warning.
-_DETECT_PREFIXES = ("vllm-", "llama-cpp-", "ik-llama-", "sglang-", "beellama-", "tabbyapi-", "exl3-", "exllamav3-")
-_DETECT_PORTS = ("8000", "8080", "30000", "5000")
+# ⚠️ These two sets MIRROR club3090_tui_core.detect. catalog.sh cannot import it
+# (it must run on the launcher's no-extra-deps path), so they come from the shell's
+# copy in scripts/lib/club-containers.sh, passed in by the caller above:
+# CLUB_ENGINE_PORTS_ANY, and CLUB_CONTAINER_PREFIX_RE_FALLBACK minus `club3090-`
+# (the estate prefix, which detect.py's ENGINE_PREFIXES does not match).
+# test-engine-port-set-drift.sh and test-catalog-detectability.sh assert the shell
+# copy still matches detect.py. No default here: an empty set warns on every compose,
+# which the detectability test's conforming case catches.
+_DETECT_PREFIXES = tuple(
+    p for p in os.environ.get("CLUB_CONTAINER_PREFIX_RE_FALLBACK", "").strip("^()").split("|")
+    if p and p != "club3090-")
+_DETECT_PORTS = tuple(p for p in os.environ.get("CLUB_ENGINE_PORTS_ANY", "").split("|") if p)
 _undetectable = []
 if f.container_name and not f.container_name.startswith(_DETECT_PREFIXES):
     _undetectable.append(
@@ -442,6 +582,13 @@ if _undetectable:
     print("[catalog]   and publish on a listed container-side port to be detected.",
           file=sys.stderr)
 
+# mem_util is the compose's --gpu-memory-utilization / --mem-fraction-static, so only a
+# vLLM- or SGLang-type engine has one; every core llama.cpp / exl3 entry carries None,
+# and export_pr.py requires it only for those two types.
+_reg_type = (getattr(_engines.get(engine), "type", "") if engine in known
+             else normalize_type(etype_in or f.engine or "") or "")
+_mem_util = 0.9 if _reg_type in ("vllm", "sglang") else None
+
 spec = {
     "model_id": mid,
     "display_name": mid,
@@ -449,7 +596,7 @@ spec = {
     "weights": {"local": {"path": _rel_path, "local_subdir": _rel_subdir,
                           "size_gb": _size_gb,
                           "format": fmt, "status": "incubating", "hf_repo": _hf_repo,
-                          "engine": engine, "kind": "main",
+                          "engine": _edir, "kind": "main",
                           "verify_glob": "*.gguf" if fmt == "gguf" else "*.safetensors"}},
     "arch": arch,
     "default_weight_variant": "local",
@@ -460,30 +607,107 @@ spec = {
         "engine": engine, "drafter": None,
         "spec_method": f.spec_method or None,
         "offload": _offload,
-        "kv_format": f.kv_dtype or "f16", "tp": int(f.tp or 1),
-        "max_ctx": max_ctx, "max_num_seqs": 1, "mem_util": 0.9,
+        "kv_format": kv or "f16", "tp": _tp,
+        "max_ctx": max_ctx, "max_num_seqs": 1, "mem_util": _mem_util,
         "compose_path": cpath, "default_port": port, "kvcalc_key": "SKIP"}},
 }
-Path(out).write_text(json.dumps(spec, indent=1), encoding="utf-8")
+
+# ── ATTACH: a slug of a curated model (extends.d/<id>.yml) ───────────────────
+variant, reuse, export_notes = "local", "", []
+if attach:
+    import yaml as _yaml
+    _core = _yaml.safe_load((_core_models / f"{mid}.yml").read_text(encoding="utf-8")) or {}
+    _core_w = _core.get("weights") or {}
+    _ext_p = Path(wroot, "scripts/lib/profiles-local/extends.d", f"{mid}.yml")
+    _ext_w = {}
+    if _ext_p.is_file():
+        _ext_w = (_yaml.safe_load(_ext_p.read_text(encoding="utf-8")) or {}).get("weights") or {}
+    if not variant_in:
+        _local = f"; local ones: {', '.join(sorted(_ext_w))}" if _ext_w else ""
+        print(f"[catalog] attaching to the curated model {mid!r} needs --weights-variant: "
+              f"one of its variants to reuse its weights ({', '.join(sorted(_core_w)) or 'none'}"
+              f"{_local}), or a new name for weights of your own (with --weights).",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if not re.match(r"^[a-z0-9][a-z0-9._-]*$", variant_in):
+        print(f"[catalog] --weights-variant {variant_in!r}: expected [a-z0-9][a-z0-9._-]*",
+              file=sys.stderr)
+        raise SystemExit(2)
+    variant = variant_in
+    _attach_w = {}
+    if variant in _core_w:
+        reuse = "curated, reused"
+    elif variant in _ext_w and not weights_in:
+        reuse = "local, reused"
+    else:
+        if not weights_in:
+            print(f"[catalog] {variant!r} is a new weights variant of {mid}: pass --weights "
+                  f"<dir or file> so the catalog knows where the weights are.", file=sys.stderr)
+            raise SystemExit(2)
+        reuse = "local, reused" if variant in _ext_w else "new"
+        _meta = {"path": _rel_path, "local_subdir": _rel_subdir, "size_gb": _size_gb,
+                 "format": fmt, "status": "incubating", "kind": "main",
+                 "verify_glob": "*.gguf" if fmt == "gguf" else "*.safetensors"}
+        if _hf_repo:
+            _meta["hf_repo"] = _hf_repo
+        _attach_w = {variant: _meta}
+        if reuse == "new":
+            _uw = f"catalog.sh update-weights --model {mid} --variant {variant}"
+            if not _hf_repo:
+                export_notes.append(f"weights.{variant} has no hf_repo: {_uw} --set hf_repo=<org/repo>")
+            export_notes.append(f"weights.{variant} has no files: list (the globs setup.sh "
+                                f"fetches): {_uw} --set files=<glob,glob>")
+    # A weights variant names its engine DIRECTORY (`vllm`, `llama-cpp`), as every
+    # curated profile does (ADDING_MODELS, case 2) — not the engine id.
+    for _m in _attach_w.values():
+        _m["engine"] = _edir
+    slug = slug_in or f"{_eprefix}/{mid}-{_topo}-{variant}"
+    cpath = (f"scripts/lib/profiles-local/composes/{mid}/{_edir}"
+             f"/compose/{_topo}/{variant}/{_cfile}")
+    if Path(wroot, cpath).exists():
+        cpath = cpath.rsplit("/", 1)[0] + f"/{slug.split('/', 1)[-1]}.yml"
+    _tp_add = [_tp] if _tp not in (_core.get("valid_tp") or []) else []
+    _etype = (getattr(_engines.get(engine), "type", "") if engine in _engines
+              else (normalize_type(etype_in or f.engine or "") or ""))
+    if _etype == "vllm":
+        export_notes.append(f"vLLM-type entries need a kvcalc_key: catalog.sh update --slug "
+                            f"{slug} --set kvcalc_key={mid}:<profile>")
+    _kw = dict(spec["registry_entry"]["kwargs"], weights_variant=variant, compose_path=cpath)
+    spec = {
+        "model_id": mid,
+        "attach": {"weights": _attach_w, "valid_tp_add": _tp_add},
+        "compose": {"path": cpath, "content": text},
+        "registry_entry": {"slug": slug, "kwargs": _kw},
+    }
+# The engine profile rides in the SPEC and promote.py writes it with the other
+# local artifacts — AFTER its plan, its --dry-run exit and its confirm. It used to
+# be written HERE, before promote ran, so `register --dry-run` (and a declined
+# confirm) left engines.d/<engine>.yml behind while promote printed "nothing written".
 if engine_yaml:
-    d = Path(wroot) / "scripts/lib/profiles-local/engines.d"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{engine}.yml").write_text(engine_yaml, encoding="utf-8")
-    print(f"[catalog] wrote a local ENGINE profile: profiles-local/engines.d/{engine}.yml "
-          f"(type={etype}, capabilities evidenced from the compose)")
+    spec["local_engine_profile"] = {"id": engine, "yaml": engine_yaml}
+    print(f"[catalog] new local ENGINE profile for {engine!r} (type={etype}, capabilities "
+          f"evidenced from the compose) — written by promote with the rest of the plan")
+Path(out).write_text(json.dumps(spec, indent=1), encoding="utf-8")
 
 def mark(v, given):  # show the user which values THEY chose vs which we guessed
+    if isinstance(given, str):
+        return given
     return "given" if given else "derived"
 
+# "(defaulted)" is a placeholder the compose does not state — said as such, because a
+# default that reads "(derived)" turns into a false record once written (#2028).
+_defaulted = [k for k, d in (("max_ctx", not f.max_ctx), ("kv_format", not kv),
+                             ("tp", _tp_src == "defaulted")) if d]
 print("[catalog] resolved from the compose — check these before it writes:")
-for label, val, given in (
-    ("slug",      slug,              bool(engine_in and model_in)),
-    ("model",     mid,               bool(model_in)),
+_rows = [
+    ("slug",      slug,              bool(slug_in or (engine_in and model_in))),
+    ("model",     mid + (" (curated: the slug attaches to it)" if attach else ""), bool(model_in)),
     ("engine",    engine,            bool(engine_in)),
-    ("workload",  workload,          bool(workload_in)),
-    ("max_ctx",   max_ctx,           False),
-    ("kv_format", f.kv_dtype or "f16", False),
-    ("tp",        f.tp or 1,         False),
+    ("workload",  workload,          "given" if workload_in
+                                     else ("derived" if f.max_ctx else "defaulted")),
+    ("max_ctx",   max_ctx,           "derived" if f.max_ctx else "defaulted"),
+    ("kv_format", kv or "f16",       "derived" if kv else "defaulted"),
+    ("tp",        _tp,               _tp_src),
     ("port",      port,              bool(port_in)),
     ("weights",   f.model_path,      False),
     # These four decide c3 catalog COLUMNS (Spec Dec · Offload · provider ·
@@ -494,22 +718,49 @@ for label, val, given in (
     ("offload",   _offload or (f"on, backend unnamed (cpu-offload-gb={f.cpu_offload_gb})"
                                if f.cpu_offload_gb else "(none found)"), False),
     ("provider",  _hf_repo or "(none — pass --hf-repo)", bool(hf_repo_in)),
-    ("size_gb",   _size_gb,          False),
-    ("family",    spec_family,       False),
-    ("vision",    bool(cfg_extra.get("vision_capable", False)), False),
-    ("arch",      f"hidden={arch['hidden_size']} layers={arch['num_hidden_layers']} "
-                  f"heads={arch['num_attn_heads']}/{arch['num_kv_heads']}", True),
-):
+    ("size_gb",   _size_gb,          _size_src),
+]
+_rows += [("compose", cpath.split("/composes/", 1)[-1], "given" if _layout else "derived")]
+if attach:
+    _rows += [("variant", f"{variant} ({reuse})", True)]
+else:
+    _rows += [
+        ("family",    spec_family,       False),
+        ("vision",    bool(cfg_extra.get("vision_capable", False)), False),
+        ("arch",      f"hidden={arch['hidden_size']} layers={arch['num_hidden_layers']} "
+                      f"heads={arch['num_attn_heads']}/{arch['num_kv_heads']}", True),
+    ]
+for label, val, given in _rows:
     print(f"[catalog]   {label:10s} {str(val):46s} ({mark(val, given)})")
+if _defaulted:
+    _sets = " ".join(f"--set {k}=<served value>" for k in _defaulted)
+    print(f"[catalog]   defaulted: {', '.join(_defaulted)} — the compose states "
+          f"{'none of these' if len(_defaulted) > 1 else 'no value'}, so the entry holds "
+          f"a placeholder. Once it serves, record what it runs with: "
+          f"catalog.sh update --slug {slug} {_sets}")
+for _n in export_notes:
+    print(f"[catalog]   before export_pr.py: {_n}")
 if f.port and str(port) != str(f.port):
     print(f"[catalog]   note: the compose serves on {f.port}; the catalog entry uses "
           f"{port} (LOCAL 202xx band). Your compose is unchanged.")
 PY
 
-    exec python3 scripts/lib/profiles/promote.py --spec-file "$SPEC" \
+    python3 scripts/lib/profiles/promote.py --spec-file "$SPEC" \
          --layer local ${RROOT:+--root "$RROOT"} ${DRY:+--dry-run} ${YES:+--yes}
+    rc=$?
+    # Would this pass the central registry? Advisory only: the local layer may run
+    # things the catalog would never ship. export_pr.py --check enforces the same
+    # rules before a PR (docs/ADDING_ENGINES.md, docs/ADDING_MODELS.md).
+    if [[ $rc -eq 0 && -z "$DRY" ]]; then
+      _slug="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["registry_entry"]["slug"])' "$SPEC" 2>/dev/null || true)"
+      if [[ -n "$_slug" ]]; then
+        echo "[catalog] registered. Would it pass the central registry? (advisory)"
+        python3 scripts/lib/profiles/catalog_rules.py --slug "$_slug" ${RROOT:+--root "$RROOT"} || true
+      fi
+    fi
+    exit "$rc"
     ;;
 
   -h|--help) usage 0 ;;
-  *) die "unknown subcommand: $SUB (expected register | unregister | rename | update)" ;;
+  *) die "unknown subcommand: $SUB (expected register | register-engine | unregister | unregister-engine | rename | update | update-weights | update-engine | list | prune)" ;;
 esac

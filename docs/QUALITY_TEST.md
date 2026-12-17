@@ -17,6 +17,24 @@ soak-test.sh      — stability (30-60min,    "does it stay healthy over time")
 
 Each layer has a different question. Quality testing is the one that catches "passed every other gate but produces wrong tool calls or violates format constraints."
 
+## The serving test scripts
+
+What each serving test answers, and how they find the model. The summary stays in AGENTS.md → "Tests".
+
+- `verify.sh` — fast smoke (~15s). Confirms the stack is responding; runs after `setup.sh`.
+- `verify-full.sh` — functional (~1-2 min). Runs on every compose change.
+- `verify-stress.sh` — boundary cases (longctx ladder + tool-prefill OOM, ~5-40 min: the ceiling ladder grows with the context size). Runs on cliff-related changes.
+- `bench.sh` — canonical TPS bench (~5-15 min). Run when you change anything that could move TPS (compose flags, Genesis env vars, vLLM pin).
+- `quality-test.sh` — behavioral quality (`--quick` a few minutes; `--full` ~20 min with reasoning off on a model that fits in VRAM, up to ~3.5 h with reasoning on: measured times in [`docs/QUALITY_TEST.md`](QUALITY_TEST.md) "Modes"). Wraps [`benchlocal-cli`](https://github.com/noonghunna/benchlocal-cli) — runs verifier-backed bench packs (ToolCall-15, InstructFollow-15, StructOutput-15, etc) against the running endpoint. Catches what operational tests miss: a compose can pass verify + stress + bench + soak and still ship with degraded tool-call accuracy or instruction-follow drift from quantization or Genesis env-flips. Run before promoting `Status: ✅ Production` (a pin bump doesn't run it: [`docs/NIGHTLY_BUMP_RUNBOOK.md`](NIGHTLY_BUMP_RUNBOOK.md)). **Run via this wrapper, not raw `benchlocal-cli`** — it auto-detects endpoint/model and, for localhost URLs, sets `BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=1` so the sandboxed HermesAgent can reach the host model (direct `benchlocal-cli` skips that → hermes silently scores ~0/20). **Live per-scenario `[N/M]` progress is on by default** (the wrapper forwards `--progress` to benchlocal-cli) so long runs don't go dark; pass `--no-progress` only for CI / log-volume contexts. **Timeout sizing:** benchlocal auto-scales per-scenario timeouts (startup decode-TPS probe × token-budget multiplier, on both arms), deliberately over-budgeting — the fix for the thinking-on spurious-timeout class (benchlocal-cli #54/#59). **Don't hand-set `--timeout-per-case` to "fix" a slow run unless you've confirmed the probe measured wrong.** **Budgets default to the published recipe** (since 2026-10-02): 4,096 completion tokens, 16,384 on thinking packs, 900 s per sandbox model call, 600 s per hermes episode — benchlocal's per-pack ~1,024 tokens cut long answers into `token_limit` rows that read as wrong answers. Each is overridable; `--pack-budgets` restores benchlocal's own. The per-case timeout is deliberately not defaulted, because benchlocal scales it with the token budget. Quality results from before that date used whatever budgets their command named, so check before diffing across it. A planned opt-in tier will size from a soak-derived per-depth TPS curve (#114). Full precedence + flags → [`docs/QUALITY_TEST.md`](QUALITY_TEST.md) "Per-scenario timeouts".
+- `soak-test.sh` — stability (30-60 min). Run before shipping config / Genesis / memory-policy changes — catches Cliff 2b.
+- `rebench-full.sh` — **the canonical full-eval orchestrator: use this instead of hand-sequencing the scripts above.** verify-full preflight (fail-fast) + the measured steps in the `docs/QUALITY_TEST.md` pipeline order (bench, agentic curve, concurrency, stress, soak, and the 8-pack when asked for), with the recurring manual-run mistakes guarded (wrong cwd, missing `--save-json`, forgotten `MODEL=` override, missing hermes localhost env, wrong port) and `--resume` idempotency so an interrupt doesn't redo the matrix.
+
+**Long-running tests: redirect full output to a log file — NEVER pipe through `tail`/`head`/`grep`.** A pipe buffers until the process exits, so a `--full` quality run piped to `tail -12` is a ~2 h black box: no live `[N/M]` progress, no partial scores, and an interrupt leaves nothing readable (benchlocal also writes its results JSON only at completion — noonghunna/benchlocal-cli#82 tracks scenario-level resume). Do `bash scripts/quality-test.sh --full ... > /path/run.log 2>&1` (or `| tee`) and summarize from the file; `tail -f` the file for live progress. Learned 2026-07-11 on a template A/B.
+
+**Model resolution (all serving tests): they auto-detect — don't hand-pass `MODEL=` out of superstition.** Every serving script resolves the served-model id from the endpoint when `MODEL` is unset: `verify.sh`, `verify-full.sh`, `verify-stress.sh`, `bench.sh` (via `preflight_autodetect_model`), plus `quality-test.sh`, `rebench-full.sh`, `bench-agentic.sh` and `switch.sh`'s ready probe — all through `club_served_model_id` (`scripts/lib/served-model.sh`). It asks **`GET /v1/model` first and trusts only a genuine model card**, because TabbyAPI (exllamav3) answers `/v1/models` with *every folder in its model directory* — a report resolved a folder called `modules` ([#1360](https://github.com/noonghunna/club-3090/issues/1360)); vLLM / llama.cpp / SGLang 404 there and get `data[0].id` exactly as before. `soak-test.sh`, `concurrency-probe.sh`, `spec-sweep.sh` and `compaction-probe.sh` resolve it the same way since 2026-11-03 (they used to read `data[0].id` inline). The endpoint itself is found the same way for every engine, including TabbyAPI's internal port 5000 (`club_engine_port_lines` in `scripts/lib/club-containers.sh`; 5000 and 8080 count only with evidence of an engine — ours by name, or an engine image — since unrelated apps use them too: SearXNG on 8088→8080 used to be picked as the inference container, [#1584](https://github.com/noonghunna/club-3090/issues/1584)). With `URL=` set, the container is the one that publishes that URL here (`club_container_for_url` — soak-test.sh, concurrency-probe.sh, report.sh and spec-sweep.sh ask it too, #1590), and none means `CONTAINER=none` (host-only); with `CONTAINER=` set, the URL is that container's own port. c3's `detect.py` keeps its own picker, but it takes no `URL=` and admits only registry-claimed or engine-named containers, so neither the 8080 nor the remote-URL trap applies to it. `bench.sh` announces it: `[autodetect] served model='…'`. An explicit `MODEL=` **always wins and is never clobbered**. The `qwen3.6-27b` literal in some of them is a last-resort fallback, and since [#1330](https://github.com/noonghunna/club-3090/issues/1330) it is **refused exactly where it would mislead**: when the endpoint is unreachable, or when we autodetected the container ourselves and it reports no model, those four scripts stop with *"could not resolve which model to request, and guessing would be worse"* rather than 404-ing every request against a name the server never heard of. That fallback used to fire on a server that was merely still **loading**, and the result — `rc=8`, 8/8 red — read exactly like the config under test being broken. A user-supplied URL that reports no model still keeps the literal, because llama.cpp ignores the request's model field entirely. `PREFLIGHT_MODEL_WAIT_S` (default 10) bounds a short readiness wait, since mid-boot is the common case. ([Why this was rewritten](INCIDENTS.md#2026-08-04--a-stale-model-claim-in-agentsmd-gave-a-wrong-support-answer-873).)
+
+The pipeline is layered: each script has a different question it answers ("does it serve / work / survive / fast / behave correctly / stay healthy"). Skipping any layer can mask regressions.
+
 ## What the packs measure
 
 Five **deterministic** packs (verifier-backed, no LLM-as-judge — these run without Docker):
@@ -52,10 +70,21 @@ The **reasoning suite** is also separate from `--full`; run it with `--reasoning
 
 | Mode | Packs | Budget | When to run |
 |---|---|---|---|
-| `--quick` | ToolCall + InstructFollow (2) | ~10-15 min | Per-commit gate; pre-push smoke. The two packs that catch the highest-value regressions for IDE-agent users. No Docker. |
-| `--medium` (default) | + StructOutput + DataExtract + ReasonMath (5) | ~25-30 min | Pre-release; pin bumps; new compose authoring. Generates the `Quality:` line for the compose schema. No Docker. |
-| `--full` | + BugFind + HermesAgent + CLI (8) | ~45-60 min | Cross-rig comparison; quality A/B vs another quant. **The 3 added packs are Docker-sandboxed — needs Docker.** |
+| `--quick` | ToolCall + InstructFollow (2) | ~1-5 min | Per-commit gate; pre-push smoke. The two packs that catch the highest-value regressions for IDE-agent users. No Docker. |
+| `--medium` (default) | + StructOutput + DataExtract + ReasonMath (5) | ~4-40 min | Pre-release; new compose authoring. Generates the `Quality:` line for the compose schema. No Docker. |
+| `--full` | + BugFind + HermesAgent + CLI (8) | ~20 min to 3.5 h | Cross-rig comparison; quality A/B vs another quant. **The 3 added packs are Docker-sandboxed — needs Docker.** |
 | `--reasoning` | HumanEval+ + LiveCodeBench v6 + GSM-Symbolic + GPQA-Diamond metadata (4) | ~30-90+ min | Dedicated reasoning/code suite. Thinking defaults on for all 4 packs; HumanEval+ and LCB need Docker. |
+
+How long a mode takes depends mostly on two things: whether the model reasons, and whether it fits in VRAM. Wall times on the reference rig (2× RTX 3090), with the budgets in force since 2026-10-02:
+
+| Model and engine | Reasoning | `--full` | its first 2 packs (`--quick`) | its first 5 packs (`--medium`) |
+|---|---|---|---|---|
+| Qwen3.8-27B, vLLM (fits in VRAM) | off | 17–19 min (4 runs) | 0.4 min | 3.5 min |
+| Qwen3.8-Flash-Next Swift-1.5, bucko-vllm | on, xhigh | 101–108 min (2 runs) | 3 min | 13 min |
+| DeepSeek-V4.1-Flash UD-IQ3_S, Project Maya (CPU offload) | off | 81 min | 2 min | 10 min |
+| DeepSeek-V4.1-Flash UD-IQ3_S, Project Maya (CPU offload) | on | 213 min | 5 min | 35 min |
+
+The `--quick` and `--medium` columns are those packs' times inside the `--full` run. A run of its own adds the startup probe. With no thinking flag, each pack uses its own default: InstructFollow, ReasonMath, BugFind and HermesAgent reason, and the other four don't. Most of a `--full` run goes to hermesagent-20 and cli-40: 12 of the 17 minutes on Qwen3.8-27B, and 84 of the 101 on Swift-1.5.
 
 `--full` runs the sandbox packs by default. `--no-sandboxed` drops `--full` back to the 5-pack deterministic scope (no Docker); `--sandboxed-only` runs just the 3 sandbox packs. `--reasoning` is independent of `--full`; use it for the four reasoning packs, with GPQA skipped until gated data is available.
 
@@ -68,8 +97,17 @@ The **reasoning suite** is also separate from `--full`; run it with `--reasoning
 
 ## Install (one-time)
 
+benchlocal-cli needs **Python 3.11 or newer** (benchlocal-cli #200: its StructOutput SO-04 scorer parses TOML with the standard library's `tomllib`, so an older Python would score that scenario differently).
+
 ```bash
 pip install git+https://github.com/noonghunna/benchlocal-cli.git
+```
+
+If your system `python3` is older (Ubuntu 22.04 ships 3.10), `pip` refuses with `requires a different Python`. Install it with uv instead, which brings its own interpreter and puts `benchlocal-cli` on your `PATH` (`~/.local/bin`):
+
+```bash
+uv tool install --python 3.12 git+https://github.com/noonghunna/benchlocal-cli.git
+uv tool upgrade benchlocal-cli      # later, to update
 ```
 
 Or for development from a local clone of benchlocal-cli:
@@ -141,18 +179,21 @@ silently a second thinking leg — both arms score alike and the A/B reads as a 
 flags it: per-pack `thinking_validity` in the saved JSON, or `--strict-thinking` for a CI exit code.
 
 ```bash
-# ---- leg A: instruct (the shipped default — no env vars) ----
+# ---- leg A: thinking (the shipped default since 2026-09-01) ----
 bash scripts/switch.sh --force vllm/qwen38-27b-dual-fast
-bash scripts/quality-test.sh --full --no-thinking --sampling-from-server \
-  --max-tokens 4096 --thinking-max-tokens 16384 --timeout-per-case 600
+REASONING_EFFORT=low bash scripts/quality-test.sh --full --enable-thinking
 
-# ---- leg B: thinking (one var — the compose derives the card's thinking
-#      sampler from it) ----
-ENABLE_THINKING=true bash scripts/switch.sh --force vllm/qwen38-27b-dual-fast
-REASONING_EFFORT=low BENCHLOCAL_MODEL_TURN_TIMEOUT=900 \
-bash scripts/quality-test.sh --full --enable-thinking --sampling-from-server \
-  --max-tokens 4096 --thinking-max-tokens 16384 --timeout-per-case 600
+# ---- leg B: instruct (one var — the compose derives the card's instruct
+#      sampler from it, except presence_penalty; see docs/RUN_EVALS.md) ----
+ENABLE_THINKING=false bash scripts/switch.sh --force vllm/qwen38-27b-dual-fast
+bash scripts/quality-test.sh --full --no-thinking
 ```
+
+The completion budgets and sandbox clocks are the wrapper's defaults (4,096 / 16,384 tokens, 900 s
+per sandbox model call, 600 s per hermes episode): see *Budgets: set for you* in
+[`RUN_EVALS.md`](RUN_EVALS.md). `--pack-budgets` runs benchlocal's own per-pack budgets instead.
+On SGLang the instruct leg needs its sampler sent per request: [`RUN_EVALS.md`](RUN_EVALS.md) has the
+command.
 
 **`ENABLE_THINKING` now flips BOTH the chat template and the sampler on models with per-mode card
 rows (qwen3.8-27b)**: the compose entrypoint picks the matching model-card row (`:=` defaults, so an
@@ -165,12 +206,9 @@ the three sampler vars by hand remains the only way to change them.
 
 | Flag | Why |
 |---|---|
-| `--sampling-from-server` | Uses the compose's card-correct sampler instead of the pack's `temperature=0`. Without it you measure **greedy decoding, not the shipped config**. |
-| `--max-tokens 4096` | The ~1024 default silently truncates long answers into `token_limit` failures that look like wrong answers. |
-| `--thinking-max-tokens 16384` | The thinking arm needs the headroom. |
-| `--timeout-per-case 600` | 16,384 tokens takes real wall-clock. Too tight a cap produces `timeout` rows that read as content misses. |
-| `REASONING_EFFORT=` | Env only — forwarded as the per-request OpenAI `reasoning_effort`. The qwen3.8 composes default to `low` server-side since #1029; pin it anyway so the run records what it measured. ⚠️ Effort is **not** comparable across runs. ⚠️ Qwen3.8's own rungs are `xhigh`/`medium`/`low` — there is no `high`. On the **vLLM** slugs the vendored template (`qwen38-reasoning-effort-template`) maps `high` → `medium`, so it is accepted and records as medium — the un-nudged baseline, NOT xhigh; anything else still raises. Elsewhere `high` **raises**. |
-| `--repeat 3` | Add it for anything you'll quote. With `--sampling-from-server` both legs are sampled, so single draws aren't quotable. |
+| *(no sampling flag)* | The server's sampler is the default since 2026-10-09 (#1579): the compose's card-correct sampler, not the packs' fixed one (greedy on the instruct leg, benchlocal's generic temperature 1.0 / top_p 0.95 / top_k 20 thinking sampler on the thinking leg). `--pack-sampling` opts into the latter, the reproducible baseline; the `Quality:` line says which ran (`sampling=server` vs `sampling=pack:…`, see [Sampling & temperature](#sampling--temperature)). |
+| `REASONING_EFFORT=` | Env only — forwarded as the per-request OpenAI `reasoning_effort`, on every leg but `--no-thinking` (from 2026-11-09): given an effort, benchlocal's off switch is `reasoning_effort: "none"` with no `enable_thinking: false`, which QEngine's template rendered as `medium`, thinking on, before 1.3.5.5 ([#1966](https://github.com/noonghunna/club-3090/issues/1966)), so the wrapper leaves the off switch to benchlocal's template detection. The qwen3.8 composes default to `low` server-side since #1029; pin it anyway so the run records what it measured. ⚠️ Effort is **not** comparable across runs. ⚠️ Qwen3.8's own rungs are `xhigh`/`medium`/`low` — there is no `high`. On the vLLM and SGLang slugs the vendored template (`qwen38-reasoning-effort-template`) maps `high` → `xhigh`; anything else still raises. Elsewhere `high` **raises**. ⚠️ On SGLang before 2026-09-27 the per-request effort was **ignored** — the server default (the compose's `REASONING_EFFORT`, `low` unless set at launch) rendered instead ([sglang#38104](https://github.com/sgl-project/sglang/issues/38104)); an SGLang run that set `REASONING_EFFORT` only for the runner measured the boot default. |
+| `--repeat 3` | Add it for anything you'll quote. Under the server's sampler (the default) both legs are sampled, so single draws aren't quotable. |
 
 ⚠️⚠️ **Read the failure modes before reading the score.** `timeout` and `token_limit` are **harness
 artifacts**; only `verifier_fail` / `wrong_answer` are the model. A score that looks catastrophic is
@@ -200,6 +238,32 @@ progress and nothing readable if you interrupt it. Do
 
 ---
 
+## Running a full eval — two non-overlapping passes
+
+**Behavioral quality** (the 8-pack) and **operational health** (verify / stress / soak / bench / agentic) split cleanly. Run one of each — together they cover everything with nothing run twice:
+
+**One-time setup (quality):** the suite wraps `benchlocal-cli`; three of the eight packs (bugfind-15, cli-40, hermesagent-20) run inside Docker sandboxes that build once:
+
+```bash
+pip install git+https://github.com/noonghunna/benchlocal-cli.git   # Python 3.11+; older system python3 → uv tool install --python 3.12 git+…
+git clone https://github.com/noonghunna/benchlocal-cli
+bash benchlocal-cli/tools/build-sandboxes.sh   # ~30 GB free; `docker system prune` if tight
+```
+
+(Without the images the 5 deterministic packs still run; the 3 sandboxed ones skip with a warning.)
+
+1. **Behavioral quality — the 8-pack, both reasoning modes:**
+   ```bash
+   bash scripts/quality-test.sh --full --no-thinking       # reasoning OFF
+   bash scripts/quality-test.sh --full --enable-thinking   # reasoning ON
+   ```
+   ⚠️ **Match the reasoning mode to the leg — in both directions.** Reasoning-ON leg: boot the compose with reasoning parsing on (`REASONING=on` for llama.cpp composes, `--reasoning-parser` for vLLM) so `<think>` lands in `reasoning_content`, not the graded answer. Reasoning-OFF leg: boot with reasoning parsing off — leaving `REASONING=on` up makes the server force reasoning on every request, so the "no-thinking" leg silently becomes a second thinking leg (both arms score alike and the A/B reads as a clean, legitimate null). benchlocal-cli flags both failure modes automatically: per-pack `thinking_validity` in the saved JSON, and `--strict-thinking` for a CI exit code (a first-class wrapper flag — `quality-test.sh --full --no-thinking --strict-thinking`; any other benchlocal-cli flag the wrapper doesn't name goes after `--`, e.g. `-- --retry-runaways`).
+2. **Operational health:** `bash scripts/report.sh --full` (~43 min; redacted, paste-ready bundle — verify + stress + soak + bench + agentic).
+
+**Don't pair `rebench-full.sh` with `report.sh --full`** — rebench re-runs the same operational gates (verify/bench/agentic/concurrency/stress/soak), so it *replaces* `report.sh --full` rather than complementing it. Pick by goal: `rebench-full --with-8pack-thinking=both` when you want one synthesized `REPORT.md` (quant A/B, BENCHMARKS row); the two-pass split above when you want the paste-ready cross-rig bundle. Since #805, rebench runs the **agentic curve and the concurrency rungs itself** (steps 1b/1c), so there is nothing left to top up with `report.sh --agentic` — it would just re-measure. The user-facing version is [`docs/RUN_EVALS.md`](RUN_EVALS.md) (per-engine thinking switches, the SGLang instruct-leg trap, why each flag); announcements link it via [`docs/ANNOUNCEMENT_TEMPLATE.md`](ANNOUNCEMENT_TEMPLATE.md) §7 "Run the evals". Keep the three in step when the recipe changes.
+
+---
+
 ## Other invocations
 
 ```bash
@@ -209,7 +273,7 @@ bash scripts/quality-test.sh
 # faster mode (per-commit gate)
 bash scripts/quality-test.sh --quick
 
-# full mode (pin bumps, cross-rig comparison)
+# full mode (cross-rig comparison)
 bash scripts/quality-test.sh --full
 
 # dedicated reasoning suite (thinking-on pack defaults; code packs need Docker)
@@ -298,10 +362,10 @@ URL=https://your-endpoint/v1 API_KEY="$YOUR_KEY" MODEL=your-model-id \
 
 ### Worked example — Qwen3.8-Max-Preview (DashScope)
 
-Our first cloud reference ([Discussion #753](https://github.com/noonghunna/club-3090/discussions/753)): `qwen3.8-max-preview` via a LiteLLM proxy that normalizes auth + thinking controls into two routes — `qwen3.8-max` (thinking-on) and `qwen3.8-max-nothink` (`thinking_budget=1`). Result: **125/150 think-off · 134/150 think-on** (n=1) — see the [cloud references table](../BENCHMARKS.md#cloud-references).
+Our first cloud reference ([Discussion #753](https://github.com/noonghunna/club-3090/discussions/753)): `qwen3.8-max-preview` via a LiteLLM proxy that normalizes auth + thinking controls into two routes — `qwen3.8-max` (thinking-on) and `qwen3.8-max-nothink` (`thinking_budget=1`). Result: **125/150 think-off · 134/150 think-on** (n=1) — see the [cloud references table](../BENCHMARKS.md#cloud-references). Those two routes were the measuring rig's own: a cloud route belongs in your own routes file, `~/.config/club-3090/litellm/config.local.yaml` (see `services/litellm/config.local.yaml.example`), with its key saved by `bash scripts/settings.sh set` — never in the tracked catalog.
 
 ```bash
-# via the proxy routes (services/litellm/config.yaml)
+# via this rig's own routes (~/.config/club-3090/litellm/config.local.yaml)
 URL=http://localhost:4000 API_KEY="$LITELLM_KEY" MODEL=qwen3.8-max \
   bash scripts/quality-test.sh --full --enable-thinking --save-json qwen38max-on.json
 URL=http://localhost:4000 API_KEY="$LITELLM_KEY" MODEL=qwen3.8-max-nothink \
@@ -366,7 +430,7 @@ The principle that makes this work: **same-family checkpoints tie on the determi
 
 **Two rules to not over-apply it:**
 - **The floor is model-line-specific and a *one-way* trigger.** A retrain that lifts the *mid-tier* churny scenarios (the ones that pass 1-in-4) can leave the floor flat — so a flat floor is ambiguous, not a "skip." Floor-moved is a strong yes; floor-flat means fall back to `--medium` or the full run, don't conclude "no gain."
-- **OFF is the clean discriminator; ON is churny.** Gate on the greedy OFF leg (deterministic, reproducible). ON legs sample at temp 1.0 — a single ON probe is a draw; use `--repeat 3` if an ON number is load-bearing.
+- **OFF is the clean discriminator; ON is churny.** Gate on the greedy OFF leg — `--pack-sampling`, deterministic and reproducible. ON legs, and every leg under the default server sampler, are sampled — a single probe is a draw; use `--repeat 3` if the number is load-bearing.
 
 **Free pre-screen where you have it: KLD.** If the checkpoints ship KL-divergence self-reports (many quant exports do), they predict the quant ranking at *zero* GPU cost — 2026-07-12 the reports (fp8 0.013 < NVFP4A16 0.042 < NVFP4-W4A4) called the cli-40 order exactly. Sort by KLD, then cli-40-probe only the top candidate.
 
@@ -374,7 +438,7 @@ The principle that makes this work: **same-family checkpoints tie on the determi
 
 ## pass@1 vs pass@N — the churn-harvest ceiling (and why we don't report it)
 
-Every `/150` total in this repo is **pass@1 at pack-contract sampling**: think-OFF legs are greedy (deterministic), think-ON legs are a *single draw* at temp 1.0 / top-p 0.95 / top-k 20. That contract is what makes totals comparable across rigs, engines, and dates.
+Every `/150` total in this repo is **pass@1** — one draw per scenario — under the sampler its `sampling=` stamp states. Until 2026-10-09 the default was the pack sampler (think-OFF greedy and deterministic, think-ON a *single draw* at temp 1.0 / top-p 0.95 / top-k 20); since then it is the server's sampler ([#1579](https://github.com/noonghunna/club-3090/issues/1579)), under which both legs are draws. A shared sampler is what makes totals comparable across rigs, engines and dates, so compare only across matching stamps.
 
 **The observation** (from the #665 cross-rig work, 2026-07-12): at temp 1.0, many "failing" scenarios aren't failures — they're **churners** with a per-draw pass probability. Measured examples on Tess-4-27B: scenarios that read as hard-0 on any single run pass 1-in-7 to ~2-in-5 across repeated draws (`tess4-model-floor.txt` Tier 2 documents six of them with evidence). Take the union of passes across enough draws and the effective ceiling rises sharply: a 7-draw window on a single 4090 reached ~139/150-equivalent coverage, and across every stack we've measured only **10 scenarios sit at p≈0** (Tier 1). The gap between a model's pass@1 total (~116–118) and its churn-harvest ceiling (~139) is ~20 points of *probability*, not capability.
 
@@ -402,9 +466,9 @@ pass@N and pass@1 are different metrics, and mixing them inflates a model's numb
 
 - Selection results are labeled `PARTIAL SELECTION` and refuse history/`rescore` ingestion without `--allow-partial`.
 - `--repeat N` aggregates at ≥50% per scenario — a *majority* vote, not a best-of harvest.
-- Canonical sampling is pinned per pack; overrides mark the run non-canonical.
+- The sampler is recorded per run (`sampling=` stamp; `sampling_source` / `sampling_overrides` in the JSON), so totals under different samplers are never pooled unnoticed.
 
-**Reporting rules:** BENCHMARKS `/150` columns are pass@1-at-contract, always. If you publish a harvested number, label it `pass@k` with k and the verifier stated (e.g. "pass@7, pack verifiers as oracle") — and never in the same column as pass@1 totals. Scenario-level claims ("X now passes") follow the same discipline: a churner observed once is `1/N draws`, not "passes".
+**Reporting rules:** BENCHMARKS `/150` columns are pass@1 under the stated sampler, always (`sampling=server` since 2026-10-09; the pack sampler before). If you publish a harvested number, label it `pass@k` with k and the verifier stated (e.g. "pass@7, pack verifiers as oracle") — and never in the same column as pass@1 totals. Scenario-level claims ("X now passes") follow the same discipline: a churner observed once is `1/N draws`, not "passes".
 
 *Credit: the ceiling observation and the "probability lifted vs capability trained in" framing come from @seanyourhighness's 7-draw b9967 window in #665.*
 
@@ -471,7 +535,7 @@ caused it, and refuses to leave the bare TOTAL standing:
 `quality-test.sh` forwards to `benchlocal-cli`, which sizes each scenario's timeout automatically — you rarely need to set one. Precedence (highest wins):
 
 1. **Manual** — `--timeout-per-case N` (or `TIMEOUT_PER_CASE=N`): used verbatim.
-2. **Auto-scaling (default)** — the budget scales by the endpoint's measured decode speed and, for thinking-on runs, by the thinking-token budget. A one-shot startup probe measures the rig's decode TPS (and fails fast if the endpoint is unreachable, rather than hanging). The scaling deliberately **over-budgets** — a timeout is a safety ceiling, not a target — which is what keeps thinking-on packs from spuriously timing out. Exact formula + tuning flags (`--measured-tps` / `--reference-tps` / `--retry-on-timeout` — reach them through the [`--` pass-through](#pass-through---and-promoted-flags)): [benchlocal-cli README → Per-case timeouts](https://github.com/noonghunna/benchlocal-cli#per-case-timeouts).
+2. **Auto-scaling (default)** — the budget scales by the endpoint's measured decode speed and by the completion-token budget on both arms (`--max-tokens`, 4,096 by default; `--thinking-max-tokens`, 16,384, on thinking packs). This is why the wrapper defaults the token budgets but not `--timeout-per-case`: a fixed per-case value switches the scaling off. A one-shot startup probe measures the rig's decode TPS (and fails fast if the endpoint is unreachable, rather than hanging). The scaling deliberately **over-budgets** — a timeout is a safety ceiling, not a target — which is what keeps thinking-on packs from spuriously timing out. Exact formula + tuning flags (`--measured-tps` / `--reference-tps` / `--retry-on-timeout` — reach them through the [`--` pass-through](#pass-through---and-promoted-flags)): [benchlocal-cli README → Per-case timeouts](https://github.com/noonghunna/benchlocal-cli#per-case-timeouts).
 3. **Static default** — the pack's built-in `default_max_seconds`.
 
 **Don't hand-set `--timeout-per-case` to "fix" a slow run** unless you've confirmed the auto-probe measured wrong — the over-budget is intentional.
@@ -480,26 +544,34 @@ caused it, and refuses to leave the bare TOTAL standing:
 
 ## Sampling & temperature
 
-By default the packs sample at **temperature 0** (greedy) — deterministic and reproducible, so scores are comparable across rigs and across runs. This is the **canonical** baseline, and it's what regression tracking and cross-config ranking should use.
+**The default is the server's sampler** (since 2026-10-09, [#1579](https://github.com/noonghunna/club-3090/issues/1579)). A quality number measures the model *as it is served*: requests carry no sampling params, so the server applies the compose's model-card sampler (vLLM `--override-generation-config`, SGLang's generation config, llama.cpp `--temp` / `--top-p` / …), and the values are recorded with the results. The composes ship those model-recommended defaults (Qwen3.6 `0.6`, Qwopus3.6 `0.8`, Gemma `1.0`; set via `TEMP` / `TEMPERATURE` / `TOP_P` / `TOP_K` / `MIN_P` / `REPEAT_PENALTY`), so "serve at the recommended sampler" and "evaluate at it" stay in sync from one source. ⚠️ vLLM and SGLang cannot apply a compose's `presence_penalty` server-side (both chat endpoints hard-default it to 0) — [`RUN_EVALS.md`](RUN_EVALS.md) has the per-request workaround.
 
-Two opt-in modes evaluate a model at a non-zero / model-recommended temperature instead. Both **tag the run non-canonical** (markdown header + saved JSON) and refuse to gate CI:
+**The reproducible baseline is `--pack-sampling`** (`SAMPLING_FROM_SERVER=0`; `rebench-full.sh` takes the env var) — each pack's own fixed sampler, the same for every model:
 
-| Mode | What it does | When to use |
-|---|---|---|
-| `--sampling-from-server` | Omits all sampling params from requests, so the server applies its **compose-configured** defaults; reads them back from `/props` (llama.cpp) and records them. The compose is the single source of truth. | "Evaluate the model exactly as it's served." |
-| `benchlocal-cli … --temperature N` (+ `--top-p` / `--top-k` / `--min-p` / `--repeat-penalty`) | Eval at sampling values you specify. Mutually exclusive with `--sampling-from-server`. | When you know the model's recommended temp and want it explicit and recorded. |
+- **thinking OFF:** every pack's `sampling_defaults` is **temperature 0 / top_p 1** (greedy) — deterministic, so two runs of the same artifact give the same answers.
+- **thinking ON:** benchlocal's thinking sampler, **temperature 1.0 / top_p 0.95 / top_k 20 / min_p 0** (benchlocal-cli `DEFAULT_THINKING_SAMPLER`), unless a pack pins its own — `hermesagent-20` stays at temperature 0.
 
-The composes ship **model-recommended sampling defaults** (Qwen3.6 `0.6`, Qwopus3.6 `0.8`, Gemma `1.0`), set via the `TEMP` / `TEMPERATURE` / `TOP_P` / `TOP_K` / `MIN_P` / `REPEAT_PENALTY` env (see [`.env.example`](../.env.example)). `--sampling-from-server` inherits whatever the running compose declares — so "serve at the recommended temp" and "eval at the recommended temp" stay in sync from one source.
+Use it where reproducibility is the point: regression gates (`quality-baseline.sh` uses it, and benchlocal refuses `--exit-on-regression` under server sampling, since sampled runs are not deterministic) and apples-to-apples ranking of different models under one sampler. It is nobody's model card, though — for Qwen3.8, whose cards prescribe a non-greedy instruct sampler, its thinking-OFF leg is off-card.
+
+| You pass | Sampler (`Quality:` stamp) |
+|---|---|
+| nothing | the server's (`sampling=server`) |
+| `--pack-sampling` / `SAMPLING_FROM_SERVER=0` | the packs' fixed one (`sampling=pack:greedy` / `pack:thinking` / `pack`) |
+| `-- --temperature N` (+ `--top-p` / `--top-k` / `--min-p` / `--repeat-penalty`) | your values (`sampling=explicit …`) — server sampling is switched off for you, since benchlocal refuses explicit values alongside it |
+| `--resume` | the resumed run's (benchlocal restores it; an explicit sampling flag with `--resume` is refused) |
+| `-- --retry-failed` | its baseline run's |
+| `-- --exit-on-regression` | the packs' fixed one — a regression gate needs reproducible runs, and benchlocal refuses it on server sampling |
 
 ```bash
-# canonical (default): temp 0, reproducible — use for ranking + regression tracking
+# the default: the served sampler
 bash scripts/quality-test.sh --full
+bash scripts/rebench-full.sh --with-8pack-thinking=both
 
-# evaluate at the model's served / recommended temperature (inherits the compose default)
-bash scripts/quality-test.sh --full --sampling-from-server
-SAMPLING_FROM_SERVER=1 bash scripts/rebench-full.sh --with-8pack-thinking=both
+# the reproducible baseline
+bash scripts/quality-test.sh --full --pack-sampling
+SAMPLING_FROM_SERVER=0 bash scripts/rebench-full.sh --with-8pack-thinking=both
 
-# or an explicit temperature, via benchlocal-cli directly.
+# or an explicit sampler, via benchlocal-cli directly.
 # NB: invoking benchlocal-cli directly BYPASSES the wrapper's localhost guard. With a
 # localhost endpoint + a sandboxed *agentic* pack (HermesAgent-20 runs the agent INSIDE
 # the sandbox), you must set BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=1 yourself — otherwise the
@@ -507,7 +579,30 @@ SAMPLING_FROM_SERVER=1 bash scripts/rebench-full.sh --with-8pack-thinking=both
 # quality-test.sh sets this automatically for localhost URLs (see Limitations).
 BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=1 \
   benchlocal-cli run --full --endpoint http://localhost:8020 --model <name> --temperature 0.8
+# …or keep the wrapper (and its guard) and pass the flags through:
+bash scripts/quality-test.sh --full -- --temperature 0.8 --top-p 0.95
 ```
+
+⚠️ **Before 2026-10-09 the default was the pack sampler**, so a plain `quality-test.sh` / `rebench-full.sh` run from before then is `sampling=pack:…` and one from after is `sampling=server`. Compare totals only across matching stamps.
+
+### Which sampler a `Quality:` line was measured with ([#1579](https://github.com/noonghunna/club-3090/issues/1579))
+
+Every `Quality:` line carries a `sampling=` stamp. Before #1579 only `sampling=server` was stamped, so a run with explicit `--temperature`/`--top-p` overrides printed the same line as a canonical one. The stamp follows the precedence benchlocal applies to each request:
+
+| Stamp | Meaning |
+|---|---|
+| `sampling=server` | The default (or `--sampling-from-server`): no sampler sent; the server's defaults apply. The values are on the Results Card when they could be read (llama.cpp `/props`, or the vLLM / SGLang boot log of the container serving `URL`). |
+| `sampling=explicit temperature=0.7/top_p=0.8/…` | `--temperature` / `--top-p` / `--top-k` / `--min-p` / `--repeat-penalty` overrides. They win on both thinking legs. |
+| `sampling=pack+extra-body …` | The pack contract plus sampler keys from `--extra-body`. On a thinking leg, the thinking sampler still overrides temperature / top_p / top_k / min_p. |
+| `sampling=pack+thinking-sampler …` | The pack contract with `--thinking-sampler` replacing the thinking sampler. |
+| `sampling=pack:greedy` | `--pack-sampling`, thinking OFF (greedy). |
+| `sampling=pack:thinking` | `--pack-sampling`, thinking ON (the thinking sampler above; `hermesagent-20` greedy). |
+| `sampling=pack` | `--pack-sampling`, pack-default thinking (mixed legs). |
+| *(no stamp)* | A results JSON from before 2026-05-24, when benchlocal didn't record its sampler yet. |
+
+- `max_tokens` is a length budget, not a sampler. The wrapper's default 4,096 rides in `sampling_overrides` on every run, and it never turns a run into `explicit`.
+- **Both "both legs" entry points use the server's sampler** — `quality-test.sh --both-modes` and `rebench-full.sh --with-8pack-thinking=both` — since 2026-10-09 (until then rebench ran the pack sampler unless `SAMPLING_FROM_SERVER=1`). `--pack-sampling` / `SAMPLING_FROM_SERVER=0` move either to the reproducible baseline. ⚠️ Both run their two legs against **one boot**, so each leg gets the sampler the compose booted with. Where that follows the thinking switch (Qwen3.8: `ENABLE_THINKING` picks the card's row at boot), run each leg on its own boot, as [the two-leg run](#-the-canonical-two-leg-run) does; rebench warns when `=both` meets server sampling.
+- **`URL=` another machine.** The server's sampling defaults and the rig are read only from a container that publishes `URL` on this host through an engine port. When none does, `CONTAINER=none` (host-only), with a notice — since [#1584](https://github.com/noonghunna/club-3090/issues/1584) for every script that uses the shared endpoint autodetect (verify, bench, health, rebench-full, quality-test, power-cap-sweep) and for soak-test.sh; for this wrapper since #1579. Before that, a remote run could carry the local container's defaults and `tp` as its own. Set `CONTAINER=<name>` when the URL is served by a container the check can't see (e.g. through a proxy): an explicit `CONTAINER=` is trusted.
 
 ### Reasoning-on evals
 
@@ -523,7 +618,7 @@ bash scripts/quality-test.sh --full --enable-thinking --thinking-max-tokens 1638
 # full rebench incl. the 8-pack in both reasoning modes (off + on — the promotion gate).
 # The 8-pack thinking is driven by --with-8pack-thinking (=off forces --no-thinking,
 # =on forces --enable-thinking), NOT ENABLE_THINKING (which now only affects bench.sh). #338
-THINKING_MAX_TOKENS=16384 SAMPLING_FROM_SERVER=1 bash scripts/rebench-full.sh --with-8pack-thinking=both
+THINKING_MAX_TOKENS=16384 bash scripts/rebench-full.sh --with-8pack-thinking=both
 
 # TPS bench only
 ENABLE_THINKING=1 bash scripts/bench.sh
@@ -543,8 +638,13 @@ all of them.
 | engine | server prerequisite (boot) | what the wrapper sends | how it verifies |
 |---|---|---|---|
 | llama.cpp | `--reasoning-budget N` — the shipped composes read `REASONING_BUDGET=N` | nothing (server-wide) | `docker inspect` of the serving container, resolving the flag's **value** through the container env. The composes always emit `--reasoning-budget "${REASONING_BUDGET:--1}"`, so a *present* flag with the env unset boots **unbounded (-1)** — presence proves nothing, the value must be exactly N. |
-| vLLM v0.29.0 | `--reasoning-parser <name>` | `thinking_token_budget: N` (via benchlocal's `--extra-body`) | the container command carries a parser — without one vLLM rejects the field per request, so every scenario would 400 |
-| SGLang v0.5.20 | `--enable-custom-logit-processor` | `custom_logit_processor` (the model-specific `ThinkingBudgetLogitProcessor` subclass, chosen from the server's reasoning parser: qwen3 / qwen3-thinking / glm45 / deepseek-r1) + `custom_params.thinking_budget` | `/server_info` readback first, container command second |
+| vLLM v0.31.0 | `--reasoning-parser <name>` | `thinking_token_budget: N` (via benchlocal's `--extra-body`) | the container command carries a parser — or, for an image that starts vLLM through its own launcher (bucko's `qwen38-serve`), vLLM's boot log reports one in `non-default args`. Without one vLLM rejects the field per request (`VLLMValidationError`), so every scenario would 400 |
+| SGLang v0.5.22 | `--enable-strict-thinking` + `--reasoning-parser <name>` | `custom_params: {"thinking_budget": N}` — nothing else | `/server_info` (the resolved server args) first, container command second. **Without strict thinking SGLang ignores the field silently** (no error), so off = refused. A parser that blocks no tokens while thinking (anything outside `THINKING_BUDGET_SGLANG_FILTER_PARSERS` in `scripts/lib/thinking-budget.sh` — qwen3 / qwen3-thinking / glm45 / … are in it) also needs `SGLANG_MAX_THINK_TOKENS >= 0` at boot, seen in the container env or the compose's `[effort-budget] v1` boot line |
+
+SGLang used to get a `custom_logit_processor` (its `Qwen3ThinkingBudgetLogitProcessor`). That route is gone: the class
+hard-codes Qwen3's think ids 151667/151668 while Qwen3.5/3.6/3.8 use 248068/248069, so it was silently inert on
+those models, and the processor path is bypassed under NEXTN/EAGLE-v2 spec decode (sglang#26330). Strict thinking
+takes the think-end ids from the reasoning parser through the tokenizer, so they are right for every model.
 
 Refusals are loud and carry the fix — a budget that is accepted and ignored is worse than none, because
 success is then indistinguishable from failure. Positive evidence that the budget would *not* take effect is
@@ -568,7 +668,7 @@ Two things the flag does that a bare engine flag does not:
 ```bash
 # llama.cpp: the budget is a BOOT flag — set it, reboot, then run
 REASONING_BUDGET=8192 bash scripts/switch.sh --force <slug>
-bash scripts/quality-test.sh --full --enable-thinking --sampling-from-server --thinking-budget 8192
+bash scripts/quality-test.sh --full --enable-thinking --thinking-budget 8192
 #   → verifies the container resolves --reasoning-budget 8192, caps at 12288 total,
 #     hermesagent-20 governed by the boot flag
 
@@ -576,13 +676,39 @@ bash scripts/quality-test.sh --full --enable-thinking --sampling-from-server --t
 bash scripts/quality-test.sh --full --no-sandboxed --enable-thinking --thinking-budget 8192
 ```
 
+#### Server-side budgets by effort — read back, not sent
+
+A vLLM / SGLang compose wired for it (the qwen3.8 and ThinkingCap composes, from their effort-budget PRs) caps
+reasoning **server-side**, with a budget chosen by the request's effort (`scripts/lib/effort_budget.py`;
+`THINKING_BUDGETS=off` turns it off). It applies to every request the server serves — the in-sandbox agentic
+packs' own calls included — and the wrapper sends nothing for it. The wrapper reads it back instead, from the
+serving container's boot log (`docker logs`, the last `[effort-budget] v1` line, since the log spans restarts),
+for the run's `REASONING_EFFORT` or the server's default effort.
+
+A **llama.cpp** server has no budget by effort: `--reasoning-budget N` is one value for every request that sets
+none (the qwen3.8 llama.cpp composes default to 32768; a request's own `reasoning_budget_tokens` overrides it on
+current builds, but the wrapper sends none). The wrapper reads that value from the container's `docker inspect`,
+resolving `${REASONING_BUDGET:-…}` the way the shell does — the same evidence `--thinking-budget` verifies against.
+`-1` or no flag is unrestricted and reads as `off`. No effort is stamped, since the budget does not depend on it:
+
+| Readback | Thinking cap (`--thinking-max-tokens`) | Recorded |
+|---|---|---|
+| budget N | default 16384 raised to N + `THINKING_BUDGET_HEADROOM` (4096) when that is larger, so the answer after the server's forced close is not cut off | `budget=server N (effort E)` on the Quality: line (`budget=server N` on llama.cpp); benchlocal `--server-thinking-budget N` when the installed benchlocal-cli has it |
+| `off` (incl. llama.cpp `-1` / no flag) | unchanged | `budget=server off` |
+| unknown (no line, no container) | unchanged | nothing — the line is unchanged |
+
+Never applied on a `--no-thinking` leg or `--resume` (benchlocal restores the original record). Never overrides a
+choice: `--thinking-max-tokens` / `THINKING_MAX_TOKENS` and `--pack-budgets` keep their caps (the budget is still
+recorded), and `--thinking-budget N` wins outright — its per-request budget overrides the server's, so the server's
+is not recorded.
+
 Reading a bounded run: a capped scenario still fails — as `token_limit` rather than `timeout` — so the budget
 bounds cost and makes wall-time estimable; it does not rescue a score. The latency distribution under a budget
 is bimodal (either well under the cap or pinned exactly at it), which is itself a diagnostic that the
 unbounded run destroys. Reporting `token_limit` / `timeout` apart from `verifier_fail` is
 noonghunna/benchlocal-cli#148.
 
-**Why it matters:** a reasoning / exploratory fine-tune (e.g. Qwopus3.6, whose author recommends temp 0.75–1) is *under-represented* at temp 0 or with thinking disabled — greedy, thinking-off decoding collapses the path-exploration the fine-tune was trained for. But high temp and reasoning also *hurt* deterministic packs (DataExtract / StructOutput want exact, repeatable output), so read **per-pack deltas**, not just the total — and keep canonical temp-0 thinking-off as the bar for any apples-to-apples ranking.
+**Why it matters:** a reasoning / exploratory fine-tune (e.g. Qwopus3.6, whose author recommends temp 0.75–1) is *under-represented* at temp 0 or with thinking disabled — greedy, thinking-off decoding collapses the path-exploration the fine-tune was trained for. But high temp and reasoning also *hurt* deterministic packs (DataExtract / StructOutput want exact, repeatable output), so read **per-pack deltas**, not just the total — and keep the reproducible baseline (`--pack-sampling`: temp-0 thinking-off) as the bar for any apples-to-apples ranking of different models.
 
 ## Compose `Quality:` schema field
 
@@ -603,16 +729,17 @@ The line documents what the compose was tested on — **against which pack versi
 | Stamp | Meaning |
 |---|---|
 | `thinking OFF / ON` | reasoning gate forced off/on for every pack (absent = pack defaults) |
-| `sampling=server` | `--sampling-from-server`: sampling inherited from the serving config (absent = canonical pack-default temp=0) |
+| `sampling=…` | which sampler produced the scores — `server` (the default since #1579), `pack:greedy` / `pack:thinking` / `pack` (`--pack-sampling`), `explicit …`; see [Sampling & temperature](#sampling--temperature) |
+| `budget=server N (effort E)` / `budget=server N` / `budget=server off` | the server-side reasoning budget in effect for the run's effort, read from the compose's boot log (llama.cpp: its `--reasoning-budget`, the same for every effort); absent when unknown or on a thinking-off leg — see [Server-side budgets by effort](#server-side-budgets-by-effort--read-back-not-sent) |
 | `tp=N` | tensor-parallel size the scores were measured at (#1396) — from the engine's own startup dump; absent on llama.cpp and on results that predate it |
-| `validity=valid / CONTAMINATED` | #126 thinking-validity check: CONTAMINATED means a requested arm did not reason as asked — do not trust that leg |
+| `validity=valid / CONTAMINATED` | [benchlocal-cli#126](https://github.com/noonghunna/benchlocal-cli/issues/126) thinking-validity check: CONTAMINATED means a requested arm did not reason as asked — do not trust that leg. `valid except <pack> (its agent reasoned: N tokens in k/n scenarios)` is a thinking-off leg where a pack whose agent calls the model from inside its sandbox (hermesagent-20) reported reasoning tokens (benchlocal-cli's `agent-reasoning`, a warning): the other packs are clean, and that pack's score is partly a thinking score (#2011) |
 | `packs tc1.0.1·if1.0.0·…` | exact per-pack versions, compact ids (`tc`=toolcall-15, `if`=instructfollow-15, `so`=structoutput-15, `de`=dataextract-15, `rm`=reasonmath-15, `bf`=bugfind-15, `hm`=hermesagent-20, `cli`=cli-40) |
 
-**The rig and the sampling in effect are recorded with the results (#1396).** When the wrapper can see the serving container, `scripts/lib/run_context.py` reads what the engine *applied* — not the flags we passed it — and hands it to benchlocal-cli (`--run-meta`, and `--server-defaults` under `--sampling-from-server`). The results JSON gains `run_meta` + `server_defaults_source`, and the summary header and Results Card gain a `Rig:` line (engine, TP/PP, quant, KV, spec, max ctx, GPUs × model, power cap, PCIe, NVLink) and a `Sampling:` line. It reads the engine's post-processing log lines deliberately: vLLM silently drops `presence_penalty` from `--override-generation-config`, and SGLang's `--preferred-sampling-params` is inert on `/v1/chat/completions` (sglang#39096) — reporting either flag would record sampling that never ran. llama.cpp is untouched (benchlocal-cli reads `GET /props`). Needs a benchlocal-cli with those flags; an older one gets a one-line upgrade warning and the run proceeds unchanged.
+**The rig and the sampling in effect are recorded with the results (#1396).** When the wrapper can see the serving container, `scripts/lib/run_context.py` reads what the engine *applied* — not the flags we passed it — and passes it to benchlocal-cli itself, as run metadata (plus the server's sampling defaults under server sampling, the default). The results JSON gains `run_meta` + `server_defaults_source`, and the summary header and Results Card gain a `Rig:` line (engine, TP/PP, quant, KV, spec, max ctx, GPUs × model, power cap, PCIe, NVLink) and a `Sampling:` line. It reads the engine's post-processing log lines deliberately: vLLM silently drops `presence_penalty` from its generation-config override, and SGLang's preferred-sampling-params boot flag is inert on `/v1/chat/completions` (sglang#39096) — reporting either flag would record sampling that never ran. llama.cpp is untouched (benchlocal-cli reads `GET /props`). Needs a benchlocal-cli that accepts run metadata; an older one gets a one-line upgrade warning and the run proceeds unchanged.
 
 Never hand-write a `packs v1.0.x` wildcard — the eight packs span six distinct versions. For richer provenance (per-pack latency p50/p95, variance under `--repeat`, benchlocal-cli version), pass `--report md --report-out card.md` and link the generated Results Card v2 next to the Quality line.
 
-**Supported two-leg workflow (#983):** run thinking OFF and ON with `--both-modes`, or by hand with `--no-thinking --sampling-from-server` then `--enable-thinking --sampling-from-server`. The compose is the single source of truth for per-mode sampler rows (the `ENABLE_THINKING=1` env/flag couples the request-level gate to the serving config's sampler block); never pass explicit sampler numbers (`--temperature` etc.) — they duplicate the model card into a second place that drifts, and leg A vs leg B must differ ONLY in the thinking gate to be a valid A/B.
+**Supported two-leg workflow (#983):** run thinking OFF and ON with `--both-modes`, or by hand with `--no-thinking` then `--enable-thinking` — both on the server's sampler, the default. The compose is the single source of truth for per-mode sampler rows (the `ENABLE_THINKING=1` env/flag couples the request-level gate to the serving config's sampler block); never pass explicit sampler numbers (`--temperature` etc.) — they duplicate the model card into a second place that drifts, and leg A vs leg B must differ ONLY in the thinking gate to be a valid A/B.
 
 Compact format (one line) so the schema header doesn't bloat. Full per-scenario detail lives in the JSON saved by quality-test.sh, which can be diffed against past runs for regression tracking.
 
@@ -671,7 +798,7 @@ bash scripts/quality-baseline.sh --slug vllm/qwen-35b-a3b-dual
 bash scripts/quality-baseline.sh --slug vllm/qwen-35b-a3b-dual --mode enable-thinking
 ```
 
-`no-thinking` is canonical (temp-0, reproducible — diff against this for a CI-style gate);
+`no-thinking` is the gate mode — greedy under `--pack-sampling`, which the baseline uses, so it is reproducible (diff against this for a CI-style gate);
 `enable-thinking` is the reasoning-on companion. It's a thin wrapper over `quality-test.sh --full`
 (`--repeat` → `--save-json`/`--previous-result`); extra args pass through (e.g.
 `--exit-on-regression` for a hard CI gate). `--dry-run` prints the resolved command.
@@ -685,11 +812,11 @@ bash scripts/quality-baseline.sh --slug vllm/qwen-35b-a3b-dual --mode enable-thi
 ## Limitations
 
 1. **Sandboxed packs need Docker** — BugFind / HermesAgent / CLI-40 run in Docker-hosted verifier sandboxes. On a host without Docker, run `--medium` (or `--full --no-sandboxed`) for the 5 deterministic packs.
-2. **Sandboxed *agentic* packs need a container-reachable model URL** — HermesAgent-20 runs the agent *inside* the sandbox, so it calls the model over the network. A `localhost` / `127.x` / `[::1]` endpoint is the *container's* own loopback, not the host. `quality-test.sh` auto-detects this and exports `BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=1` (rewrites the URL → `host.docker.internal` + adds `--add-host`). **If you bypass the wrapper and run `benchlocal-cli` directly against a localhost endpoint, set that env var yourself** — otherwise the in-sandbox agent never reaches the model and hermes silently scores ~0/20. Failure signature: uniform ~timeout-length per-scenario latencies + flat GPU (*not* `turn_count`, which is `0` for hermes regardless of engagement). **Server-side corollary (2026-07-20, [#741](https://github.com/noonghunna/club-3090/issues/741)):** the URL rewrite only helps if the *server* accepts non-loopback connections. Engines that bind `127.0.0.1` by default (common for non-compose/BYO engines — every compose we ship binds `0.0.0.0`) refuse the sandbox's connection: hermes scores 0/20 with `Connection refused ... host.docker.internal` in the per-scenario detail. Fix is server-side — start it with `--host 0.0.0.0` (or equivalent).
+2. **Sandboxed *agentic* packs need a container-reachable model URL** — HermesAgent-20 runs the agent *inside* the sandbox, so it calls the model over the network. A `localhost` / `127.x` / `[::1]` endpoint is the *container's* own loopback, not the host. `quality-test.sh` auto-detects this and exports `BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=1` (rewrites the URL → `host.docker.internal` + adds `--add-host`). **If you bypass the wrapper and run `benchlocal-cli` directly against a localhost endpoint, set that env var yourself** — otherwise the in-sandbox agent never reaches the model and hermes silently scores ~0/20. Failure signature: uniform ~timeout-length per-scenario latencies + flat GPU (*not* `turn_count`, which is `0` for hermes regardless of engagement). **Server-side corollary (2026-07-20, [#741](https://github.com/noonghunna/club-3090/issues/741)):** the URL rewrite only helps if the *server* accepts non-loopback connections. Engines that bind `127.0.0.1` by default (common for non-compose/BYO engines — every compose we ship binds `0.0.0.0`) refuse the sandbox's connection: hermes scores 0/20 with `Connection refused ... host.docker.internal` in the per-scenario detail. Fix is server-side — start it with `--host 0.0.0.0` (or equivalent). **The wrapper checks this before the run (#960) and names the actual cause (#1578):** when a throwaway container can't reach `host.docker.internal:<port>`, it reads what the port listens on (`ss`) and says which of these it is — **loopback only** (a server on `127.0.0.1`, a container published as `-p 127.0.0.1:…`, or `BIND_HOST=127.0.0.1` on a club compose, which publishes on `${BIND_HOST:-0.0.0.0}`): bind or publish on `0.0.0.0`; **listening on `0.0.0.0` yet unreachable**: the bind is fine and a host firewall is dropping Docker-bridge traffic (ufw: `sudo ufw allow in on docker0 to any port <port> proto tcp`); **a LAN address only**: run against that address (a non-loopback URL is used as-is). To keep the server off the LAN, bind it to the Docker bridge address (e.g. `172.17.0.1`) **and** use `URL=http://172.17.0.1:<port>` — once it listens only there, the host's loopback stops answering. Bypass (hermes scores will then be wrong): `--no-sandboxed`, or `BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=0` — unsetting it is not a bypass, the wrapper sets it again.
 3. **Verifier translation is lossy in places** — the upstream BenchLocal evaluators have partial-credit branches we collapsed to pass/fail. See benchlocal-cli's [`docs/EXTRACTOR_NOTES.md`](https://github.com/noonghunna/benchlocal-cli/blob/master/docs/EXTRACTOR_NOTES.md) for the specific surfaces.
 4b. **cli-40 variance is MODE-DEPENDENT (2026-07-20, [#662](https://github.com/noonghunna/club-3090/discussions/662#discussioncomment-17703413)).** @henrykrinkle01 ran cli-40 at 4 draws per scenario in both modes on one artifact: **thinking-OFF is near-deterministic — 1 flaky scenario of 40** (everything else 4/4 or 0/4) — while **thinking-ON is genuinely churny (~9 flaky of 40)**. Consequences for reading scores: a think-off cli-40 difference between artifacts is *not* explainable by draw variance and should be treated as signal; a think-on cli-40 difference from single draws should not. `--repeat 3` (and @seanyourhighness's 7-draw thawed-vs-flipped resolution) is worth the time on the **think-on** leg specifically. Thinking also redistributes rather than lifts uniformly: some scenarios go 0/4 → 4/4, others 4/4 → 1/4, and some think-on failures are `token_limit` (budget) rather than capability.
 
-4. **Single-run sampling at temperature 0** — each scenario runs once, greedy, by default (see [Sampling & temperature](#sampling--temperature) for the non-canonical override modes). For non-determinism debugging, use `benchlocal-cli run --pack <id> --repeat N`.
+4. **One draw per scenario** — each scenario runs once by default, and under the default server sampler every answer is sampled, so a single run is one draw; `--pack-sampling` makes the thinking-OFF leg greedy and repeatable (see [Sampling & temperature](#sampling--temperature)). For non-determinism, use `--repeat N`.
 
 For the full pipeline architecture + JSONL pack format, read [benchlocal-cli's docs](https://github.com/noonghunna/benchlocal-cli/tree/master/docs).
 

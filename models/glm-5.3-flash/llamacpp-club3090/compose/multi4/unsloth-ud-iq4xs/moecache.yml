@@ -2,7 +2,7 @@
 # Profile (at-a-glance):
 #   Model:     GLM-5.3-Flash (320.76B MoE, arch `glm5next`, unsloth UD-IQ4_XS —
 #              146.1 GiB across 5 shards)
-#   Engine:    llamacpp-club3090 v1.5-rc0 (fork: leloch's MoE expert cache v2 + our
+#   Engine:    llamacpp-club3090 v1.6-rc0 (fork: leloch's MoE expert cache v2 + our
 #              L1/L3/E ports + vendored ggml-org/llama.cpp#27754 for `glm5next`)
 #   Topology:  4× CUDA (layer-split -ts 1,1,1,1)
 #   Drafter:   DFlash2 Q4_K_M external (0.70 GB) — CUDA1, depth n=3
@@ -256,7 +256,7 @@ services:
     #    `done_getting_tensors: expected 81, got 58`. Rollback digest: sha256:bf2776f7…
     image: ${LLAMACPP_CLUB3090_IMAGE:-ghcr.io/noonghunna/llamacpp-club3090@sha256:69b833eea9266707cd9853fc8041348a59e2403a1e763822db5c2a46484db72b}
     container_name: ${ESTATE_CONTAINER:-llama-cpp-glm53-flash-iq4xs-moecache-multi4}
-    restart: unless-stopped
+    restart: ${CLUB3090_RESTART:-unless-stopped}
     # Reap orphaned children. Without this a wedged llama-server becomes a
     # <defunct> PID 1 child holding GPU + host RAM.
     # ⚠️ NOT A CURE — measured 2026-08-28: a compose WITH `init: true` still
@@ -321,7 +321,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${ESTATE_GPUS:-0,1,2,3}']
+              device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1,2,3}}']
               capabilities: [gpu]
     entrypoint:
       - /bin/bash

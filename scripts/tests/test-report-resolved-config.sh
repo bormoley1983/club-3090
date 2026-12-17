@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-report-resolved-config — report.sh must say what the ENGINE actually ran,
 # and must never hand a secret to a GitHub issue while doing it (club-3090#1265).
 #
@@ -43,6 +44,7 @@
 #     empty capture can never read like a clean one;
 #   - the section is bounded — it must not grow by the size of the compose.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
@@ -101,7 +103,11 @@ ENV_IN="$(printf '%s\n' \
   "MEM_FRACTION=0.82" \
   "CHUNKED_PREFILL_SIZE=2048" \
   "VLLM_USE_DEEP_GEMM=1" \
-  "GENESIS_ENABLE_P100=1")"
+  "GENESIS_ENABLE_P100=1" \
+  "FLASH_MAX_SEQS=8" \
+  "QE_REASONING_EFFORT=low" \
+  "QE_API_KEY=${PLANT_PREFIX}" \
+  "FLASH_SECRET_TOKEN=${PLANT_BARE}")"
 
 if [[ -f "$RENDER" ]]; then
   ENV_OUT="$(printf '%s\n' "$ENV_IN" | python3 "$RENDER" env-filter 2>&1)"
@@ -116,6 +122,10 @@ has   "allowlist passes a tuning knob"                "$ENV_OUT" "MEM_FRACTION=0
 has   "allowlist passes a second tuning knob"         "$ENV_OUT" "CHUNKED_PREFILL_SIZE=2048"
 has   "allowlist passes an allowed VLLM_ prefix var"  "$ENV_OUT" "VLLM_USE_DEEP_GEMM=1"
 has   "allowlist passes an allowed GENESIS_ var"      "$ENV_OUT" "GENESIS_ENABLE_P100=1"
+# QEngine's settings are env-only, FLASH_ (Flash-Next) and QE_ (both engines) (#2103): a
+# docker-run QEngine otherwise showed no configuration at all, every knob withheld.
+has   "allowlist passes QEngine's FLASH_ knobs"       "$ENV_OUT" "FLASH_MAX_SEQS=8"
+has   "allowlist passes QEngine's QE_ knobs"          "$ENV_OUT" "QE_REASONING_EFFORT=low"
 # ...and withhold every secret shape.
 hasnt "HUGGING_FACE_HUB_TOKEN value withheld"         "$ENV_OUT" "$PLANT_HF"
 hasnt "HUGGING_FACE_HUB_TOKEN name withheld"          "$ENV_OUT" "HUGGING_FACE_HUB_TOKEN"
@@ -126,6 +136,8 @@ hasnt "a company secret is withheld"                  "$ENV_OUT" "$PLANT_BARE"
 # wholesale, and BOTH contain a real credential var upstream.
 hasnt "VLLM_API_KEY withheld despite the allowed VLLM_ prefix"       "$ENV_OUT" "VLLM_API_KEY"
 hasnt "LLAMA_ARG_API_KEY withheld despite the allowed LLAMA_ARG_ prefix" "$ENV_OUT" "LLAMA_ARG_API_KEY"
+hasnt "QE_API_KEY withheld despite the allowed QE_ prefix"        "$ENV_OUT" "QE_API_KEY"
+hasnt "FLASH_SECRET_TOKEN withheld despite the allowed FLASH_ prefix" "$ENV_OUT" "FLASH_SECRET_TOKEN"
 hasnt "no planted prefix-family secret value leaks"   "$ENV_OUT" "$PLANT_PREFIX"
 has   "withheld vars are counted, not silently dropped" "$ENV_OUT" "# withheld:"
 
@@ -190,6 +202,9 @@ build_inspect() {
 import json, os, re, subprocess, sys
 compose = os.environ["RC_COMPOSE"]; name = os.environ["RC_NAME"]
 clean = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")}
+# RC_RENDER_ENV (KEY=VALUE lines): what the LAUNCHER exported before `compose up`, e.g.
+# switch.sh's THREADS — interpolated into the entrypoint script, exactly as on a rig.
+clean.update(dict(l.split("=", 1) for l in os.environ.get("RC_RENDER_ENV", "").splitlines() if "=" in l))
 p = subprocess.run(["docker", "compose", "--env-file", "/dev/null", "-f", compose,
                     "config", "--format", "json"],
                    capture_output=True, encoding="utf-8", env=clean)
@@ -324,6 +339,34 @@ dump "env-only-override" "$SEC"
 hasnt "env-only override is NOT reported as stock" "$SEC" "✅ **Stock recipe**"
 has   "env-only override names the knob"           "$SEC" "\`SPEC\`"
 has   "env-only override says argv could not see it" "$SEC" "do not appear in the flags above"
+
+# --- 2c'. the launcher's OWN host sizing is not a user change (#1547) ---------
+# switch.sh exports THREADS=nproc/2 for every CPU-offload compose (resolve_offload_threads);
+# compose interpolates it into the entrypoint script. A recipe rendered with bare defaults
+# then "differs" on the entrypoint and on THREADS, and a stock launch read as modified.
+# The fake host has 64 threads (#1547's EPYC 7532), so the launcher sets THREADS=32.
+printf '#!/usr/bin/env bash\necho 64\n' > "${REPORT_FAKE_BIN}/nproc"; chmod +x "${REPORT_FAKE_BIN}/nproc"
+ln -sf "${ROOT_DIR}/scripts/preflight.sh" "${REPORT_FAKE_ROOT}/scripts/preflight.sh"
+OFFLOAD_COMPOSE="${ROOT_DIR}/models/qwen3.8-flash-next/llamacpp-club3090/compose/multi4/unsloth-ud-q4kxl/moecache.yml"
+RC_CONTAINER="llama-cpp-qwen38-flash-next-q4kxl-moecache-multi4"
+RC_INSPECT="${TMP}/offload-stock.json"
+RC_RENDER_ENV="THREADS=32" build_inspect "$OFFLOAD_COMPOSE" "$RC_CONTAINER" "$RC_INSPECT" "" "THREADS=32"
+run_report --container "$RC_CONTAINER"
+SEC="$(section_of "$REPORT_OUT")"
+dump "offload-launcher-threads" "$SEC"
+has   "launcher-sized THREADS: still a stock recipe"       "$SEC" "✅ **Stock recipe**"
+has   "launcher-sized THREADS: says what it compared with" "$SEC" "Compared as the launcher starts it on this host with no user settings:** \`THREADS=32\`"
+hasnt "launcher-sized THREADS: no phantom entrypoint diff" "$SEC" "Entrypoint differs"
+hasnt "launcher-sized THREADS: no phantom env row"         "$SEC" "| \`THREADS\` |"
+# ...and a THREADS the USER chose still shows, with both values.
+RC_INSPECT="${TMP}/offload-user.json"
+RC_RENDER_ENV="THREADS=7" build_inspect "$OFFLOAD_COMPOSE" "$RC_CONTAINER" "$RC_INSPECT" "" "THREADS=7"
+run_report --container "$RC_CONTAINER"
+SEC="$(section_of "$REPORT_OUT")"
+dump "offload-user-threads" "$SEC"
+hasnt "user THREADS: not reported as stock"     "$SEC" "✅ **Stock recipe**"
+has   "user THREADS: the running value"         "$SEC" "\`7\`"
+has   "user THREADS: the launcher's value"      "$SEC" "\`32\`"
 
 # --- 2d. hand-rolled compose: says so, and still prints the flags -----------
 RC_CONTAINER="sgl-myrig"

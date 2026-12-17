@@ -9,7 +9,7 @@ What this stack assumes about your hardware. True regardless of which model or e
 - **NVIDIA RTX 3090 (24 GB, Ampere SM 8.6)** — 1 or 2 cards.
 - **PCIe Gen 4 slot** — Gen 3 works but allreduce on dual-card is slower (mild impact on multi-tenant; minimal impact on single-stream).
 - **NVIDIA driver 580.x or newer** — for CUDA 13 runtime in vLLM nightly. `nvidia-smi` to check. Older drivers won't load CUDA 13 kernels.
-  - ⚠️ **The ik-llama `cu13` pin needs CUDA ≥ 13.2 specifically** (not just 580.x). Its digest is a CUDA 13.2 runtime, so a driver whose *supported* CUDA < 13.2 — e.g. 580.159 = CUDA 13.0 — forward-compat-fails on GeForce (error 804) → CPU fallback → crash loop ([#633](../../../noonghunna/club-3090/issues/633)). The launcher **auto-selects the cu12 sibling build** (same build, backward-compatible) on such drivers; override with `IK_LLAMA_IMAGE=…:cu12-server-4574` in `.env`. Check your ceiling top-right in `nvidia-smi`.
+  - ⚠️ **The ik-llama `cu13` pin needs CUDA ≥ 13.2 specifically** (not just 580.x). Its digest is a CUDA 13.2 runtime, so a driver whose *supported* CUDA < 13.2 — e.g. 580.159 = CUDA 13.0 — forward-compat-fails on GeForce (error 804) → CPU fallback → crash loop ([#633](../../../noonghunna/club-3090/issues/633)). The launcher **auto-selects the cu12 sibling build** (same build, backward-compatible) on such drivers; override with `bash scripts/settings.sh set IK_LLAMA_IMAGE=…:cu12-server-4574`. Check your ceiling top-right in `nvidia-smi`.
 - **Linux** (Ubuntu 22.04+ tested). vLLM is Linux + CUDA only. llama.cpp works on macOS / Windows but our recipes assume Linux paths.
 - **Docker + NVIDIA Container Toolkit** for vLLM. llama.cpp doesn't need Docker.
 
@@ -28,6 +28,7 @@ The recipes are written against 3090 specifically but should work on:
 | RTX 5090 | 32 GB | sm_120 | Untested; more VRAM relaxes the prefill cliffs but kernel paths might differ |
 | RTX A5000 | 24 GB | sm_86 | Identical SM and VRAM to 3090; should run identically. |
 | RTX A6000 | 48 GB | sm_86 | Should work; double VRAM lets you skip the cliff workarounds (use Sandermage's reference defaults) |
+| CMP 170HX (64 GB) | 64 GB | sm_80 | **Community-tested 2026-10-05 by [@xtj7](https://github.com/xtj7) ([#1537](https://github.com/noonghunna/club-3090/issues/1537)); not tested here.** A GA100 mining board (the A100's chip), 64 GB on a PCIe Gen 2 x4 link. Use it as a single card: model loads are slow over that link, and splitting a model across it and 24 GB cards (TP) is link-bound and caps every card at 24 GB. `vllm/qwen38-27b-single-fast` and `sgl/qwen38-27b-single-fast` run their full tier on it (W4A8, MTP n=4, vision, 262K context) and pass the whole `report.sh` chain at the board's stock 250 W: vLLM 84 / 114 tok/s narrative / code, SGLang 79 / 107. vLLM is the better pick there: faster prefill and long-context decode, and 8 concurrent requests to SGLang's 2. Mining boards are reported to have firmware-limited compute; it did not stop these recipes. Profile `cmp-170hx-64gb` (boards reporting less than 60 GB get none). On a mixed rig, pin the card: `CLUB3090_GPU=<index> bash scripts/switch.sh --force <slug>`. Only single-card composes that declare `Requires-*` hardware metadata auto-select the largest card, and never under `--force`, which every 🧪 slug needs. |
 | H100 SXM | 80 GB | sm_90 | Different beast; flash-attn 3 paths available; not what these recipes target |
 
 > See [DTYPE_MATRIX.md](DTYPE_MATRIX.md) for the per-arch hardware-accelerator matrix — which dtypes (BF16, FP8, NVFP4, INT4) and quant schemes (AutoRound, AWQ, GPTQ, FP8 weights, SmoothQuant, NVFP4) run on which GPU classes natively vs in software. Useful when targeting a non-3090 rig.
@@ -42,8 +43,12 @@ For TP=1 vLLM composes, `switch.sh` auto-selects the largest eligible GPU and ex
 
 Overrides:
 
+`CLUB3090_GPU=<index>` pins any single-card slug to that GPU (by UUID), on every engine and with `--force` too — which every 🧪 slug needs, and which skips the automatic largest-card pick above. A dual or multi-card slug takes one index per card (`CLUB3090_GPU=1,2`); a single index is ignored there, so a saved single-card pin doesn't move dual slugs. The two Gemma vLLM engines can't run on UUID-pinned cards: see [`docs/PODS.md`](PODS.md), *Known incompatibility*.
+
 ```bash
 CLUB3090_GPU=1 bash scripts/switch.sh vllm/default
+CLUB3090_GPU=1 bash scripts/switch.sh --force vllm/qwen38-27b-single-fast
+CLUB3090_GPU=2,3 bash scripts/switch.sh vllm/dual
 NVIDIA_VISIBLE_DEVICES=2,3 bash scripts/switch.sh vllm/dual
 bash scripts/switch.sh --force vllm/gemma-mtp-tp1
 ```
@@ -116,12 +121,13 @@ then `bash scripts/launch.sh --gpus 1,2` as normal (the composes pass `CUDA_VISI
 
 **Gotchas:**
 - *In-container renumbering is expected, not a bug*: with 2 of 3 cards pinned, `nvidia-smi` **inside** the container shows them as GPU 0/1 (classic runtime) or shows *all* cards while CUDA uses only the masked pair (CDI). Verify placement with **host** `nvidia-smi` — the utilization lands on the cards you picked.
-- The single-card GGUF composes (beellama / llama.cpp / ik-llama) select via `device_ids: ["${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0}}"]` interpolated on the **host** side — they honor the same launcher export on the classic runtime; on CDI, apply the device-block swap above.
+- Composes that pick cards with `device_ids` select via `device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-<default>}}']` interpolated on the **host** side, so the container is created with only the chosen cards. That covers the single-card GGUF composes (beellama / llama.cpp / ik-llama) and, since [#1695], the SGLang, moe-cache llama.cpp, PrismML, Strata, Project Maya and exl3 composes, which used to fix their cards (`${ESTATE_GPUS:-0,1}`) and silently ignored `--gpus`. They honor the same launcher export on the classic runtime; on CDI, apply the device-block swap above. `test-compose-gpu-mask-passthrough` holds every `device_ids` compose to the fallback.
 - Estate (multi-instance) GPU pinning is UUID-pinned the same way (#610 Phase A): each instance's `gpus: [..]` stays index-based in the estate file, and the boot path resolves them to UUIDs — so estates land on the cards they claimed on CDI rigs too. After boot, a **placement assertion** (`docker exec … nvidia-smi --query-compute-apps=gpu_uuid`) confirms the model actually ran on the requested GPUs and prints a loud ⚠ on mismatch — no more silent wrong-card serving.
 
 **Multiple models on one host (pods).** Running several models at once, each pinned to its own GPU set + port, is a **pod** workload — managed with `scripts/pod.sh` (CLI) or the c3 cockpit's Operate tab, both over one estate file with the UUID pinning + placement verification described above. Full guide: **[PODS.md](PODS.md)**.
 
 [#610]: https://github.com/noonghunna/club-3090/issues/610
+[#1695]: https://github.com/noonghunna/club-3090/issues/1695
 
 ## NVLink
 
@@ -129,9 +135,10 @@ then `bash scripts/launch.sh --gpus 1,2` as normal (the composes pass `CUDA_VISI
 
 - 3090s have an NVLink connector but a **bridge has to be physically installed**. Most consumer setups don't have one. (Cost: ~$70-150 for a working 3-slot bridge if you wanted to add one.)
 - **Auto-detection**: each dual compose sources `scripts/detect_nvlink.sh` in its entrypoint at boot. The script checks `nvidia-smi topo -m` and sets the correct NCCL env vars + vLLM flags.
-- **Override**: set `NVLINK_MODE=force_on|force_off` in your `.env` to bypass auto-detection.
-- Without NVLink (PCIe), `--disable-custom-all-reduce` is passed to vLLM and `NCCL_P2P_DISABLE=1` is set. With NVLink, custom all-reduce is enabled and NCCL uses the NVLink path.
-- **If you have NVLink installed and working**, single-stream TPS on dual-card will be ~1.6-1.8× single-card (vs ~1.05× without). Measured NVLink lift is ~10-15% over PCIe on the same rig. See [BENCHMARKS.md](../BENCHMARKS.md) for cross-rig data.
+- **Override**: set `NVLINK_MODE=force_on|force_off` to bypass auto-detection — for one launch in the shell, or saved for every launch with `bash scripts/settings.sh set NVLINK_MODE=force_off` (see [where settings live](FAQ.md#where-are-my-settings-saved-and-how-do-i-change-one)).
+- Without NVLink or a driver-confirmed PCIe P2P grant, `--disable-custom-all-reduce` is passed to vLLM and `NCCL_P2P_DISABLE=1` is set. With NVLink, NCCL uses the NVLink path and custom all-reduce is enabled (SGLang's only over a full NVLink mesh; vLLM vetoes its own above two GPUs without one). A PCIe P2P grant on a patched driver turns on the peer transport and vLLM's kernel too ([PCIE_P2P.md](PCIE_P2P.md) §0c).
+- `DISABLE_CUSTOM_ALL_REDUCE=1` is an opt-in override: it drops only the kernel and keeps the peer transport. The reference rig (two RTX 3090s on a 4-slot NVLink bridge since 2026-11-25) keeps it set in its own settings by the maintainer's choice; it is not a repo default.
+- **If you have NVLink installed and working**, single-stream TPS on dual-card will be ~1.6-1.8× single-card (vs ~1.05× without). Two community A/Bs on 2× 3090 (same rig, NVLink vs PCIe) measured +14.5–33% decode and +44–110% prefill, one boot per arm, with custom all-reduce switching on alongside the bridge ([BENCHMARKS.md](../BENCHMARKS.md), Qwen3.8-27B). See [BENCHMARKS.md](../BENCHMARKS.md) for cross-rig data.
 - **No NVLink?** You can still enable GPU↔GPU P2P over the PCIe bus on a patched driver for a workload-dependent gain — and learn why `nvidia-smi topo -m` reports `PHB` instead of `PIX` — in [PCIE_P2P.md](PCIE_P2P.md).
 
 ---
@@ -166,7 +173,7 @@ Mixed workloads: pick 290W (the prefill cost at 290W is only -5% vs prefill's ow
 
 **Cooling caveat**: the 388W stock numbers above are from a water-cooled rig (Alphacool Eiswolf 2 AIO 360mm) — that's what lets the card actually sustain full board power. On **air-cooled 3090s**, thermal throttling typically kicks in at ~80°C and drops effective power to ~310-340W under sustained decode load even with no software cap, so 388W → 330W gap mostly disappears — your "stock" was likely already 330W-equivalent. The 330W cap mainly helps liquid-cooled rigs by keeping the card cooler + quieter at near-zero perf cost; on air-cooled it's a soft no-op that just makes the throttling explicit.
 
-For dual-card: combined power at 330W cap each = ~660W under heavy load — verify your PSU has at least 850W single rail. Do not assume the single-card knee carries over: the TP=2 anchor below is already flat from 220–330W/card on `dual-fast`.
+For dual-card: combined power at 330W cap each = ~660W under heavy load — verify your PSU has at least 850W single rail. Do not assume the single-card knee carries over, in either direction: the TP=2 anchor below was flat from 220–330W/card on `dual-fast` on one rig, while a second TP=2 sweep lost 13% at 220W (see the caveat there).
 
 ### Cross-rig power-cap data (anchor points)
 
@@ -252,8 +259,20 @@ Historical rows and captions explicitly marked **time-bounded** predate this cor
 | 5090 | air | vLLM `gemma-mtp` (TP=1) | Gemma 4 31B + MTP | 600W (stock) | 600.65 | 756.67 | 1.103 | same |
 | 5090 | air | vLLM `long-text` (Qwen3.6 27B) | **prefill-heavy** | **400W** ⭐ | 247.33 | (n/a) | **0.618** | [@apnar #86](https://github.com/noonghunna/club-3090/discussions/86#discussioncomment-16844473) |
 | 5090 | air | vLLM `long-text` (Qwen3.6 27B) | **prefill-heavy** | 600W (stock) | 294.63 | (n/a) | 0.491 | same — **599.98W actual draw, full TDP saturation** |
+| **5080** (4× TP4, one card capped at a time) | air | QEngine 1.3.5 (own build, TP4) `decode-concurrent` | Qwen3.8 27B INT4 | 250–252W (floor) | 529.8–532.4 | 531.5–533.3 (cards 0–2) | n/c | [@Hazelhof #86](https://github.com/noonghunna/club-3090/discussions/86#discussioncomment-19518990), [per-cap draw](https://github.com/noonghunna/club-3090/discussions/86#discussioncomment-19524129): all four cards at N=6 streams (the 5W pass; card 3's 691.8 in the 10W pass ran at N=8), code TPS from the 10W pass. Draw 250–253W on cards 0–2, 223W on card 3. The cap binds here (pwr-throttle 93–98% on cards 1 and 2), and only the SM clock drops (2,895 → 2,827 MHz) |
+| **5080** | air | QEngine 1.3.5 (own build, TP4) `decode-concurrent` | Qwen3.8 27B INT4 | 300W | 528.9–535.3 | 531.6–532.4 | n/c | same, cards 0–2 (card 3 ran N=8 at this cap): draw 289 / 266 / 254W; flat within ~1% from the floor up |
+| **5080** | air | QEngine 1.3.5 (own build, TP4) `prefill-heavy` (Qwen3.8 27B) | **prefill-heavy** | 250–252W (floor) | 7,320–7,330 | (n/a) | n/c | same, all four cards: draw 226–247W |
+| **5080** | air | QEngine 1.3.5 (own build, TP4) `prefill-heavy` (Qwen3.8 27B) | **prefill-heavy** | 300W | 7,316–7,370 | (n/a) | n/c | same: draw 241–260W |
+| **5080** | air | QEngine 1.3.5 (own build, TP4) `decode-concurrent` | Qwen3.8-Flash-Next INT4 (6 slots, host KV) | 250–252W (floor) | 322.9–332.6 | 293.3–306.4 | n/c | same, all four cards at N=6: 316.1–337.8 / 286.5–302.5 at 300W; draw 150–184W at the floor, 146–187W at 300W |
+| **5080** | air | QEngine 1.3.5 (own build, TP4) `prefill-heavy` (Flash-Next) | **prefill-heavy** | 250–252W (floor) | 5,524–5,728 | (n/a) | n/c | same: 5,586–5,772 at 300W; draw 123–149W at the floor, 126–152W at 300W |
+| **5080** (4× TP4, one card capped at a time; two vBIOS envelopes on one SKU: GPU0 252–360W, GPU1 and GPU2 250–396W, GPU3 250–360W) | air | QEngine 1.3.5.9 (`56f10502`, TP4) `decode-concurrent` N=6 | Qwen3.8 27B INT4 (8 seats, VRAM KV) | floor → ceiling | 524.24–533.84 at the floor, 531.73–532.71 at the ceiling | (n/a) | n/c | [@Hazelhof #2041](https://github.com/noonghunna/club-3090/issues/2041): floor → ceiling per card +1.6% / +0.05% / −0.4% / +0.6% (GPU0–3); TPS/W best at or beside the floor on every card (GPU0 and GPU3 at 260W, GPU1 and GPU2 at 250W). GPU0's sweep starts at 260W: its 252W floor isn't on the tool's 10W grid |
+| **5080** | air | QEngine 1.3.5.9 (TP4) `prefill-heavy` (Qwen3.8 27B) | **prefill-heavy** | floor → ceiling | 7,290.97–7,372.92 at the floor, 7,329.31–7,376.09 at the ceiling | (n/a) | n/c | same: +0.7% / +0.09% / +0.04% / −0.5% (GPU0–3); TPS/W best at the floor (260W on GPU0) |
+| **5080** | air | QEngine 1.3.5.9 (TP4) `decode-concurrent` N=4 | Qwen3.8-Flash-Next INT4 (4 seats, 1M context, host-RAM KV) | floor → ceiling | 271.1–291.1 across every cap and card | (n/a) | n/c | [same, the MoE half](https://github.com/noonghunna/club-3090/issues/2041#issuecomment-6889594470): draw 144–185W at every cap (87–236W below the cap under test), pwr-throttle 0% throughout. TPS/W best at the floor on three cards; GPU3's best (360W) is 0.6% over its 250W cell, inside the spread |
+| **5080** | air | QEngine 1.3.5.9 (TP4) `prefill-heavy` (Flash-Next, ~47.5K prompt) | **prefill-heavy** | floor → ceiling | 5,503.0–5,931.4 across every cap and card | (n/a) | n/c | same: draw 122–156W; TPS/W best at the floor on all four. The largest move is GPU3's −6.3% from 250W to 360W |
 
 ⭐ = peak TPS/W efficiency on that rig.
+
+The 5080 rows have no ⭐: throughput is flat from the cards' floor (`nvidia-smi -pl` refuses below 250W, 252W on card 0) to 300W on both load classes, so the knee, if there is one, is below the reachable range. The QEngine 1.3.5.9 sweeps ([#2041](https://github.com/noonghunna/club-3090/issues/2041), 2026-11-15) take it to each card's ceiling: flat there too, on the 27B and on Flash-Next. On Flash-Next the cards never draw near the cap, so the cap isn't a lever on that shape at four cards (a two- or three-card arm, with more experts on each card, isn't measured). One SKU, two vBIOS envelopes on one box (360W and 396W ceilings), so a single "rig cap" would be wrong for two of the four cards. Their TPS/W reads **n/c** (not comparable): the sweep divides the whole four-card engine's throughput by the one capped card's draw (2.11–2.13 at the floor for the 27B decode rows), while every other row is one card. The draw at each cap is in the rows' notes ([the follow-up](https://github.com/noonghunna/club-3090/discussions/86#discussioncomment-19524129)); on cards 1 and 2 the cap binds from 280W down and throughput doesn't move. Capping these cards at the floor cost nothing measurable; above ~290W the cap is a no-op because the serving load never draws it. Not a club compose, so compare the curve's shape, not its absolute TPS.
 
 #### Single-card efficiency curves (10W resolution)
 
@@ -289,9 +308,11 @@ The cross-workload pattern: **both workload classes have efficiency knee at 400W
 *Single-card 3090, air-cooled + Qwen3.6-27B Q3_K_XL + mainline llama.cpp, 21-cap **prefill-heavy** sweep 190-390W via adaptive prompt calibration (probe TPS at 390W → size prompt for 10s prefill at high cap → 11K-token prompt used across all caps). **Total wall: ~6m.** Yellow callout: **250W sweet spot (3.633 prefill TPS/W, SM 1350 MHz)** at **68% of stock TDP** — different sweet spot than decode-single's 290W on the same rig because prefill is more compute-bound and reaches diminishing returns earlier. Boost-clock plateau visible at 330-370W: SM clock locks at 1605-1620 MHz across all five caps with identical 327W draw + 1050 prefill TPS. Plateau escapes at 380W → SM 1665 MHz, draw 355W, TPS 1080. Companion to the decode chart above; together they show **same card has different power-knee for different workload class** — and both workloads share the same firmware boost-clock plateau pattern, just with slightly different clock setpoints.*
 
 
-#### Dual-card TP=2 anchor — no decode knee above 220W/card
+#### Dual-card TP=2 anchor — no decode knee above 220W/card on one rig
 
 [@alesha-pro's 4× 3090 rig](https://github.com/noonghunna/club-3090/discussions/773) swept the two cards serving `dual-fast` TP=2 from **220 to 330W/card**. Decode TPS stayed flat within noise while combined draw rose **44%**, SM clock rose **24%**, and memory clock remained pinned at **9501 MHz**. That is a bandwidth-bound decode workload: extra core clock cannot buy token throughput. For this topology/workload, the measured knee is therefore **at or below 220W/card**; it does not contradict the 290W single-card anchor above.
+
+**Caveat — a second TP=2 sweep found a knee (2026-10-19).** [@jin89ho's 2× 3090 rig](https://github.com/noonghunna/club-3090/issues/1746) capped both cards serving Qwen3.8-27B (Swift 1.5, W4A16 AutoRound) at TP=2 on vLLM 0.31.0, replaying a 24-turn agent session on a 60K-token prompt. Against 260W/card, decode fell **13% at 220W**, **30% at 200W** and **45% at 180W** (101.9 → 88.4 → 71.5 → 55.6 tok/s); energy per token was lowest near 220W (6.86 vs 7.15 J/token at 260W). Both sweeps ran MTP with 3 draft tokens, but they overlap only between 220 and 260W, and they differ in model (Qwen3.8 vs Qwen3.6), vLLM version (0.31.0 vs 0.25.1), interconnect (NVLink vs PCIe with P2P) and workload (a long agent replay vs `power-cap-sweep.sh`'s short `decode-single` bench). Which of those moves the knee hasn't been tested, so read the anchor above as a measurement of that rig and config, not a rule for TP=2. The same rig's Strata peer layout ([#1745](https://github.com/noonghunna/club-3090/issues/1745), two cards but not TP) also tracked the primary card's cap up to about 300W.
 
 The missing cell is `--load-mode decode-concurrent` on the same TP=2 service. That sweep would show whether batching creates enough compute pressure to move the dual-card knee upward.
 
@@ -523,7 +544,7 @@ Reported + diagnosed by [@mgabor3141](https://github.com/noonghunna/club-3090/is
 
 WSL2's container CUDA context consumes **~1.31 GiB before vLLM's profiler runs** — the Windows display driver, CUDA runtime, and WDDM overhead reserve memory that's invisible to `nvidia-smi --query-gpu=memory.used` at idle but locked in once the container starts.
 
-This means the shipped `gpu_memory_utilization` defaults (0.92 for single, 0.95 for `long-text.yml`) crash before model load with `ValueError: gpu_memory_utilization too high`. Cross-rig validated by [@easel on 2× WSL2 5090 Laptop machines](https://github.com/noonghunna/club-3090/issues/102#issuecomment-4414111137):
+This means any shipped compose whose `gpu_memory_utilization` default is above ~0.94 (about a third of the vLLM composes default to 0.95) crashes before model load with `ValueError: gpu_memory_utilization too high`. Cross-rig validated by [@easel on 2× WSL2 5090 Laptop machines](https://github.com/noonghunna/club-3090/issues/102#issuecomment-4414111137):
 
 | `gpu_memory_utilization` | 24 GB card | Result |
 |---|---|---|
@@ -533,7 +554,7 @@ This means the shipped `gpu_memory_utilization` defaults (0.92 for single, 0.95 
 
 **Formula**: `safe_util = (vram_total_gib - 1.31) / vram_total_gib`. On 24 GB cards that's 0.945. The overhead is variable (idle reports as low as ~300 MiB) but the upper bound is consistent across rigs.
 
-**Recommendation**: drop `GPU_MEMORY_UTILIZATION=0.94` in your `.env` when running on WSL2. The shipped composes' defaults (0.92 / 0.95) are calibrated for headless Linux and can crash on WSL2 at the higher value.
+**Recommendation**: on WSL2, launch a compose whose default is above 0.94 with `GPU_MEMORY_UTILIZATION=0.94 bash scripts/switch.sh <slug>`. The shipped composes' defaults (mostly 0.92 or 0.95) are calibrated for headless Linux, and the higher ones can crash on WSL2. Set it per launch rather than saving it: a saved `GPU_MEMORY_UTILIZATION` applies to every vLLM compose, including the many that default lower, and would raise them.
 
 ### TDR — kernel-timeout watchdog
 
@@ -582,19 +603,19 @@ Setting `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` resolves the crash. 
 
 Known occurrences:
 
-- JusefPol — NVLink-wired dual-3090 setups (PR #31). NVLink rigs can hit this; set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in `.env` (the dual composes default it on; the old `dual-nvlink*.yml` variants are retired — NVLink is auto-detected at boot via `NVLINK_MODE`).
+- JusefPol — NVLink-wired dual-3090 setups (PR #31). NVLink rigs can hit this; save `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` as a setting (see Override below; the dual composes default it on; the old `dual-nvlink*.yml` variants are retired — NVLink is auto-detected at boot via `NVLINK_MODE`).
 - club-3090 issue (this PR, 2026-05-06) — single-card RTX 3090 Ti on WSL2, driver 596.36, vLLM nightly `01d4d1ad` (the v7.72.2-uplift pin).
 
 #### Override
 
-All single-card and PCIe dual-card composes now expose `PYTORCH_CUDA_ALLOC_CONF` as a `${...}` override knob. Drop a `.env` next to the compose file (or export the var in your shell):
+All single-card and PCIe dual-card composes now expose `PYTORCH_CUDA_ALLOC_CONF` as a `${...}` override knob. On WSL2, `setup.sh` saves `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` to your [settings](FAQ.md#where-are-my-settings-saved-and-how-do-i-change-one) for you, unless `PYTORCH_CUDA_ALLOC_CONF` is already set. Anywhere else, set it yourself:
 
 ```sh
-# models/qwen3.6-27b/vllm/compose/.env
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
+bash scripts/settings.sh set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False           # every vLLM launch
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False bash scripts/switch.sh <slug>          # one launch
 ```
 
-Then `docker compose up -d` as usual. No edits to tracked files needed.
+No edits to tracked files needed. Older versions of this page said to put it in `models/qwen3.6-27b/vllm/compose/.env`. Nothing reads that file: docker compose looks for `.env` only in the compose file's own directory (`<topology>/<quant>/`). If you have one, move its lines into your settings and delete it.
 
 #### Possible secondary effect on weight-load time
 
@@ -606,31 +627,31 @@ A third runtime failure mode separate from TDR + `expandable_segments`: at ~50-6
 
 **Workaround**: pass `--enforce-eager` to vLLM, which disables CUDA graphs and frees the activation memory the cliff was contesting. Tradeoff: ~20-30% TPS reduction in exchange for stable long-context behavior.
 
-Since 2026-05-07 ([PR #99](https://github.com/noonghunna/club-3090/pull/99) by @easel) all qwen3.6-27b vLLM composes expose `VLLM_ENFORCE_EAGER` as an env-var hook so you can enable the flag from gitignored `.env` instead of editing tracked files:
+Since 2026-05-07 ([PR #99](https://github.com/noonghunna/club-3090/pull/99) by @easel) all qwen3.6-27b vLLM composes expose `VLLM_ENFORCE_EAGER` as an env-var hook so you can enable the flag without editing tracked files:
 
 ```sh
-# models/qwen3.6-27b/vllm/compose/.env
-VLLM_ENFORCE_EAGER=1
+VLLM_ENFORCE_EAGER=1 bash scripts/switch.sh <slug>      # one launch
+bash scripts/settings.sh set VLLM_ENFORCE_EAGER=1       # every vLLM launch, each paying the TPS cost
 ```
 
-Then `docker compose up -d` as usual. The bash entrypoint expands `${VLLM_ENFORCE_EAGER:+--enforce-eager}` only when the var is non-empty, so desktop users with no `.env` see zero behavior change.
+The bash entrypoint expands `${VLLM_ENFORCE_EAGER:+--enforce-eager}` only when the var is non-empty, so leaving it unset changes nothing. Any non-empty value turns it on, `0` included; `bash scripts/settings.sh unset VLLM_ENFORCE_EAGER` removes a saved one.
 
-### Combined WSL2 / laptop `.env` template
+### Combined WSL2 / laptop settings
 
-Three overrides commonly land together on WSL2 / laptop rigs (5090 Laptop validated 2026-05-07 by @easel). Drop this into `models/qwen3.6-27b/vllm/compose/.env`:
+Three overrides commonly land together on WSL2 / laptop rigs (5090 Laptop validated 2026-05-07 by @easel):
 
 ```sh
-# WSL2 boot overhead caps safe gpu_memory_utilization at ~0.94 (vs 0.95 desktop default)
-GPU_MEMORY_UTILIZATION=0.94
+# expandable_segments:True crashes weight repack on WSL2 driver 596.36.
+# Saved: applies to every vLLM launch (setup.sh already saves expandable_segments:False on WSL2)
+bash scripts/settings.sh set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,max_split_size_mb:512
 
-# expandable_segments:True crashes weight repack on WSL2 driver 596.36
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,max_split_size_mb:512
-
-# Disable CUDA graphs — Cliff 2 GDN-spike workaround (~20-30% TPS cost, stable >50K ctx)
-VLLM_ENFORCE_EAGER=1
+# WSL2 boot overhead caps safe gpu_memory_utilization at ~0.94 (only matters for a compose
+# whose default is higher); eager disables CUDA graphs — the Cliff 2 GDN-spike workaround
+# (~20-30% TPS cost, stable >50K ctx). Per launch:
+GPU_MEMORY_UTILIZATION=0.94 VLLM_ENFORCE_EAGER=1 bash scripts/switch.sh <slug>
 ```
 
-All three are `${VAR}`-interpolated by docker-compose at boot, so adding/removing any of them needs only an `.env` edit + recreate.
+All three are read when the container is created, so a change takes effect at the next launch. Older versions of this page put all three in `models/qwen3.6-27b/vllm/compose/.env`, which nothing reads (see Override above).
 
 ### Additional WSL2 considerations
 

@@ -112,12 +112,14 @@ _ALLOW_EXACT = frozenset(
 # appear constantly and enumerating them would rot; _NAME_VETO covers the
 # credential-shaped members that live inside them.
 _ALLOW_PREFIX = (
+    "FLASH_",       # QEngine's Flash-Next engine (FLASH_MAX_SEQS, FLASH_KV, FLASH_PAR, …)
     "GENESIS_",
     "GGML_",
     "LLAMA_ARG_",
     "LLAMA_GRAPH_",
     "LMCACHE_",
     "NCCL_",
+    "QE_",          # QEngine's own (QE_MAX_SEQS, QE_REASONING_EFFORT, …); QE_API_KEY stays vetoed
     "SGLANG_",
     "TORCHDYNAMO_",
     "TORCHINDUCTOR_",
@@ -415,13 +417,14 @@ def engine_profile_image(root, engine_id):
     """`install.spec` for an engine id — the image the LAUNCHERS inject.
 
     Plain-text parse, no PyYAML (same constraint as the launcher table path).
-    The file basename is not the id for every profile (llama-cpp-mainline.yml
-    declares `id: llama-cpp-local`), so match on the declared `id:`.
+    Matches on the declared `id:` rather than the file name, so a misnamed profile
+    still resolves (the profile-filename catalog rule flags one).
     """
     d = Path(root) / "scripts" / "lib" / "profiles" / "engines"
     if not d.is_dir():
         return None
-    for path in sorted(d.glob("*.yml")):
+    # engines/_archived/: retired engines, which a deprecated slug may still run
+    for path in sorted(d.glob("*.yml")) + sorted((d / "_archived").glob("*.yml")):
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -488,17 +491,47 @@ def resolve_slug(root, container, info):
     return None, None, None, "container carries no docker-compose project labels (started by `docker run`, or by hand)"
 
 
-def render_recipe(root, compose_path, container):
+# Knobs switch.sh SIZES FOR THIS HOST before every launch, and that depend on the host
+# alone. The recipe is compared as the launcher would start it here, not as a bare
+# `docker compose up` would — otherwise a stock CPU-offload launch reads as modified:
+# #1547 was flagged "Entrypoint differs" + "THREADS 32 vs (unset)" for nothing but
+# switch.sh's own `nproc/2`. Only host-deterministic resolvers belong here. The
+# residency and CPU-MoE split resolvers size from FREE VRAM at boot, which the running
+# model has since consumed, so they cannot be reproduced and are deliberately left out.
+_HOST_SIZED = (("resolve_offload_threads", "THREADS"),)
+
+
+def launcher_host_env(root, compose_path):
+    """{VAR: value} the launcher's host-deterministic resolvers set for this compose."""
+    full = Path(root) / compose_path
+    libs = [Path(root) / "scripts" / "lib" / "compose-meta.sh", Path(root) / "scripts" / "preflight.sh"]
+    if not full.is_file() or not all(l.is_file() for l in libs):
+        return {}
+    clean = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")}
+    out = {}
+    for fn, var in _HOST_SIZED:
+        script = ('source "$1" >/dev/null 2>&1; source "$2" >/dev/null 2>&1; '
+                  'declare -F %s >/dev/null || exit 0; unset %s; %s "$3" >/dev/null 2>&1; '
+                  'printf "%%s" "${%s:-}"' % (fn, var, fn, var))
+        rc, val, _ = _run(["bash", "-c", script, "_", str(libs[0]), str(libs[1]), str(full)], env=clean)
+        if rc == 0 and val.strip():
+            out[var] = val.strip()
+    return out
+
+
+def render_recipe(root, compose_path, container, host_env=None):
     """The shipped recipe re-rendered in a CLEAN environment.
 
     `env -i` + `--env-file /dev/null` is the whole point: every `${VAR:-default}`
     falls to its DEFAULT, so what comes back is the recipe as shipped, not the
-    recipe as this rig happens to be configured.
+    recipe as this rig happens to be configured. `host_env` (launcher_host_env) adds
+    only what switch.sh itself sizes for this host, never a user setting.
     """
     full = Path(root) / compose_path
     if not full.is_file():
         return None, "recipe not found on disk: %s" % compose_path
     clean = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")}
+    clean.update(host_env or {})
     rc, out, err = _run(
         ["docker", "compose", "--env-file", "/dev/null", "-f", str(full), "config", "--format", "json"],
         env=clean,
@@ -583,6 +616,18 @@ _DUMP_PATTERNS = {
              r"GPU KV cache size:", r"Maximum concurrency for"),
     "llamacpp": (r"^system_info:", r"^build:", r"^main: ", r"llama_context:",
                  r"llama_kv_cache", r"^srv .*params"),
+    # QEngine (#2103) states what it resolved at boot, in the same words on both of its engines:
+    # the pool, the host-RAM split, the parallel mode and the per-effort thinking budget. The 27B
+    # and Flash-Next word the per-card and slot lines differently (`KV pool:` / `GPU0: weights …`
+    # against `[qflash] N sequence slots` / `[qflash] GPU0: … weights+state`); each is anchored,
+    # so the 27B's `GPU0: attn q[…]` layout lines stay out. Its `env:` line is NOT read here: it
+    # prints the container's whole engine env verbatim, past the allowlist above, which shows
+    # the FLASH_ / QE_ knobs instead.
+    "qengine": (r"^==== qengine server start: ", r"^argv: ", r"^model \S+ \(",
+                r"^sampling defaults, ", r"^KV pool: ", r"^GPU[0-9]+: weights [0-9.]+ GB",
+                r"^\[qflash\] [0-9]+ sequence slots", r"^\[qflash\] GPU[0-9]+: [0-9.]+ GB weights\+state",
+                r"^(\[qflash\] )?host RAM plan: ", r"^context: requested ",
+                r"^engine parallel mode: ", r"^thinking budget by effort: "),
 }
 # The keys worth surfacing from SGLang's one-line `server_args=` dump (~8 KB on
 # one line — see the size argument in #1265). The dump has two shapes:
@@ -796,7 +841,14 @@ def render(root, container, kind, full_engine_args):
         if rcgit == 0 and gout.strip():
             add("- ⚠️ **The local copy of this recipe has uncommitted modifications** — "
                 "the diff below is against the WORKING-TREE recipe, not the shipped one.")
-        chosen, rerr = render_recipe(root, compose_path, container)
+        host_env = launcher_host_env(root, compose_path)
+        chosen, rerr = render_recipe(root, compose_path, container, host_env)
+        if host_env:
+            add("- **Compared as the launcher starts it on this host with no user settings:** "
+                "%s — switch.sh sizes %s for this host before every launch, so a matching "
+                "value is not a user change; a different one is listed below."
+                % (", ".join("`%s=%s`" % kv for kv in sorted(host_env.items())),
+                   "it" if len(host_env) == 1 else "them"))
         if chosen is None:
             add("- ⚠️ **Recipe diff unavailable:** %s" % rerr)
             add("- Nothing to diff against, so the flags are reported raw instead:")

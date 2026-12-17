@@ -9,7 +9,7 @@
 #              ⭐ KV GROWS ON ONLY 12 OF 48 BLOCKS (`full_attention_interval=4`,
 #              indices 3,7,11…). `attention.compress_ratios` is a 48-entry array
 #              confirming it. Sizing KV off block_count over-predicts the pool 4x.
-#   Engine:    llamacpp-club3090 v1.5-rc0 (leloch's MoE expert cache + our L1/L3/E
+#   Engine:    llamacpp-club3090 v1.6-rc0 (leloch's MoE expert cache + our L1/L3/E
 #              ports; `qwen4exp` is UPSTREAM in the b10675 base, not vendored
 #              (ggml-org/llama.cpp#27742 merged as 6c84c7d5 — vendor DROPPED))
 #   Topology:  Dual 3090 PCIe (layer-split -ts 1,1, no NVLink)
@@ -24,10 +24,14 @@
 #              machinery at all.
 #   KV:        q8_0 (KV_TYPE, needs -fa on). MEASURED: KV −47%, cache slots
 #              +31.8%, decode neutral vs fp16. q8 is the serving-grade floor.
-#   Thinking:  ✅ ON by default (template: `enable_thinking` undefined ⇒ true).
-#              Disable per request with chat_template_kwargs {enable_thinking:false}.
+#   Thinking:  OFF by default: this compose ships the instruct row (`--reasoning off`).
+#              THINKING=1 (or ENABLE_THINKING=true) turns it on server-wide; per request,
+#              chat_template_kwargs {enable_thinking: true | false}. (The template alone
+#              would think: `enable_thinking` undefined ⇒ true.)
 #              REASONING_EFFORT is per-request, not a compose flag. Valid values
-#              are ONLY xhigh (default) | medium | low — anything else RAISES.
+#              are xhigh (default) | medium | low, plus minimal -> low and max -> xhigh,
+#              which the vendored template clamps (qwen3.8-27b/llama-cpp/patches/
+#              qwen38-gguf-reasoning-effort-template) — anything else RAISES (a top-level `none` is not passed to the template and runs xhigh).
 #              ⚠️⚠️ `high` is SILENTLY REMAPPED TO xhigh by the template, so a
 #              "high" request costs full xhigh reasoning. Read from the GGUF's
 #              own chat_template, not a model card.
@@ -51,12 +55,11 @@
 #     • UNMERGED ENGINE **and** UNMERGED ARCH. Stock llama.cpp cannot
 #       load this model — mainline has zero hits for `qwen4exp`. This
 #       slug pins a fork image; it cannot be reproduced with stock.
-#     • ⭐⭐ `--no-mmap` IS REQUIRED AND CORRECT — do NOT remove it.
-#       ⚠️ LEARNINGS.md's header index still carries the DISPROVEN
-#       "corrupts this model" claim. Rationale + the real cause:
-#       learnings/qwen3.8-flash-next.md.
+#     • ⭐⭐ `--load-mode none` (no mmap; it replaces `--no-mmap`) IS REQUIRED AND
+#       CORRECT — do NOT remove it. The old "no-mmap corrupts this model" claim was
+#       our n_copies==1 scheduler race, fixed in this engine's builds.
 #     • QUALITY IS UNTESTED. No 8-pack has been run at any context.
-#       Stays 🐣 until an 8-pack + soak-continuous pass.
+#       Stays 🧪 until an 8-pack + soak-continuous pass.
 #     • ⚠️ COLD-START TAX: the first request after boot is slow while
 #       the expert pool fills. Do not benchmark it.
 #     • ⚠️ Expert BYTE-SIZE (900–1,700 KiB here) is the master variable
@@ -78,8 +81,9 @@ services:
   llama-cpp-qwen38-flash-next-q4kxl-moecache:
     # Digest-pinned, not tag-pinned: tags move, digests do not (#940 precedent).
     # The engine profile is authoritative for this pin; keep them in step.
-    # This digest is v1.5-rc0: image.revision=d9cc8af98 (asserted == branch tip), version=moecachev1.5-rc0,
-    # built 2026-08-29 from stack/club3090-moecachev1.5 on mainline base b10675.
+    # This digest is v1.6-rc0: image.revision=d9cc8af98 (asserted == branch tip), version=moecachev1.6-rc0,
+    # built 2026-08-31 from stack/club3090-moecachev1.6 (v1.5 + the glm5next indexer key cache, same
+    # mainline base b10675). Corrected 2026-10-13: these two lines said v1.5-rc0, read off the image's labels.
     # ⚠️ CORRECTED 2026-08-29: this line previously claimed e0a208949 /
     #    stack/club3090-moe-cache — that is the OLD sha256:17824d44 image (still
     #    pinned by the DeepSeek slugs), NOT what this compose runs. Verify with
@@ -88,7 +92,7 @@ services:
     #    /opt/ai/moecache-releases.md.
     image: ${LLAMACPP_CLUB3090_IMAGE:-ghcr.io/noonghunna/llamacpp-club3090@sha256:69b833eea9266707cd9853fc8041348a59e2403a1e763822db5c2a46484db72b}
     container_name: ${ESTATE_CONTAINER:-llama-cpp-qwen38-flash-next-q4kxl-moecache}
-    restart: unless-stopped
+    restart: ${CLUB3090_RESTART:-unless-stopped}
     # Reap orphaned children. Without this, a wedged llama-server becomes a
     # <defunct> PID 1 child that docker CANNOT kill ("PID N is zombie and can
     # not be killed. Use the --init option"), and it keeps holding GPU memory
@@ -100,6 +104,9 @@ services:
       - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8122}}:8080"
     volumes:
       - "${MODEL_DIR:-../../../../../../models-cache}:/models:ro"
+      # The GGUF's own chat template plus two effort clamps (minimal -> low, max -> xhigh), shared
+      # with the qwen3.8-27b llama.cpp slugs: this GGUF embeds the byte-identical template.
+      - ../../../../../qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/chat_template.jinja:/etc/qwen38-gguf-chat-template.jinja:ro
     environment:
       # Drafter toggle - docker forwards only what is declared here.
       # Expert-cache tuning — every value MEASURED on 2×24 GB, see Caveats.
@@ -176,6 +183,7 @@ services:
       # ⚠️ BARE FORM ON PURPOSE — `- VAR=${X:-}` would forward an EMPTY string and
       # defeat the `${VAR:-default}` fallbacks in the entrypoint above.
       - THINKING
+      - ENABLE_THINKING
       - SPEC
       - SPEC_N
       - NGRAM_N_MIN
@@ -192,7 +200,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${ESTATE_GPUS:-0,1}']
+              device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1}}']
               capabilities: [gpu]
     # ⚠️ LIST FORM, NOT a folded `command: >-` string — REQUIRED, not style.
     # Docker Compose's command-line parser REJECTS `(gate|up|down)` inside a
@@ -250,14 +258,34 @@ services:
         # The card publishes TWO rows; they live in the registry as
         # `sampler_profiles` and are DERIVED here, not hardcoded as a third copy
         # (test-compose-sampler-profiles enforces that).
-        # THIS COMPOSE SHIPS INSTRUCT as the default, matching qwen3.8-27b: the
-        # template would otherwise default enable_thinking=true AND
-        # reasoning_effort=xhigh, which is very expensive for serving.
+        # THIS COMPOSE SHIPS INSTRUCT as the default. (qwen3.8-27b's llama.cpp slugs
+        # did too until their 2026-09-01 flip to thinking.) The template would
+        # otherwise default enable_thinking=true AND reasoning_effort=xhigh, which is
+        # very expensive for serving.
         # THINKING=1 selects the thinking row (llama.cpp dialect — the vLLM
         # composes use the ENABLE_THINKING spelling). Explicit TEMP/TOP_P/PRESENCE_PENALTY
         # still win in BOTH branches.
         # ⚠️ `--reasoning off` is what passes enable_thinking:false to the
         #    template; it is the engine-supported control, not a kwargs hack.
+        # ENABLE_THINKING (club-3090's standard switch: true | false) picks the same row: true
+        # selects the thinking row, false keeps the instruct row. THINKING / REASONING are this
+        # compose's own names and win when set; a boot note says so when they disagree.
+        case "$${ENABLE_THINKING:-}" in
+          ""|true|false) ;;
+          *) echo "[thinking] ENABLE_THINKING='$${ENABLE_THINKING}' must be true or false." >&2; exit 1 ;;
+        esac
+        if [ "$${ENABLE_THINKING:-}" = true ]; then
+          if [ -z "$${THINKING:-}" ]; then
+            THINKING=1
+          elif [ "$${THINKING}" = 0 ]; then
+            echo "[thinking] THINKING=0 wins over ENABLE_THINKING=true (this compose's own name)" >&2
+          fi
+        elif [ "$${ENABLE_THINKING:-}" = false ] && [ -n "$${THINKING:-}" ] && [ "$${THINKING}" != 0 ]; then
+          echo "[thinking] THINKING=$${THINKING} wins over ENABLE_THINKING=false (this compose's own name)" >&2
+        fi
+        if [ -n "$${ENABLE_THINKING:-}" ] && [ -n "$${REASONING:-}" ]; then
+          echo "[thinking] REASONING=$${REASONING} sets --reasoning itself (this compose's own name); ENABLE_THINKING=$${ENABLE_THINKING} picks the sampler row" >&2
+        fi
         if [ -n "$${THINKING:-}" ] && [ "$${THINKING}" != "0" ]; then
           _reason="$${REASONING:-on}"
           _temp="$${TEMP:-1.0}"; _topp="$${TOP_P:-0.95}"; _pres="$${PRESENCE_PENALTY:-0.0}"
@@ -316,6 +344,10 @@ services:
       - '8080'
       - '--alias'
       - 'qwen3.8-flash-next'
+      # Without the vendored template, reasoning_effort minimal / max return HTTP 500 whenever
+      # thinking is on. See qwen3.8-27b/llama-cpp/patches/qwen38-gguf-reasoning-effort-template/.
+      - '--chat-template-file'
+      - '/etc/qwen38-gguf-chat-template.jinja'
       # Slots. ⚠️ `-np N` SPLITS `-c` into ctx/N per slot, so the pool and the
       # compute buffer change with it — a concurrency A/B must re-measure, not
       # reuse single-stream rows. Default 1 keeps shipped behaviour identical.

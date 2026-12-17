@@ -14,6 +14,8 @@ Contracts wrapped (all READ-only, safe to call live):
   - ``scripts/gpu-mode.sh --list-modes --json``        → estate_state (scene catalog)
   - ``scripts/health.sh`` (text)                       → estate_state (Doctor read)
   - core ``detect_endpoint`` / ``get_gpu_info``        → estate_state / containers / reconcile
+  - ``scripts/lib/launch_settings.py`` (in-process)     → launch_settings (the form's rows)
+    + ``docker ps`` / ``docker inspect`` (knob env only) → what a running container got
 
 WRITES (serve / scene_switch / set_default / clear_default / estate_down /
 container_action) are WIRED as ``ActionPlan`` builders + an ``execute_action``
@@ -44,9 +46,12 @@ from club3090_tui_core.detect import (
     get_gpu_info as core_get_gpu_info,
     match_target_to_registry,
 )
+from club3090_tui_core.engine_auth import get_with_engine_key
 from club3090_tui_core.registry import VariantRow, parse_variant_rows
 from club3090_tui_core.runner import CoreRunState, SubprocessRunner
 
+from . import launch_settings_store as _launch
+from . import settings_store as _settings
 from .data import (
     ActionPlan,
     ArtifactInventory,
@@ -124,8 +129,9 @@ DEFAULT_CARD = "rtx-3090"
 # (``<root>/<subdir>``), the SAME convention setup.sh uses for ``${MODEL_DIR}``
 # (NO extra ``huggingface`` segment appended by us).  On this rig that's
 # ``/mnt/models/huggingface`` (``/mnt/models`` is the volume; ``/mnt/models/gguf``
-# is a back-compat symlink → ``huggingface``).  Resolution prefers the repo .env
-# (the shared config setup.sh reads) over this default — see weights_model_dir.
+# is a back-compat symlink → ``huggingface``).  Resolution prefers the club-3090
+# settings (MODEL_DIR, the value setup.sh / switch.sh read) over this default —
+# see weights_model_dir.
 # SAFE to surface (it's the model dir, not a secret).
 MODEL_DIR = "/mnt/models/huggingface"
 
@@ -185,6 +191,19 @@ STUDIO_VOICE_GPU_NEED_MIB = 14000
 # The director container — placement-aware (STUDIO_DIRECTOR_DEVICE); a Containers-pane
 # start must honor that knob, not the GPU0 compose default. See director_compose_env.
 STUDIO_DIRECTOR_CONTAINER = "studio-director"
+
+# `docker compose --env-file <this>` in a plan's cmd stands for the resolved
+# club-3090 settings (club-3090#1466). A plan is built when it is shown and may
+# never run, so the file is written only when the command starts
+# (_start_raw_logged): a 0600 temp file from the loader, removed when the run
+# ends — or the flag is dropped when nothing is configured, as gpu-mode.sh does.
+SETTINGS_ENV_FILE = "<club-3090-settings>"
+# `env CLUB3090_LITELLM_ROUTE_KEYS=<this>` before the gateway's compose stands for a
+# 0600 file of the keys this rig's own gateway routes use (scripts/lib/litellm_local.py:
+# only those, not all of secrets.env). Written when the command starts and removed
+# when it ends, like SETTINGS_ENV_FILE; dropped when no route needs a saved key.
+ROUTE_KEYS_VAR = "CLUB3090_LITELLM_ROUTE_KEYS"
+ROUTE_KEYS_FILE = "<club-3090-gateway-route-keys>"
 
 # Nested studio sidecars: container-name → services/studio/<subdir> basename. The
 # container suffix usually equals the subdir, EXCEPT the director (container
@@ -525,6 +544,12 @@ class CockpitData:
         # own READY_TIMEOUT is already 600s, so a TTL near that would prune a
         # still-booting claim; keep it well above a worst-case boot.
         self._claim_ttl = 1800.0  # seconds
+        # True once c3 itself put the saved HF token into os.environ (launch or
+        # Settings), so a later Settings save may replace it; a token the user's
+        # shell exported is never overridden (the shell wins, as in every script).
+        self._hf_token_injected = False
+        # Removal tasks for the settings env files handed to docker compose.
+        self._env_file_tasks: set = set()
 
     def set_logging_enabled(self, enabled: bool) -> None:
         """Apply the master switch to read and non-download write runners."""
@@ -546,8 +571,13 @@ class CockpitData:
         """Start a non-download stream, teeing it when master logging is on.
 
         Callback values are never serialized.  In particular, ``env`` is passed
-        to the child only and is intentionally absent from the log.
+        to the child only and is intentionally absent from the log.  A
+        :data:`SETTINGS_ENV_FILE` placeholder in ``cmd`` becomes the settings
+        env file here (its path is logged, never its contents).
         """
+        cmd, env_file = self._materialize_settings_env_file(cmd)
+        cmd, keys_file = self._materialize_route_keys_file(cmd)
+        temp_files = [p for p in (env_file, keys_file) if p is not None]
         existing_event = getattr(runner, "_on_event", None)
         existing_line = getattr(runner, "_on_line", None)
         existing_complete = getattr(runner, "_on_complete", None)
@@ -584,14 +614,86 @@ class CockpitData:
                 on_complete=complete,
             )
         try:
-            return await runner.start_raw(cmd, env=env, run_type=run_type, parser=parser)
-        except Exception:
+            state = await runner.start_raw(cmd, env=env, run_type=run_type, parser=parser)
+        except BaseException:
             runner.set_callbacks(
                 on_event=existing_event,
                 on_line=existing_line,
                 on_complete=existing_complete,
             )
+            for path in temp_files:
+                self._remove_env_file(path)
             raise
+        for path in temp_files:
+            task = asyncio.create_task(self._remove_env_file_when_done(path, state))
+            self._env_file_tasks.add(task)
+            task.add_done_callback(self._env_file_tasks.discard)
+        return state
+
+    # ── the settings env file for `docker compose --env-file` (#1466) ───────────
+
+    def _materialize_settings_env_file(self, cmd: list[str]) -> tuple[list[str], Optional[Path]]:
+        """Replace the :data:`SETTINGS_ENV_FILE` placeholder with a fresh 0600
+        file of the resolved settings (the loader's ``write_compose_env_file``),
+        or drop it with its ``--env-file`` flag when nothing is configured or the
+        file can't be written — docker compose then reads the compose dir's own
+        ``.env``, as it would have without c3."""
+        if SETTINGS_ENV_FILE not in cmd:
+            return list(cmd), None
+        out = list(cmd)
+        i = out.index(SETTINGS_ENV_FILE)
+        try:
+            path = _settings.compose_env_file(self.repo_root)
+        except Exception:
+            path = None
+        if path is None:
+            del out[i - 1 if i > 0 and out[i - 1] == "--env-file" else i:i + 1]
+        else:
+            out[i] = str(path)
+        return out, path
+
+    def _materialize_route_keys_file(self, cmd: list[str]) -> tuple[list[str], Optional[Path]]:
+        """Replace the :data:`ROUTE_KEYS_FILE` placeholder with a fresh 0600 file of
+        the keys this rig's own gateway routes use, or drop the assignment (and an
+        ``env`` it leaves bare) when no route needs a saved key or the file can't be
+        written — compose then loads only the older services/litellm/local.env."""
+        token = f"{ROUTE_KEYS_VAR}={ROUTE_KEYS_FILE}"
+        if token not in cmd:
+            return list(cmd), None
+        out = list(cmd)
+        i = out.index(token)
+        try:
+            path = _settings.route_keys_file(self.repo_root)
+        except Exception:
+            path = None
+        if path is None:
+            del out[i]
+            if out[:1] == ["env"] and len(out) > 1 and "=" not in out[1]:
+                del out[0]
+        else:
+            out[i] = f"{ROUTE_KEYS_VAR}={path}"
+        return out, path
+
+    @staticmethod
+    def _remove_env_file(path: Optional[Path]) -> None:
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    async def _remove_env_file_when_done(self, path: Path, state: Any) -> None:
+        """Delete the settings env file once the command that reads it has
+        finished (it holds tokens). A state without a completion signal can't be
+        waited on, so its file goes at once; the claim TTL bounds the wait."""
+        done = getattr(state, "done", None)
+        try:
+            if done is not None and not getattr(state, "is_finished", False):
+                await asyncio.wait_for(done.wait(), timeout=self._claim_ttl)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._remove_env_file(path)
 
     # ── small JSON helper ──────────────────────────────────────────────────────
 
@@ -825,9 +927,10 @@ class CockpitData:
                 "  fix: run `bash scripts/setup.sh` once in a terminal (it offers an isolated install),",
                 "  or:  pipx install 'huggingface-hub[hf_transfer]' && pipx ensurepath",
             ]
-        if not os.environ.get("HF_TOKEN") and not self._hf_token_file().exists():
+        if not self.hf_token() and not self._hf_token_file().exists():
             notes.append(
-                "ℹ preflight: no HF token found (env HF_TOKEN / ~/.cache/huggingface/token) — "
+                "ℹ preflight: no HF token found (HF_TOKEN in the shell or your club-3090 "
+                "settings, or ~/.cache/huggingface/token) — "
                 "gated repos will fail with 401; set one in [S] Settings."
             )
         return blockers, notes
@@ -895,6 +998,7 @@ class CockpitData:
         # now uses).  This is the cockpit↔scripts single-source-of-truth seam.
         root = self.weights_model_dir()
         env["MODEL_DIR"] = root
+        self._apply_hf_token(env)
         comp_keys = [c if ":" in c else f"{model}:{c}" for c in (companions or []) if c]
         if comp_keys:
             env["WEIGHT_EXTRA_KEYS"] = " ".join(comp_keys)
@@ -928,6 +1032,7 @@ class CockpitData:
         env = dict(os.environ)
         env["MODEL_DIR"] = self.weights_model_dir()
         env["COMFYUI_MODELS_DIR"] = self.comfyui_models_dir()
+        self._apply_hf_token(env)
         env.setdefault("HF_HOME", str(Path(self.weights_model_dir()) / ".cache" / "huggingface"))
         log = DownloadLog("studio", plan.cmd)
         emit = self._tee(on_line, log)
@@ -947,40 +1052,117 @@ class CockpitData:
         except Exception:
             pass
 
-    def _dotenv_model_dir(self) -> str:
-        """``MODEL_DIR`` from the repo ``.env`` — the SHARED config setup.sh reads.
+    # ── settings (club-3090#1466) ────────────────────────────────────────────────
+    # Every setting c3 reads or writes goes through the ONE loader
+    # (scripts/lib/club_config.py, via settings_store): the shell > club3090.env >
+    # secrets.env > the repo .env — the values switch.sh, setup.sh and gpu-mode
+    # resolve. c3 no longer parses or rewrites the repo .env itself.
 
-        Reading it here lets the cockpit resolve the SAME weights root as the
-        scripts (the single-source-of-truth goal) without re-implementing the
-        convention.  ``""`` if the file is absent / unreadable / has no MODEL_DIR."""
-        try:
-            envf = self.repo_root / ".env"
-            if not envf.is_file():
-                return ""
-            for raw in envf.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = raw.strip()
-                if s.startswith("MODEL_DIR=") and not s.startswith("#"):
-                    return s.split("=", 1)[1].strip().strip('"').strip("'")
-        except OSError:
-            return ""
-        return ""
+    def setting(self, key: str) -> Optional[str]:
+        """One setting's effective value (the shell wins), or None."""
+        return _settings.get(key, self.repo_root)
+
+    def setting_source(self, key: str) -> Optional[str]:
+        """Where :meth:`setting` comes from — ``shell``, ``club3090.env``,
+        ``secrets.env`` or ``repo .env`` — or None when nothing sets it."""
+        return _settings.source(key, self.repo_root)
+
+    def saved_setting_source(self, key: str) -> str:
+        """The FILE a setting is saved in (club3090.env / secrets.env / repo
+        .env), ignoring the shell — "" when no file sets it."""
+        hit = _settings.stored(key, self.repo_root)
+        return hit[0] if hit else ""
+
+    def store_settings(self, values: dict[str, str], *, secret: bool = False) -> Path:
+        """WRITE — store settings in club3090.env (``secret`` → secrets.env, mode
+        0600) through the one writer; returns the file. The repo .env is left
+        alone: it is read last, so the stored value wins over an old copy there.
+        Raises ``settings_store.SettingsError`` (names the key, never the value)."""
+        return _settings.save(values, secret=secret)
+
+    # ── launch settings (club-3090#1465, phase 3d) ───────────────────────────────
+    # The per-slug launch knobs through the ONE resolver (scripts/lib/
+    # launch_settings.py, via launch_settings_store) — the values, sources and
+    # refusals of `switch.sh --explain / --set / --unset`. The resolver runs in a
+    # worker thread (it reads the registry and asks engine-kind.sh); the running
+    # container is read with docker ps / docker inspect through the READ runner.
+
+    def loaded_settings(self) -> dict[str, str]:
+        """{key: file} for every setting c3 itself put into its environment —
+        the resolver's ``loaded`` (switch.sh passes CLUB3090_CONFIG_SOURCE), so
+        such a key counts as its file's and not as the shell's. Today that is
+        only the saved HF token applied at start-up / from Settings."""
+        out: dict[str, str] = {}
+        if self._hf_token_injected:
+            hit = _settings.stored("HF_TOKEN", self.repo_root)
+            if hit and os.environ.get("HF_TOKEN") == hit[1]:
+                out["HF_TOKEN"] = hit[0]
+        return out
+
+    async def launch_settings(self, slug: str) -> "_launch.LaunchView":
+        """READ — the slug's launch settings for its next launch, and what a
+        running container of the slug was started with (docker, read-only)."""
+        view = await asyncio.to_thread(
+            _launch.view, slug, self.repo_root, None, self.loaded_settings()
+        )
+        if view.available and view.knobs:
+            await self._attach_running_launch_settings(view)
+        return view
+
+    async def _attach_running_launch_settings(self, view: "_launch.LaunchView") -> None:
+        res = await self._runner.run(
+            ["docker", "ps", "--format", _launch.PS_FORMAT],
+            cwd=str(self.repo_root), timeout=10.0,
+        )
+        if not res.ok:
+            view.running_error = "docker ps failed — can't tell whether the slug is running"
+            return
+        checkable = [k.knob for k in view.knobs if k.in_container_env]
+        for name in _launch.containers_for(view.compose_path, res.stdout, view.slug):
+            if not checkable:
+                view.running.append(_launch.running_state(view, name, ""))
+                continue
+            got = await self._runner.run(
+                ["docker", "inspect", name, "--format", _launch.inspect_format(checkable)],
+                cwd=str(self.repo_root), timeout=10.0,
+            )
+            if not got.ok:
+                view.running.append(_launch.RunningContainer(
+                    name=name, error="docker inspect failed — its settings can't be read"))
+                continue
+            view.running.append(_launch.running_state(view, name, got.stdout))
+
+    async def save_launch_settings(self, slug: str, values: dict[str, str]) -> "_launch.Change":
+        """WRITE — save KEY=VALUE for this slug (slugs.json), exactly as
+        ``switch.sh --set <slug> KEY=VALUE``: the resolver checks every value and
+        refuses in its own words (``Change.problems``). Raises
+        ``launch_settings_store.LaunchSettingsError`` when it can't run at all."""
+        return await asyncio.to_thread(_launch.save, slug, values, self.repo_root)
+
+    async def remove_launch_settings(self, slug: str, keys: list[str]) -> "_launch.Change":
+        """WRITE — remove this slug's own saved values (``switch.sh --unset``)."""
+        return await asyncio.to_thread(_launch.remove, slug, keys, self.repo_root)
+
+    def hf_token(self) -> str:
+        """The effective HF token — the shell's HF_TOKEN (or the saved one c3
+        applied at launch), else the saved settings; "" when none. Passed to
+        download children only; never logged or shown."""
+        return (self.setting("HF_TOKEN") or "").strip()
+
+    def _apply_hf_token(self, env: dict) -> None:
+        """Give a download child the effective HF token (setup.sh, pull.sh and
+        hf_fetch.py read it from their environment)."""
+        tok = self.hf_token()
+        if tok:
+            env["HF_TOKEN"] = tok
 
     def director_device(self) -> str:
-        """The studio director's placement — ``STUDIO_DIRECTOR_DEVICE`` from the repo
-        ``.env`` (``gpu0`` | ``gpu1`` | ``cpu``; default ``gpu0``).  Read by gpu-mode's
-        ``start_studio_director``; the Settings screen edits it via :meth:`set_repo_env_var`."""
-        try:
-            envf = self.repo_root / ".env"
-            if envf.is_file():
-                for raw in envf.read_text(encoding="utf-8", errors="replace").splitlines():
-                    s = raw.strip()
-                    if s.startswith("STUDIO_DIRECTOR_DEVICE=") and not s.startswith("#"):
-                        v = s.split("=", 1)[1].strip().strip('"').strip("'")
-                        if v in ("gpu0", "gpu1", "cpu"):
-                            return v
-        except OSError:
-            pass
-        return "gpu0"
+        """The studio director's placement — ``STUDIO_DIRECTOR_DEVICE`` (``gpu0`` |
+        ``gpu1`` | ``cpu``; default ``gpu0``), resolved like every setting.  Read by
+        gpu-mode's ``start_studio_director``; the Settings screen stores it via
+        :meth:`store_settings`."""
+        v = (self.setting("STUDIO_DIRECTOR_DEVICE") or "").strip()
+        return v if v in ("gpu0", "gpu1", "cpu") else "gpu0"
 
     def director_compose_env(self) -> dict[str, str]:
         """Translate the director placement (:meth:`director_device`) into the compose
@@ -1001,55 +1183,22 @@ class CockpitData:
         return {"DIRECTOR_NGL": "99", "STUDIO_DIRECTOR_CUDA": "0",
                 "STUDIO_DIRECTOR_GPU": "0", "DIRECTOR_THINK_ARGS": ""}
 
-    def set_repo_env_var(self, key: str, value: str) -> bool:
-        """WRITE — upsert ``key=value`` in the repo ``.env`` (the SHARED config gpu-mode
-        and the composes read), preserving every other line.  Updates the first
-        uncommented ``key=`` line in place, else appends; creates the file if absent.
-        Returns True on a successful write."""
-        try:
-            envf = self.repo_root / ".env"
-            lines = (
-                envf.read_text(encoding="utf-8", errors="replace").splitlines()
-                if envf.is_file() else []
-            )
-            out: list[str] = []
-            done = False
-            for raw in lines:
-                st = raw.strip()
-                if st.startswith(f"{key}=") and not st.startswith("#"):
-                    out.append(f"{key}={value}")
-                    done = True
-                else:
-                    out.append(raw)
-            if not done:
-                out.append(f"{key}={value}")
-            envf.write_text("\n".join(out) + "\n", encoding="utf-8")
-            return True
-        except OSError:
-            return False
-
     def weights_model_dir(self) -> str:
         """The WEIGHTS ROOT — the dir that DIRECTLY holds the model subdirs
         (``<root>/<subdir>``), the SAME convention setup.sh uses (no extra
         ``huggingface`` segment — that double-append was the cockpit↔scripts
         divergence this resolves).
 
-        Precedence (highest first): an in-app / persisted value (``_model_dir``,
-        set at launch by ``apply_persisted_settings`` from the ``$MODEL_DIR`` env
-        var or the saved settings, or live by the Settings screen) > the
-        ``$MODEL_DIR`` env var (also covers a bare ``CockpitData`` built outside
-        ``__main__`` — tests / embedding) > ``MODEL_DIR`` in the repo ``.env`` (so
-        the cockpit and setup.sh land on the SAME root) > the bundled default."""
+        Precedence (highest first): an explicit ``_model_dir`` (tests / embedding,
+        or a pre-#1466 c3-settings.json value the store refused, see
+        ``settings_store.fold_in_c3_settings``) > ``MODEL_DIR`` resolved by the
+        loader — the shell, club3090.env, secrets.env, the repo .env, exactly
+        what switch.sh and setup.sh use, so c3 never reports weights they can't
+        find (#1466) > the bundled default."""
         configured = getattr(self, "_model_dir", None)
         if configured:
             return configured
-        env_dir = (os.environ.get("MODEL_DIR") or "").strip()
-        if env_dir:
-            return env_dir
-        dotenv = self._dotenv_model_dir()
-        if dotenv:
-            return dotenv
-        return MODEL_DIR
+        return (self.setting("MODEL_DIR") or "").strip() or MODEL_DIR
 
     # Backup / cruft a user leaves in the model dir when swapping weights (rename
     # the old GGUF to *.bak, etc.).  EXCLUDED from the byte count — otherwise a
@@ -1057,31 +1206,60 @@ class CockpitData:
     # hf's in-progress ``*.incomplete`` staging files are deliberately NOT excluded
     # (they ARE the live download — counting them is what makes the % move).
     _BACKUP_SUFFIXES = (".bak", ".old", ".orig", ".disabled", ".save")
+    # `hf download --local-dir <subdir>` (what setup.sh runs) stages each file as
+    # <subdir>/.cache/huggingface/download/<path>.<etag>.incomplete and moves it into
+    # place when done; older layouts leave <path>.incomplete beside the final file.
+    _HF_STAGING = Path(".cache") / "huggingface" / "download"
 
-    def weights_bytes_on_disk(self, meta: WeightsMeta, *, model_dir: Optional[str] = None) -> int:
-        """Total bytes currently under ``<model_dir>/huggingface/<subdir>`` — the
-        download-progress signal.  0 when the dir is absent.  Backup/cruft files
-        (``*.bak`` / ``*.old`` / ``*.orig`` / ``foo~`` …) are skipped so a leftover
-        old-quant copy can't inflate the count; hf's ``*.incomplete`` staging IS
-        counted so live progress tracks the transfer."""
+    def _weights_globs(self, meta: WeightsMeta, base: Path) -> list[tuple[Path, str]]:
+        g = meta.verify_glob
+        stage = base / self._HF_STAGING
+        return [(base, g), (base, g + ".incomplete"), (base, g + ".*.incomplete"),
+                (stage, g + ".incomplete"), (stage, g + ".*.incomplete")]
+
+    def weights_files_on_disk(
+        self, meta: WeightsMeta, *, model_dir: Optional[str] = None, staging_only: bool = False
+    ) -> set[Path]:
+        """The files that belong to ``meta``: its ``verify_glob`` matches under its subdir
+        plus their in-flight ``*.incomplete`` staging, never the whole subdir (#1508).
+        Variants can share a parent bucket — subdir=glm-5.3-flash-gguf with
+        verify_glob=UD-IQ4_XS/*.gguf, beside the dflash2/ and mmproj/ companions and
+        other quants — and an rglob of the bucket counted all of them, companions twice
+        once the set was summed. Backup/cruft (``*.bak`` / ``*.old`` / ``foo~`` …) is
+        skipped so a leftover old-quant copy can't inflate the count."""
         base = Path(model_dir or self.weights_model_dir()) / meta.subdir
-        if not base.is_dir():
-            return 0
-        total = 0
-        try:
-            for f in base.rglob("*"):
-                try:
-                    if not f.is_file():
-                        continue
+        if not base.is_dir() or not meta.verify_glob:
+            return set()
+        out: set[Path] = set()
+        for root, pattern in self._weights_globs(meta, base):
+            if staging_only and not pattern.endswith(".incomplete"):
+                continue
+            try:
+                for f in root.glob(pattern):
                     name = f.name.lower()
                     if name.endswith(self._BACKUP_SUFFIXES) or name.endswith("~"):
                         continue
-                    total += f.stat().st_size
-                except OSError:
-                    continue
-        except OSError:
-            return 0
+                    if f.is_file():
+                        out.add(f.resolve())
+            except (OSError, ValueError):
+                continue
+        return out
+
+    @staticmethod
+    def _bytes_of(files) -> int:
+        total = 0
+        for f in files:
+            try:
+                total += f.stat().st_size
+            except OSError:
+                continue
         return total
+
+    def weights_bytes_on_disk(self, meta: WeightsMeta, *, model_dir: Optional[str] = None) -> int:
+        """Bytes of ``meta``'s own files on disk (``weights_files_on_disk``) — the
+        download-progress signal.  0 when the dir is absent.  hf's ``*.incomplete``
+        staging IS counted so live progress tracks the transfer."""
+        return self._bytes_of(self.weights_files_on_disk(meta, model_dir=model_dir))
 
     def weights_download_progress(
         self, meta: WeightsMeta, *, model_dir: Optional[str] = None
@@ -1115,17 +1293,50 @@ class CockpitData:
                 metas.append(cm)
         return metas
 
-    def weights_download_progress_set(
+    # An artifact counts as already on disk when its files reach this share of its
+    # size_gb: slack for size_gb rounding (and the GB/GiB mix-ups the registry has had).
+    _COMPLETE_SHARE = 0.97
+
+    def download_complete_at_start(
         self, metas: list[WeightsMeta], *, model_dir: Optional[str] = None
+    ) -> frozenset[tuple[str, str]]:
+        """The (model, variant) of each artifact in the set that is ALREADY on disk when
+        a download starts. ``weights_download_progress_set`` leaves them out of the %,
+        so a slug whose 157 GB core is present shows its 1.8 GB of companions moving
+        0 → 99 instead of a bar frozen at 98-99 % of 158.8 GB (#1508)."""
+        done = set()
+        for m in metas:
+            if m.size_gb and m.size_gb > 0 and self.weights_bytes_on_disk(m, model_dir=model_dir) \
+                    >= self._COMPLETE_SHARE * float(m.size_gb) * 1e9:
+                done.add((m.model, m.variant))
+        return frozenset(done)
+
+    def weights_download_progress_set(
+        self,
+        metas: list[WeightsMeta],
+        *,
+        model_dir: Optional[str] = None,
+        complete_at_start: frozenset = frozenset(),
     ) -> Optional[int]:
-        """Aggregate download progress across a set (core + companions): total
-        bytes-on-disk / total ``size_gb``, capped at 99.  ``None`` when no size is
-        known.  This is the value the cockpit shows for an in-flight download so
-        the % MOVES as each artifact lands (vs the core-only static-99 trap)."""
-        total_size = sum(float(m.size_gb) for m in metas if m.size_gb)
+        """Aggregate download progress across a set (core + companions): bytes of the
+        set's DISTINCT files / total ``size_gb``, capped at 99.  ``None`` when no size
+        is known.  This is the value the cockpit shows for an in-flight download so
+        the % MOVES as each artifact lands (vs the core-only static-99 trap).
+        ``complete_at_start`` (from ``download_complete_at_start``) drops artifacts that
+        were already on disk, unless a re-fetch of one shows up in staging; when that
+        leaves nothing, the whole set counts."""
+        active = [m for m in metas
+                  if (m.model, m.variant) not in complete_at_start
+                  or self.weights_files_on_disk(m, model_dir=model_dir, staging_only=True)]
+        if not active:
+            active = list(metas)
+        total_size = sum(float(m.size_gb) for m in active if m.size_gb)
         if total_size <= 0:
             return None
-        got = sum(self.weights_bytes_on_disk(m, model_dir=model_dir) for m in metas)
+        files: set[Path] = set()
+        for m in active:
+            files |= self.weights_files_on_disk(m, model_dir=model_dir)
+        got = self._bytes_of(files)
         return max(0, min(99, int(got / (total_size * 1e9) * 100)))
 
     def weights_fits_disk(
@@ -1312,26 +1523,16 @@ class CockpitData:
 
     def lan_ip(self) -> str:
         """The rig's LAN IP for user-facing endpoint URLs (F3) — the SAME
-        derivation as the launchers (layer rule, #512 precedence): env LANIP →
-        repo .env `LANIP=` → the shared `c3_lan_ip` helper (subshell-contained;
-        comfyui-paths.sh sets studio paths at source time) → localhost.
+        derivation as the launchers (layer rule, #512 precedence): ``LANIP`` from
+        the shell or the club-3090 settings (the one loader, #1466) → the shared
+        `c3_lan_ip` helper (subshell-contained; comfyui-paths.sh sets studio
+        paths at source time) → localhost.
         Cached for the session (the LAN IP doesn't move under a running TUI)."""
         cached = getattr(self, "_lan_ip_cache", "")
         if cached:
             return cached
-        import os
-        import re
         import subprocess
-        ip = (os.environ.get("LANIP") or "").strip()
-        if not ip:
-            try:
-                m = re.search(
-                    r"^LANIP=(.+)$", (self.repo_root / ".env").read_text(), re.M
-                )
-                if m:
-                    ip = m.group(1).strip()
-            except OSError:
-                pass
+        ip = (self.setting("LANIP") or "").strip()
         if not ip:
             helper = self.repo_root / "services" / "comfyui" / "comfyui-paths.sh"
             if helper.is_file():
@@ -1355,6 +1556,61 @@ class CockpitData:
         if data is None:
             return None, err
         return data, None
+
+    # ── READ/WRITE: a slug's weights folders (#1814) ───────────────────────────────
+    #
+    # scripts/weights.sh owns every rule (which folders a compose mounts, who else
+    # uses them, what a removal may delete and when it must refuse); c3 only shows
+    # its JSON and routes the removal through the confirm gate.  The model dir is
+    # passed explicitly so the script looks where the Catalog's weights column does.
+
+    async def _weights_json(self, args: list[str], timeout: float) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        data, err = await self._run_json(
+            ["bash", "scripts/weights.sh", *args, "--json", "--model-dir", self.weights_model_dir()],
+            timeout=timeout,
+        )
+        if data is None:
+            return None, err
+        if not isinstance(data, dict):
+            return None, "unexpected output from weights.sh"
+        if data.get("error") and "slug" not in data:
+            return None, str(data["error"])
+        return data, None
+
+    async def weights_folders(self, slug: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """``weights.sh show <slug> --json`` — each folder: path, resolved path,
+        state, size, and the other slugs with weights there."""
+        return await self._weights_json(["show", slug], timeout=180.0)
+
+    async def weights_remove_plan(
+        self, slug: str, *, allow_shared: bool = False
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """``weights.sh remove <slug> --dry-run --json`` — exactly what a removal
+        would delete, what it frees, and every refusal.  Deletes nothing."""
+        args = ["remove", slug, "--dry-run"] + (["--allow-shared"] if allow_shared else [])
+        return await self._weights_json(args, timeout=180.0)
+
+    def weights_remove(
+        self, slug: str, *, digest: str, allow_shared: bool = False, summary: str = ""
+    ) -> ActionPlan:
+        """The removal itself (WRITE — confirm-gated, never spawned in tests).
+
+        ``--digest`` pins it to the dry run the user just read: weights.sh
+        recomputes every check and refuses if the plan changed.  No GPU claim, so
+        no reconcile gate, but always a confirm."""
+        if not digest:
+            raise ValueError("weights_remove needs the dry run's digest")
+        cmd = ["bash", "scripts/weights.sh", "remove", slug, "--yes", "--digest", digest,
+               "--model-dir", self.weights_model_dir()]
+        if allow_shared:
+            cmd.append("--allow-shared")
+        return ActionPlan(
+            kind="weights_remove",
+            cmd=cmd,
+            description=summary or f"remove {slug} weights",
+            requires_reconcile=False,
+            requires_confirm=True,
+        )
 
     # ── READ: fit ──────────────────────────────────────────────────────────────────
 
@@ -1474,6 +1730,7 @@ class CockpitData:
         (conftest blocks the real spawn)."""
         env = dict(os.environ)
         env.setdefault("HF_HOME", str(self._bring_hf_home()))
+        self._apply_hf_token(env)
         self._last_swap_compose = ""
         log = DownloadLog(f"bring-{repo.rsplit('/', 1)[-1]}", ["(bring)", repo])
 
@@ -1859,7 +2116,7 @@ class CockpitData:
                 s = _spec(await asyncio.to_thread(
                     _deriver.gguf_facts_from_repo,
                     repo, str(files[0]), _deriver.default_probe_fetcher(),
-                    os.environ.get("HF_TOKEN") or None,
+                    self.hf_token() or None,
                     model_id=repo, weight_gb=size_gb,
                 ))
                 if s:
@@ -2710,8 +2967,9 @@ class CockpitData:
         # scenes (gpu-mode --list-modes --json)
         state.scenes = await self.scenes()
 
-        # doctor (health.sh — text)
-        state.doctor = await self.doctor_read(url=target.url or None)
+        # doctor (health.sh — text), aimed at the detected engine when there is one
+        state.doctor = await self.doctor_read(url=target.url or None,
+                                              container=target.container or None)
 
         # Derived "booting" (EstateState.api_booting): an engine container is up but
         # the API isn't reachable yet → a model is mid-boot. Copy onto doctor.booting
@@ -2725,7 +2983,74 @@ class CockpitData:
         )
         state.estate_report = report or {}
 
+        # #1939: which models answer on their port, and which pods have exited, so
+        # the models list can say serving / booting / down / crashed for each.
+        try:
+            state.model_ready, state.exited_pods = await self._model_liveness(state)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
         return state
+
+    async def _model_liveness(self, state: EstateState) -> tuple[dict[str, str], list[str]]:
+        """#1939: ``({container: served model id}, [crashed pod containers])``.
+
+        Every running model's port is asked ``/v1/models`` (curl, 2 s, through the
+        injected runner, all at once); one that answers is serving, with the id it
+        reports. Pods are the estate's instances; the others are running engine
+        containers. Best-effort: a failed read just leaves a model 'booting'."""
+        ports: dict[str, int] = {}
+        est = (state.estate_report or {}).get("active_estate") or {}
+        for inst in (est.get("instances") or []) if est.get("present") else []:
+            name = str(inst.get("name") or "").strip()
+            if name and inst.get("running") is True and inst.get("port"):
+                ports[f"club3090-{name}"] = int(inst["port"])
+        for c in state.containers:
+            if c.kind == "engine" and c.is_running and c.host_port:
+                ports.setdefault(c.name, c.host_port)
+
+        async def _ask(container: str, port: int) -> tuple[str, str]:
+            try:
+                res = await self._runner.run(
+                    ["curl", "-s", "-m", "2", f"http://127.0.0.1:{port}/v1/models"],
+                    cwd=str(self.repo_root), timeout=5.0,
+                )
+            except Exception:
+                return container, ""
+            if not res.ok or not res.stdout.strip():
+                return container, ""
+            try:
+                data = json.loads(res.stdout)
+                ids = [str(m.get("id") or "") for m in (data.get("data") or []) if isinstance(m, dict)]
+            except (ValueError, AttributeError):
+                return container, ""
+            return container, (ids[0] if ids and ids[0] else "")
+
+        ready: dict[str, str] = {}
+        if ports:
+            for container, mid in await asyncio.gather(*(_ask(c, p) for c, p in ports.items())):
+                if mid:
+                    ready[container] = mid
+        # A pod container that exited on its own (not 0, not a stop's SIGTERM 143
+        # or SIGKILL 137) crashed; one stopped cleanly is just down.
+        crashed: list[str] = []
+        try:
+            res = await self._runner.run(
+                ["docker", "ps", "-a", "--filter", "status=exited", "--filter",
+                 "name=club3090-", "--format", "{{.Names}}|{{.State}}|{{.Status}}"],
+                cwd=str(self.repo_root), timeout=10.0,
+            )
+            if res.ok:
+                for line in res.stdout.splitlines():
+                    parts = line.split("|")
+                    if len(parts) != 3 or parts[1] != "exited" or not parts[0].startswith("club3090-"):
+                        continue
+                    m = re.search(r"Exited \((-?\d+)\)", parts[2])
+                    if m and int(m.group(1)) not in (0, 137, 143):
+                        crashed.append(parts[0])
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return ready, crashed
 
     # ── UX Batch 5: estate telemetry (disk / RAM / GPU-VRAM attribution) ──────────
 
@@ -2805,7 +3130,43 @@ class CockpitData:
         return tel
 
     async def _gpu_attribution(self) -> tuple[dict[Optional[int], list[GpuCompApp]], bool]:
+        """The telemetry view of :meth:`_gpu_attribution_read`: the card map and
+        whether some holder could not be named."""
+        by_index, degraded, _read_ok = await self._gpu_attribution_read()
+        return by_index, degraded
+
+    async def _container_card_map(self) -> tuple[dict[str, set[int]], bool]:
+        """#1939: container name -> the cards its processes hold, read FRESH (the
+        reconcile gate never trusts the 4 s telemetry snapshot).
+
+        ``ok`` is False when the map can't be trusted: the compute-apps read
+        failed, or a holder couldn't be pinned to a card (the uuid -> index read
+        failed). A container absent from a good map holds no compute app YET (it
+        may be booting), which is not the same as "on no card"; the gate treats
+        it as unknown unless the estate file places it. A holder that isn't in
+        any container (a host process) is listed under "", so a card it shares
+        with a replaced model is never counted as freed."""
+        try:
+            by_index, _degraded, read_ok = await self._gpu_attribution_read()
+        except Exception:  # pragma: no cover - defensive
+            return {}, False
+        if not read_ok or None in by_index:
+            return {}, False
+        held: dict[str, set[int]] = {}
+        for idx, apps in by_index.items():
+            for app in apps:
+                if idx is not None:
+                    held.setdefault(app.container or "", set()).add(idx)
+        return held, True
+
+    async def _gpu_attribution_read(
+        self,
+    ) -> tuple[dict[Optional[int], list[GpuCompApp]], bool, bool]:
         """Map the live CUDA compute-apps → owning containers (best-effort).
+
+        Returns ``(by_index, degraded, read_ok)``. ``read_ok`` is False when
+        nvidia-smi's compute-apps read failed or printed nothing it could parse;
+        a clean read with no compute apps is ``({}, False, True)``.
 
         Reads ``nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory`` (the
         gpu_uuid leg lets us bucket a holder onto its physical card; absent that
@@ -2828,8 +3189,10 @@ class CockpitData:
             cwd=str(self.repo_root),
             timeout=10.0,
         )
-        if not res.ok or not res.stdout.strip():
-            return {}, False
+        if not res.ok:
+            return {}, False, False
+        if not res.stdout.strip():
+            return {}, False, True      # a good read: nothing holds a card
         # Build (gpu_uuid, app) pairs.  parse_compute_apps wants pid,used cols, so
         # we strip the uuid prefix per line but keep it for bucketing.
         uuid_for_app: dict[int, str] = {}
@@ -2844,7 +3207,7 @@ class CockpitData:
                 app_lines.append(line)
         apps = parse_compute_apps("\n".join(app_lines))
         if not apps:
-            return {}, False
+            return {}, False, False
 
         # Map gpu_uuid → index via a separate query (cheap; one extra read).
         uuid_to_index = await self._gpu_uuid_index_map()
@@ -2876,7 +3239,7 @@ class CockpitData:
             idx = uuid_to_index.get(uuid)  # None when unresolved → not pinned to a card
             app.gpu_index = idx
             by_index.setdefault(idx, []).append(app)
-        return by_index, degraded
+        return by_index, degraded, True
 
     async def _gpu_uuid_index_map(self) -> dict[str, int]:
         """``nvidia-smi --query-gpu=uuid,index`` → {uuid: index} (best-effort, {}
@@ -2938,7 +3301,9 @@ class CockpitData:
                 import httpx  # local import — only the real probe needs it
 
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(f"{url}/v1/models")
+                    # with the engine's API key once it asks (Strata 0.2+; club3090_tui_core.engine_auth)
+                    resp = await get_with_engine_key(client, f"{url}/v1/models", container,
+                                                     repo_root=self.repo_root)
                     if resp.status_code == 200:
                         data = (resp.json() or {}).get("data", []) or []
                         if data:
@@ -3099,14 +3464,22 @@ class CockpitData:
         kept.sort(key=lambda s: rank.get(s.group, 3))   # list.sort is stable
         return kept
 
-    async def doctor_read(self, url: Optional[str] = None) -> DoctorRead:
-        """health.sh (text-only) → parsed DoctorRead."""
-        env_prefix: list[str] = []
-        cmd = ["bash", "scripts/health.sh"]
-        if url:
-            # health.sh reads URL from env; pass via a wrapper to keep the
-            # Runner protocol env-free.
-            cmd = ["bash", "-c", 'URL="$1" bash scripts/health.sh', "bash", url]
+    @staticmethod
+    def _targeted(script: str, url: Optional[str], container: Optional[str]) -> list[str]:
+        """``bash <script>`` with the target's ``URL`` / ``CONTAINER`` in its env
+        (#1939: with several models up, the script's own autodetect must never be
+        the one choosing). ``env K=V …`` keeps the Runner protocol env-free; only
+        the values given are set, so an unset one still autodetects."""
+        pairs = [f"URL={url}"] if url else []
+        if container:
+            pairs.append(f"CONTAINER={container}")
+        return (["env", *pairs] if pairs else []) + ["bash", script]
+
+    async def doctor_read(self, url: Optional[str] = None,
+                          container: Optional[str] = None) -> DoctorRead:
+        """health.sh (text-only) → parsed DoctorRead, against ``url`` /
+        ``container`` when given."""
+        cmd = self._targeted("scripts/health.sh", url, container)
         res = await self._runner.run(cmd, cwd=str(self.repo_root), timeout=30.0)
         return parse_health_text(res.stdout or res.stderr)
 
@@ -3118,6 +3491,8 @@ class CockpitData:
         *,
         pending_gpus: Optional[list[int]] = None,
         variants: Optional[list[VariantRow]] = None,
+        target: str = "",
+        replaces_catalog: bool = False,
     ) -> ReconcileResult:
         """Re-run detect to see what is ACTUALLY on the cards NOW, and report the
         set of running containers / GPU users / estate claims a pending write
@@ -3125,9 +3500,27 @@ class CockpitData:
         serve / scene-switch must call this immediately before executing, so a
         concurrent writer (e.g. estate_cli already booted GPU0) is caught.
 
-        ``pending_gpus`` = the GPUs the action wants.  ``None`` means "any GPU"
-        (treated as wanting both 0 and 1 — the conservative default), so ANY
-        live GPU user is a conflict.
+        ``pending_gpus`` = the GPUs the action wants.  ``None`` means "not
+        known", read as EVERY detected card (#1939: it used to mean cards 0 and
+        1, so a model on card 2 was never checked).
+
+        ``target`` = the one container a stop / restart acts on (#1939). The gate
+        then checks the cards THAT container holds, and nothing else running is a
+        collision: stopping a container frees its cards, restarting one keeps
+        them. Everything else lands in ``stays_up``.
+
+        Each container's cards come from a FRESH card -> container map
+        (nvidia-smi compute apps -> pid -> cgroup -> name), joined with the
+        estate file's declared cards for a pod (a pod still loading has no
+        compute app yet; a placement mismatch counts both). When the map can't be
+        read nobody's cards are known, and every container on a busy wanted card
+        stays a collision — the gate fails closed.
+
+        ``replaces_catalog`` = a serve through switch.sh on named cards (#1939).
+        switch.sh stops every container the registry names, on any card, before
+        it boots: those land in ``replaces``, never in ``conflicts`` or
+        ``stays_up``, and their cards aren't a GPU conflict. With no variants to
+        name them, every engine container counts.
 
         ``safe`` is True only when nothing live overlaps the requested GPUs.
         """
@@ -3138,7 +3531,7 @@ class CockpitData:
         # a container detection cannot classify reads as NO container — i.e. a
         # registered local slug serving on GPU0 would look like an empty card.
         try:
-            target = await self._detect_endpoint(variants=variants)
+            detected_target = await self._detect_endpoint(variants=variants)
         except Exception as exc:  # pragma: no cover - defensive
             result.note = f"detect failed: {exc}"
             # A failed detect is NOT safe — we can't prove the cards are free.
@@ -3148,7 +3541,7 @@ class CockpitData:
         # GPU read — FAIL CLOSED.  For a SAFETY gate, an error reading the cards
         # must mean "I cannot prove they are free" → UNSAFE, never "nothing in
         # use".  (Previously this swallowed the exception → gpus=[] → safe.)
-        gpus = list(getattr(target, "gpus", []) or [])
+        gpus = list(getattr(detected_target, "gpus", []) or [])
         if not gpus:
             try:
                 gpus = await self._get_gpu_info()
@@ -3163,70 +3556,26 @@ class CockpitData:
                 result.safe = False
                 return result
 
-        # Determine which GPUs the action wants.
-        if pending_gpus is None:
-            wanted = {0, 1}            # conservative: assume both cards
-        else:
-            wanted = set(pending_gpus)
-        result.pending_gpus = sorted(wanted)
+        detected = sorted({
+            int(getattr(g, "index", -1)) for g in gpus
+            if isinstance(getattr(g, "index", None), int) and getattr(g, "index", -1) >= 0
+        })
 
         # 1. Running stack containers (docker ps) — engine containers, estate
         #    `club3090-<name>` containers, and rig services (ComfyUI / Step-Audio)
-        #    are all live GPU users.  When a container's GPU set is KNOWN and is
-        #    disjoint from the wanted cards, it does not conflict; when UNKNOWN
-        #    (the common case — docker ps doesn't expose the device list) we stay
-        #    conservative and treat it as a conflict.  Detector #2 (raw GPU,
-        #    fail-closed) is the backstop for any GPU holder this misses.
-        #    Fix 2 (fail-closed): _docker_ps_stack_containers raises RuntimeError
-        #    on a failed/timed-out docker ps → catch it and fail closed.
+        #    are all live GPU users.  Fail closed: _docker_ps_stack_containers
+        #    raises on a failed/timed-out docker ps.
         try:
             containers = await self.containers(variants=variants)
         except Exception as exc:
             result.note = f"docker ps read failed: {exc}"
             result.safe = False
             return result
-        # Is a WANTED card actually occupied right now (>512 MiB rules out
-        # driver/compositor noise)?  An unknown-GPU container is only a teardown
-        # CONFLICT when there is real contention — a running-but-idle service
-        # (e.g. the studio stack at 0 GiB on free cards) is nothing a serve onto
-        # free cards needs to stop, so it must NOT be cried-wolf as a conflict.
-        # When a wanted card IS busy we stay conservative (the holder may be
-        # unnamed); the raw-VRAM gpu_conflicts pass below is the fail-closed
-        # backstop in EITHER case, so the `safe` verdict never weakens.
-        wanted_busy = any(
-            getattr(g, "index", -1) in wanted and getattr(g, "mem_used_mib", 0) > 512
-            for g in gpus
-        )
-        for c in containers:
-            known = _container_gpu_set(c)
-            if known is not None:
-                if known & wanted:
-                    result.conflicts.append(c)  # provably on a wanted card
-                continue  # known set: authoritative (empty/other-card → not a conflict)
-            # Unknown GPU set → conflict only when a wanted card is occupied.
-            if wanted_busy:
-                result.conflicts.append(c)
 
-        # 2. Raw GPU occupancy — a card with meaningful VRAM in use is occupied
-        #    even if we can't name the container (e.g. a bare llama-server).
-        #    Threshold: >512 MiB rules out driver/compositor noise.
-        for g in gpus:
-            idx = getattr(g, "index", -1)
-            mem = getattr(g, "mem_used_mib", 0)
-            if idx in wanted and mem > 512:
-                result.gpu_conflicts.append(
-                    GpuConflict(
-                        gpu_index=idx,
-                        mem_used_mib=mem,
-                        note="GPU in use",
-                    )
-                )
-
-        # 3. Active estate claims — the estate planner may have booted instances
-        #    that hold cards even if our engine-prefix detect missed them.
+        # 2. The estate planner's instances.  Read BEFORE placing containers: a
+        #    pod's declared cards place it before its first compute app exists.
         #    FAIL CLOSED: if the estate read errors, we cannot rule out a hidden
-        #    estate claim on the wanted cards → UNSAFE.  (Previously the error
-        #    was discarded → report={} → "no claims" → falsely safe.)
+        #    estate claim on the wanted cards → UNSAFE.
         report, estate_err = await self._run_json(
             ["python3", "scripts/lib/profiles/estate_cli.py", "report-state", "--json"],
             timeout=40.0,
@@ -3236,8 +3585,98 @@ class CockpitData:
             result.safe = False
             return result
         active = (report or {}).get("active_estate") or {}
-        if active.get("present") and active.get("instances"):
-            for inst in active["instances"]:
+        instances = list(active.get("instances") or []) if active.get("present") else []
+        declared: dict[str, set[int]] = {}
+        for inst in instances:
+            iname = str(inst.get("name") or "").strip()
+            if iname:
+                declared[f"club3090-{iname}"] = {
+                    int(g) for g in (inst.get("gpus") or []) if str(g).strip().isdigit()
+                }
+
+        # 3. Which cards each container holds (#1939), from a FRESH map.  Unknown
+        #    stays "" → the conservative path below.
+        held, map_ok = await self._container_card_map()
+        result.card_map_ok = map_ok
+        for c in containers:
+            cards = (held.get(c.name, set()) | declared.get(c.name, set())) if map_ok else set()
+            c.gpus = ",".join(str(i) for i in sorted(cards))
+
+        # 4. The cards the action wants.
+        target = (target or "").strip()
+        result.target = target
+        target_cards: Optional[set[int]] = None
+        if target:
+            tc = next((c for c in containers if c.name == target), None)
+            target_cards = _container_gpu_set(tc) if tc is not None else None
+        if pending_gpus is not None:
+            wanted = set(pending_gpus)
+        elif target_cards:
+            wanted = set(target_cards)
+        else:
+            wanted = set(detected)
+        result.pending_gpus = sorted(wanted)
+
+        if target:
+            # A stop / restart of ONE container claims nothing new: everything
+            # else running is left alone, so none of it is a collision.  The gate
+            # still ran its fresh detect, and an in-flight write (below) still
+            # blocks it.
+            result.stays_up = [c for c in containers if c.name != target]
+        else:
+            if replaces_catalog:
+                managed = {v.container for v in (variants or []) if getattr(v, "container", "")}
+                for c in containers:
+                    if c.is_running and (c.name in managed if managed else c.kind == "engine"):
+                        result.replaces.append(c)
+                gone = {c.name for c in result.replaces}
+                containers = [c for c in containers if c.name not in gone]
+                # A wanted card whose every holder is replaced frees up before the
+                # boot, so its memory isn't a conflict. Only with the card map read:
+                # without it, any memory on a wanted card stays one (fail closed).
+                freed = {
+                    card for card in wanted
+                    if map_ok and any(card in held.get(n, set()) for n in gone)
+                    and all(n in gone for n, cs in held.items() if card in cs)
+                }
+            else:
+                freed = set()
+            # Is a WANTED card actually occupied right now (>512 MiB rules out
+            # driver/compositor noise)?  An unknown-card container is only a
+            # teardown CONFLICT when there is real contention — a running-but-idle
+            # service (the studio stack at 0 GiB on free cards) is nothing a serve
+            # onto free cards needs to stop.
+            wanted_busy = any(
+                getattr(g, "index", -1) in wanted - freed and getattr(g, "mem_used_mib", 0) > 512
+                for g in gpus
+            )
+            for c in containers:
+                known = _container_gpu_set(c)
+                if known is not None:
+                    # Known cards are authoritative: a container on other cards
+                    # is not in the way.
+                    (result.conflicts if known & wanted else result.stays_up).append(c)
+                elif wanted_busy:
+                    result.conflicts.append(c)   # unknown cards + contention
+                else:
+                    result.stays_up.append(c)
+
+            # 5. Raw GPU occupancy — a card with meaningful VRAM in use is
+            #    occupied even if we can't name the container (e.g. a bare
+            #    llama-server).  The fail-closed backstop for anything the
+            #    container pass misses.
+            for g in gpus:
+                idx = getattr(g, "index", -1)
+                mem = getattr(g, "mem_used_mib", 0)
+                if idx in wanted and idx not in freed and mem > 512:
+                    result.gpu_conflicts.append(
+                        GpuConflict(gpu_index=idx, mem_used_mib=mem, note="GPU in use")
+                    )
+
+            # 6. Active estate claims — the estate planner may have booted
+            #    instances that hold cards even if our engine-prefix detect
+            #    missed them.
+            for inst in instances:
                 # F7: estate.yml is a desired-state PLAN — only a LIVE instance
                 # is a claim.  running == False means estate_cli probed docker
                 # and the instance's container is NOT up (a leftover plan file
@@ -3250,7 +3689,7 @@ class CockpitData:
                 if inst_gpus & wanted:
                     result.estate_claims.append(inst)
 
-        # 4. In-process pending-claim check (Fix 1 — TOCTOU).
+        # 7. In-process pending-claim check (Fix 1 — TOCTOU).
         #    A concurrent write that has passed the gate and started its subprocess
         #    registers a pending claim UNDER the write lock before releasing it.
         #    Because reconcile_before_write is called UNDER the same lock by
@@ -3276,13 +3715,26 @@ class CockpitData:
         )
         if not result.safe and not result.note:
             result.note = f"would collide with: {result.conflict_summary}"
+        if not map_ok and result.conflicts:
+            result.note = (result.note + " · " if result.note else "") + (
+                "the card map (nvidia-smi compute apps) couldn't be read, so every "
+                "container on a busy wanted card counts")
         return result
 
     # ── WRITE: action builders (wired, execution-gated) ──────────────────────────
 
-    def serve(self, slug: str, *, force: bool = False, force_reason: str = "") -> ActionPlan:
+    def serve(
+        self, slug: str, *, force: bool = False, force_reason: str = "",
+        cards: Optional[list[int]] = None,
+    ) -> ActionPlan:
         """Build the GATED switch.sh <slug> action.  ``--force`` is only added
-        when explicitly requested WITH a reason (surfaced to the user)."""
+        when explicitly requested WITH a reason (surfaced to the user).
+
+        ``cards`` (#1939): the GPU indices a Catalog Start names when other
+        models are running. They reach switch.sh as ``CLUB3090_GPU`` (one index
+        per card, pinned by UUID; a value in the environment beats a saved one),
+        and the gate checks only them, plus the Catalog model switch.sh replaces
+        wherever it runs. None = every card, as before."""
         cmd = ["bash", "scripts/switch.sh"]
         if force:
             if not force_reason:
@@ -3290,6 +3742,9 @@ class CockpitData:
             cmd.append("--force")
         cmd.append(slug)
         desc = f"switch.sh {'--force ' if force else ''}{slug}"
+        named = sorted({int(c) for c in cards}) if cards else []
+        if named:
+            desc += f" on GPU {','.join(str(c) for c in named)}"
         return ActionPlan(
             kind="serve",
             cmd=cmd,
@@ -3297,6 +3752,9 @@ class CockpitData:
             force=force,
             force_reason=force_reason,
             requires_reconcile=True,
+            env={"CLUB3090_GPU": ",".join(str(c) for c in named)} if named else None,
+            gpus=named or None,
+            replaces_catalog=bool(named),
         )
 
     # ── Producer lane ② Serve — generate a compose, then serve it untested ─────────
@@ -3434,6 +3892,8 @@ class CockpitData:
         try:
             p = (self.repo_root / "scripts" / "lib" / "profiles"
                  / "engines" / f"{engine}.yml")
+            if not p.is_file():   # a retired engine: engines/_archived/
+                p = p.parent / "_archived" / f"{engine}.yml"
             grab = False
             for ln in p.read_text(encoding="utf-8").splitlines():
                 if ln.strip().startswith(f"{key}:"):
@@ -3481,6 +3941,7 @@ class CockpitData:
         for k, v in (overrides or {}).items():
             if v is not None and str(v) != "":
                 env[k] = str(v)
+        env.update(self._engine_cache_env(compose_path, env))   # #1466 4a/4b
         return ActionPlan(
             kind="serve",
             cmd=["docker", "compose", "-f", compose_path, "up", "-d"],
@@ -3490,12 +3951,35 @@ class CockpitData:
             env=env,
         )
 
+    def _engine_cache_env(self, compose_path: str, plan_env: dict[str, str]) -> dict[str, str]:
+        """#1466 4a/4b — a generated or brought compose that mounts the shared compile
+        cache or the KV disk tier (a clone of a vLLM sibling does) gets the same per-user
+        directories ``switch.sh`` would give it: created now, as you, keyed by the image
+        it will run (scripts/lib/engine_cache.py). Rendered in the environment the serve
+        runs with (os.environ + the plan env); the directories honour the saved settings.
+        Never pulls — this runs when the plan is built — so an image that isn't on the
+        machine yet keeps the compose's in-repo default for this serve. {} on any problem."""
+        try:
+            p = Path(compose_path)
+            if not p.is_absolute():
+                p = self.repo_root / p
+            if not p.is_file():
+                return {}
+            from scripts.lib import engine_cache
+            render_env = {**os.environ, **plan_env}
+            resolve_env = dict(render_env)
+            _settings.loader().load(self.repo_root, resolve_env, warn=False)
+            return engine_cache.prepare([p], env=resolve_env, render_env=render_env, pull=False,
+                                        repo_root=self.repo_root)
+        except Exception:
+            return {}
+
     def set_default(self, slug: str) -> ActionPlan:
         return ActionPlan(
             kind="set_default",
             cmd=["bash", "scripts/switch.sh", "--set-default", slug],
             description=f"switch.sh --set-default {slug}",
-            requires_reconcile=False,   # .env pin write — no GPU contention
+            requires_reconcile=False,   # settings pin write (switch.sh) — no GPU contention
         )
 
     def clear_default(self, model: str) -> ActionPlan:
@@ -3506,15 +3990,80 @@ class CockpitData:
             requires_reconcile=False,
         )
 
-    def pod_create_plan(self, name: str, gpus: str, slug: str) -> ActionPlan:
+    def pod_create_plan(self, name: str, gpus: str, slug: str, port: Optional[int] = None) -> ActionPlan:
         """C2 (#610 Phase C): write a new pod to the estate file via
         pod.sh create. A pure FILE write (no GPU claimed until `up`), so it
         skips the reconcile gate — but pod.sh create itself runs the D1
-        fit-vs-set + validate_estate gates, so a bad set is refused there."""
+        fit-vs-set + validate_estate gates, so a bad set is refused there.
+        ``port`` (#1939): estate_cli's own default steps around other pods'
+        ports only, so the app passes one no running model holds."""
+        cmd = ["bash", "scripts/pod.sh", "create", name, "--gpus", gpus, "--slug", slug]
+        if port:
+            cmd += ["--port", str(port)]
         return ActionPlan(
             kind="pod_create",
-            cmd=["bash", "scripts/pod.sh", "create", name, "--gpus", gpus, "--slug", slug],
-            description=f"pod.sh create {name} --gpus {gpus} --slug {slug}",
+            cmd=cmd,
+            description=" ".join(cmd[2:]),
+            requires_reconcile=False,
+        )
+
+    def pod_add_plan(self, name: str, gpus: list[int], slug: str, port: int) -> ActionPlan:
+        """#1939 §4: the Catalog's "Add as pod" — create the pod and boot it as ONE
+        command (``pod.sh create … --up``), gated on exactly its cards, so the
+        models on other cards are neither collisions nor torn down. A create that
+        fails boots nothing; a boot that fails leaves the pod in the estate, down."""
+        cards = [int(c) for c in gpus]
+        csv = ",".join(str(c) for c in cards)
+        cmd = ["bash", "scripts/pod.sh", "create", name, "--gpus", csv, "--slug", slug,
+               "--port", str(int(port)), "--up"]
+        return ActionPlan(
+            kind="pod_add",
+            cmd=cmd,
+            description=" ".join(cmd[2:]),
+            requires_reconcile=True,
+            gpus=sorted(set(cards)),
+        )
+
+    def slug_tp(self, slug: str) -> int:
+        """A slug's tensor-parallel size from the registry: the card count
+        `pod.sh create` enforces (estate_cli's fit_slug_on_gpuset)."""
+        try:
+            from scripts.lib.profiles.compose_registry import get_registry
+            return max(1, int((get_registry().get(slug) or {}).get("tp") or 1))
+        except Exception:
+            return 1
+
+    def pod_up_plan(self, name: str, cards: list[int]) -> ActionPlan:
+        """#1939: boot ONE pod (``pod.sh up <name>``, estate_cli boot --only) on
+        its declared cards. Gated on exactly those cards, so other models on
+        other cards are neither collisions nor torn down by a forced up."""
+        return ActionPlan(
+            kind="pod_up",
+            cmd=["bash", "scripts/pod.sh", "up", name],
+            description=f"pod.sh up {name}",
+            requires_reconcile=True,
+            gpus=sorted({int(c) for c in cards}),
+        )
+
+    def pod_down_plan(self, name: str) -> ActionPlan:
+        """#1939: stop ONE pod (``pod.sh down <name>``). Its container is the
+        plan's target: the gate checks that pod's cards and leaves every other
+        model up."""
+        return ActionPlan(
+            kind="pod_down",
+            cmd=["bash", "scripts/pod.sh", "down", name],
+            description=f"pod.sh down {name}",
+            requires_reconcile=True,
+            target=f"club3090-{name}",
+        )
+
+    def pod_rm_plan(self, name: str) -> ActionPlan:
+        """#1939: remove a pod from the estate file (``pod.sh rm``, which refuses
+        a running pod). A file write: no GPU claimed, so no gate."""
+        return ActionPlan(
+            kind="pod_rm",
+            cmd=["bash", "scripts/pod.sh", "rm", name],
+            description=f"pod.sh rm {name}",
             requires_reconcile=False,
         )
 
@@ -3569,6 +4118,7 @@ class CockpitData:
             cmd=["docker", op, name],
             description=f"docker {op} {name}",
             requires_reconcile=(op == "stop"),
+            target=name,
         )
 
     def _resolve_service_compose(self, name: str) -> Optional[tuple[str, str]]:
@@ -3617,8 +4167,10 @@ class CockpitData:
             CREATE a second container with the same ``container_name`` → "name
             already in use", which is exactly why comfyui/qdrant/searxng wouldn't
             start.
-          - ``--env-file .env`` (when present) resolves repo vars like
-            ``${MODEL_DIR}`` / ``${HF_TOKEN}`` that some composes (comfyui) need.
+          - ``--env-file`` hands compose the resolved club-3090 settings (the
+            :data:`SETTINGS_ENV_FILE` placeholder, written when the command runs
+            and removed after — #1466), so ``${MODEL_DIR}`` / ``${HF_TOKEN}`` that
+            some composes (comfyui) need resolve exactly as for gpu-mode.
 
         Reconcile-gated for GPU-holding services only (ComfyUI / Step-Audio) so
         they can't silently collide with whatever holds the cards; non-GPU web
@@ -3629,16 +4181,18 @@ class CockpitData:
             f"services/{name}/docker-compose.yml",
             name,
         )
-        cmd = ["docker", "compose"]
-        if (self.repo_root / ".env").is_file():
-            cmd += ["--env-file", ".env"]
-        cmd += ["-f", rel, "-p", project, "up", "-d"]
+        cmd = ["docker", "compose", "--env-file", SETTINGS_ENV_FILE,
+               "-f", rel, "-p", project, "up", "-d"]
         # The director is placement-aware: prefix the compose with the same env gpu-mode
         # derives from STUDIO_DIRECTOR_DEVICE (NGL / CUDA / GPU / THINK_ARGS) so a Containers
         # start honors the c3 Setting (and CPU no-think) instead of the GPU0 compose default.
         # `env K=V …` (process env) wins over --env-file for compose interpolation.
         if name == STUDIO_DIRECTOR_CONTAINER:
             cmd = ["env", *(f"{k}={v}" for k, v in self.director_compose_env().items()), *cmd]
+        # The gateway also gets the keys its own routes use, as gpu-mode starts it
+        # (ROUTE_KEYS_FILE, written when the command runs — #1466).
+        if name == "litellm":
+            cmd = ["env", f"{ROUTE_KEYS_VAR}={ROUTE_KEYS_FILE}", *cmd]
         # Reconcile-gated for GPU-holding services only: they can't silently
         # collide with whatever holds the cards; non-GPU web services clear
         # the gate immediately.
@@ -3749,7 +4303,9 @@ class CockpitData:
             reconcile: Optional[ReconcileResult] = None
             if plan.requires_reconcile and not effective_skip:
                 reconcile = await self.reconcile_before_write(
-                    f"{plan.kind}:{plan.description}", variants=variants
+                    f"{plan.kind}:{plan.description}", variants=variants,
+                    pending_gpus=plan.gpus, target=plan.target,
+                    replaces_catalog=plan.replaces_catalog,
                 )
                 if not reconcile.safe:
                     # An in-flight write's pending claim is a HARD block — force
@@ -3780,12 +4336,15 @@ class CockpitData:
             # subprocess hasn't allocated any VRAM yet.
             claim_token = str(uuid.uuid4())
             if plan.requires_reconcile:
-                # Infer the GPU set the plan wants.  pending_gpus from the last
-                # reconcile is most accurate; fall back to conservative {0, 1}.
+                # The GPU set the plan wants: the gate's (it resolved the plan's
+                # cards, or a target's own), else the plan's, else EVERY card
+                # (#1939: never just 0 and 1).
                 if reconcile is not None and reconcile.pending_gpus:
                     claimed = frozenset(reconcile.pending_gpus)
+                elif plan.gpus:
+                    claimed = frozenset(plan.gpus)
                 else:
-                    claimed = frozenset({0, 1})
+                    claimed = _EVERY_CARD
                 expiry = time.monotonic() + self._claim_ttl
                 self._pending_claims[claim_token] = (claimed, expiry)
 
@@ -3871,7 +4430,9 @@ class CockpitData:
         "verify-stress": (["bash", "scripts/verify-stress.sh"], "verify-stress"),
         "bench": (["bash", "scripts/bench.sh"], "bench"),
         "quality-test": (["bash", "scripts/quality-test.sh", "--quick"], "quality"),
-        "soak-test": (["bash", "scripts/soak-test.sh"], "soak"),
+        # Continuous mode (5 sessions x 5 turns ramping to ~22-25K tokens) is the
+        # Cliff 2b detector; soak-test.sh's default fresh mode doesn't reach it.
+        "soak-test": (["bash", "scripts/soak-test.sh", "--continuous"], "soak"),
         "rebench-full": (["bash", "scripts/rebench-full.sh"], "rebench-full"),
         # Extra tools (no dedicated core parser → stream raw via NullParser):
         "quality-baseline": (["bash", "scripts/quality-baseline.sh"], None),
@@ -3954,6 +4515,7 @@ class CockpitData:
         slug: Optional[str] = None,
         on_event: Optional[Callable[[Any], None]] = None,
         on_line: Optional[Callable[[str], None]] = None,
+        container: Optional[str] = None,
     ) -> Any:
         """Launch a validation script via the core SubprocessRunner, streamed.
 
@@ -3978,6 +4540,10 @@ class CockpitData:
             env["MODEL"] = model
         if url:
             env["URL"] = url
+        if container:
+            # #1939: name the container too, so a script whose autodetect would
+            # otherwise pick among several running models never chooses.
+            env["CONTAINER"] = container
         parser = self._validation_parser(kind)
         # No reconcile gate (validation does not claim a GPU); straight to the
         # streamer.  In tests this is the FakeWriteRunner; live it is blocked.
@@ -4106,7 +4672,8 @@ class CockpitData:
             tri.error = (res.stderr.strip()[:200] or f"no triage output (rc={res.returncode})")
         return tri
 
-    async def verify_smoke(self) -> VerifySmoke:
+    async def verify_smoke(self, url: Optional[str] = None,
+                           container: Optional[str] = None) -> VerifySmoke:
         """Run ``scripts/verify.sh`` (the ~15s "is the model serving correctly?"
         smoke: server reachable → Genesis patch → basic completion → tool-call)
         and parse its ✓/✗ checks.  READ-only — it sends a couple of test queries
@@ -4117,7 +4684,8 @@ class CockpitData:
         injection is needed — when nothing is serving, check 1 fails and the
         result reports unreachable, which is the correct 'not serving' signal."""
         res = await self._runner.run(
-            ["bash", "scripts/verify.sh"], cwd=str(self.repo_root), timeout=90.0
+            self._targeted("scripts/verify.sh", url, container),
+            cwd=str(self.repo_root), timeout=90.0,
         )
         if res.timed_out:
             vs = VerifySmoke(raw=res.stdout or "")
@@ -4125,14 +4693,16 @@ class CockpitData:
             return vs
         return parse_verify_smoke(res.stdout or res.stderr, rc=res.returncode)
 
-    async def verify_full(self) -> VerifyFull:
+    async def verify_full(self, url: Optional[str] = None,
+                          container: Optional[str] = None) -> VerifyFull:
         """Run ``scripts/verify-full.sh`` (the ~1-2 min functional battery:
         9 steps incl. streaming / thinking / cascade / MTP-acceptance) and parse
         its ``[N/9]`` steps + final summary.  READ-only (queries the live model;
         no GPU claim).  Heavier than verify_smoke but still a read — step
         ``[4/9]`` tool-calling is expected to fail on the default compose."""
         res = await self._runner.run(
-            ["bash", "scripts/verify-full.sh"], cwd=str(self.repo_root), timeout=240.0
+            self._targeted("scripts/verify-full.sh", url, container),
+            cwd=str(self.repo_root), timeout=240.0,
         )
         if res.timed_out:
             vf = VerifyFull(raw=res.stdout or "")
@@ -4956,6 +5526,9 @@ class CockpitData:
             requires_confirm=True,
             force=force,
             force_reason=force_reason,
+            # #1939: it acts on this one container, so its gate checks that
+            # container's cards and a forced rm tears down nothing else.
+            target=name,
         )
 
     # ════════════════════════════════════════════════════════════════════════════
@@ -5195,12 +5768,14 @@ class CockpitData:
         )
 
     def export_pr_plan(self, spec: dict, *, out_dir: Optional[str] = None) -> ActionPlan:
-        """Build the GATED ActionPlan for ``export_pr.py`` — translate an
-        already-promoted LOCAL-layer model into the three ready-to-commit CORE
-        artifacts (models/<id>.yml · core-layout compose tree · the registry
-        ENTRY FILE ``registry-entry.yaml`` + canonical merge command), written
-        ONLY under ``out_dir`` (default /tmp).  LOCAL-layer models only: a CORE
-        model already IS core content.  The spec rides in the child env as
+        """Build the GATED ActionPlan for ``export_pr.py``: the ready-to-commit
+        CORE PR bundle for what the local layer holds under ``model_id`` — a new
+        model's ``models/<id>.yml``, or for slugs attached to a curated model
+        (extends.d) a weights snippet instead; the core-layout compose tree; the
+        registry ENTRY FILE ``registry-entry.yaml`` with its merge command; and a
+        filled ``PR_BODY.md``. Written ONLY under ``out_dir`` (default /tmp).
+        An engine export (``{"engine_id": …}``) is CLI-only for now
+        (docs/BRING_YOUR_OWN.md §5). The spec rides in the child env as
         ``C3_EXPORT_SPEC`` (merged over os.environ by execute_action); the plan
         claims no GPU and NEVER auto-fires."""
         mid = (spec or {}).get("model_id", "?")
@@ -5543,12 +6118,17 @@ def _classify_container_kind(name: str) -> Optional[str]:
     return None
 
 
+# A pending claim whose cards aren't known: it overlaps any card set (#1939).
+_EVERY_CARD = frozenset(range(64))
+
+
 def _container_gpu_set(c: ContainerInfo) -> Optional[set[int]]:
     """The set of GPU indices a container provably holds, or None if unknown.
 
-    docker ps does not expose the device list, so this is None unless something
-    upstream populated ``ContainerInfo.gpus`` (e.g. ``"0,1"`` / ``"1"``).  None
-    means "unknown" → the gate stays conservative and treats it as a conflict."""
+    docker ps does not expose the device list; reconcile_before_write fills
+    ``ContainerInfo.gpus`` (e.g. ``"0,1"`` / ``"1"``) from the card map (#1939).
+    None means "unknown" → the gate stays conservative and treats it as a
+    conflict when a wanted card is busy."""
     raw = (getattr(c, "gpus", "") or "").strip()
     if not raw:
         return None

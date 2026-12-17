@@ -15,19 +15,22 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.
 #
 # Order matches docs/QUALITY_TEST.md "test pipeline":
 #   0. verify-full.sh          — functional preflight, FAIL-FAST (~2 min)
-#   1. bench.sh                — TPS narrative + code (~5 min)
+#   1. bench.sh                — TPS narrative + code (~5-15 min)
 #   1b. bench-agentic.sh       — multi-turn prefill curve (~8 min) [#805 parity]
 #   1c. concurrency-probe.sh   — N=1 control + N=2/4 rungs (~5 min) [#805 parity]
-#   2. verify-stress.sh        — long-context + boundary (~10-15 min)
+#   2. verify-stress.sh        — long-context + boundary (~5-40 min; its ceiling
+#                                ladder grows with the context size)
 #   3. 8-pack quality          — OPT-IN, skipped by default (#338). Enable with
 #      --with-8pack-thinking[=off|on|both]:
-#        =off  → quality-test.sh --full --no-thinking      (8 packs /150, reasoning OFF, ~45-60 min)
-#        =on   → quality-test.sh --full --enable-thinking   (8 packs /150, reasoning ON,  ~60-90 min)
+#        =off  → quality-test.sh --full --no-thinking      (8 packs /150, reasoning OFF, ~20-80 min)
+#        =on   → quality-test.sh --full --enable-thinking   (8 packs /150, reasoning ON,  ~1.5-3.5 h)
 #        =both → both passes (the production-promotion gate)
-#   4. soak-test.sh fresh-mode — stability over 50 turns (~15-20 min)
+#   4. soak-test.sh fresh-mode — stability over 50 turns (~5-20 min)
 #
-# DEFAULT (no --with-8pack-thinking) = fast structural gates only (verify +
-# bench + stress + soak, ~35-45 min). The long 8-pack is opt-in: new-model
+# DEFAULT (no --with-8pack-thinking) = the structural gates only (verify +
+# bench + bench-agentic + concurrency + stress + soak, ~30 min to 1.5 h; all six
+# took 70 min on Qwen3.8-Flash-Next, 2026-09-08). The 8-pack timings are from
+# docs/QUALITY_TEST.md "Modes". The long 8-pack is opt-in: new-model
 # promotion passes --with-8pack-thinking=both; a quick "does it boot / serve /
 # recall / soak" re-check needs no flag.
 #
@@ -58,7 +61,7 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.
 #   bash scripts/rebench-full.sh \
 #     --url http://192.168.1.50:8887 \
 #     --model 'Qwen3.6-27B MTP ik_llama:instruct' \
-#     --engine llama-cpp                              # vllm|llama-cpp|sglang|other
+#     --engine llama-cpp                              # vllm|llama-cpp|sglang|strata|other
 #
 #   When --url is passed, autodetect is skipped and the chained scripts run
 #   in host-only mode (CONTAINER=none) — no docker logs / docker inspect
@@ -69,18 +72,20 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.
 #   MODEL               served-model-name (default: GET /v1/models)
 #   TAG                 output-dir basename (default: ${MODEL}-YYYYMMDD-HHMM)
 #   OUT_DIR             override the output directory
-#   SOAK_SESSIONS       passed through to soak-test.sh (default: 10 —
-#                       halved from the 20-session default to keep total
-#                       runtime ~1.75-2 hr per leg; bump to 20 for the
-#                       canonical stability matrix when validating new
-#                       compose paths.)
+#   SOAK_SESSIONS       passed through to soak-test.sh (default: 10 in the
+#                       default fresh mode — halved from the 20-session
+#                       default to keep total runtime ~1.75-2 hr per leg;
+#                       bump to 20 for the canonical stability matrix when
+#                       validating new compose paths. Another SOAK_MODE
+#                       keeps soak-test.sh's own preset. Only applied from
+#                       2026-10-31: before, every rebench soak ran 20.)
 #   SOAK_TURNS          passed through to soak-test.sh (default: 5)
 #   SAMPLING_FROM_SERVER
-#                       Set to 1 to inherit sampling from the serving config
-#                       instead of the pack's default temp=0. Passed through
-#                       to quality-test.sh --sampling-from-server. Useful when
-#                       the compose encodes the model's recommended sampling
-#                       (e.g. Qwopus temp=0.8). Tags runs as non-canonical.
+#                       Default 1: the 8-pack measures the model as served —
+#                       the compose's model-card sampler (quality-test.sh's
+#                       default since #1579). Set to 0 for each pack's own
+#                       fixed sampler (greedy thinking-off), the reproducible
+#                       baseline — quality-test.sh --pack-sampling.
 #   ENABLE_THINKING
 #                       Set to 1 to pass request-level enable_thinking=true
 #                       through bench.sh. (The 8-pack quality passes are now
@@ -88,13 +93,14 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.
 #                       --no-thinking, =on forces --enable-thinking — not by
 #                       this env var. #338.)
 #   THINKING_MAX_TOKENS
-#                       Optional thinking budget forwarded to the 8-pack
-#                       reasoning-ON pass (--with-8pack-thinking=on|both).
-#   MAX_TOKENS          Optional completion budget forwarded to BOTH 8-pack
-#                       passes (off + on) as quality-test.sh --max-tokens —
-#                       overrides the per-pack ~1024 default. Raise for verbose
-#                       models that self-truncate the deterministic packs
-#                       (finish_reason=length before the final answer).
+#                       Thinking budget forwarded to the 8-pack reasoning-ON
+#                       pass (--with-8pack-thinking=on|both). Unset, quality-
+#                       test.sh's default applies (16384).
+#   MAX_TOKENS          Completion budget forwarded to BOTH 8-pack passes (off
+#                       + on) as quality-test.sh --max-tokens. Unset, quality-
+#                       test.sh's default applies (4096, not benchlocal's
+#                       per-pack ~1024 — see docs/RUN_EVALS.md "Budgets: set
+#                       for you"); PACK_BUDGETS=1 restores the per-pack ones.
 #
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
@@ -128,12 +134,12 @@ localhost env, port, --resume idempotency). Artifacts land in results/rebench/<t
 
 PIPELINE
   0. verify-full     functional preflight, FAIL-FAST                      (~2 min)
-  1. bench           narrative + code TPS                                 (~5 min)
+  1. bench           narrative + code TPS                                 (~5-15 min)
   1b. bench-agentic  multi-turn prefill curve (agent workload)            (~8 min)
   1c. concurrency    N=1 control + N=2/4 rungs, capped at served slots    (~5 min)
-  2. verify-stress   long-context NIAH ladder + boundary                  (~10-15 min)
-  3. 8-pack quality  OPT-IN via --with-8pack-thinking (needs benchlocal)  (~45-90 min/pass)
-  4. soak            multi-turn VRAM stability                            (~15-20 min)
+  2. verify-stress   long-context NIAH ladder + boundary                  (~5-40 min)
+  3. 8-pack quality  OPT-IN via --with-8pack-thinking (needs benchlocal)  (~20 min-3.5 h/pass)
+  4. soak            multi-turn VRAM stability                            (~5-20 min)
   -> REPORT.md + REPORT-discuss.md synthesized at the end.
 
 USAGE
@@ -143,7 +149,7 @@ OPTIONS
   --with-8pack-thinking[=off|on|both]
                   Add the behavioral 8-pack (/150). off=reasoning-OFF,
                   on=reasoning-ON, both=both passes (production-promotion gate).
-                  Omit to run structural gates only (~35-45 min). Requires
+                  Omit to run structural gates only (~30 min-1.5 h). Requires
                   benchlocal-cli + sandbox images (see docs/QUALITY_TEST.md).
   --with-concurrency-deep
                   Add the mixed-regime rung to the concurrency step: N=4 x 10K
@@ -157,13 +163,13 @@ OPTIONS
   --url URL       Target any OpenAI-compatible endpoint; skips container
                   autodetect and runs host-only (CONTAINER=none).
   --model NAME    Served-model-name (default: GET /v1/models).
-  --engine KIND   vllm|llama-cpp|sglang|other (use with --url).
+  --engine KIND   vllm|llama-cpp|sglang|strata|other (use with --url).
   -h, --help      Show this help and exit.
 
 ENV OVERRIDES (rarely needed — preflight autodetects our composes)
-  URL MODEL TAG OUT_DIR · SOAK_SESSIONS (10) · SOAK_TURNS (5)
-  MAX_TOKENS (both 8-pack passes) · THINKING_MAX_TOKENS (reasoning-ON pass)
-  SAMPLING_FROM_SERVER (inherit serving sampling; tags runs non-canonical)
+  URL MODEL TAG OUT_DIR · SOAK_SESSIONS (10 in fresh mode) · SOAK_TURNS (5)
+  MAX_TOKENS (both 8-pack passes, default 4096) · THINKING_MAX_TOKENS (reasoning-ON pass, 16384)
+  SAMPLING_FROM_SERVER (default 1 = the served sampler; 0 = the packs' fixed one)
   AGENTIC_SESSIONS (1) · AGENTIC_TURNS (12)
   CONCURRENCY_RUNGS ("1 2 4", auto-capped at the served slot count) ·
   CONCURRENCY_PROMPT_TOKENS (256) · CONCURRENCY_GEN_TOKENS (256) ·
@@ -238,6 +244,18 @@ case "${WITH_8PACK}" in
   both)  RUN_8PACK_OFF=1; RUN_8PACK_ON=1 ;;
   *) echo "✗ --with-8pack-thinking must be off|on|both (got: '${WITH_8PACK}')" >&2; exit 2 ;;
 esac
+# The 8-pack runs last, an hour or more in. Check now that benchlocal-cli can be found, so a run that can't
+# score quality says so before it starts, not after every other step (#1888's 512K rebench). Also
+# puts ~/.local/bin on PATH for quality-test.sh when the shell lacks it (scripts/lib/benchlocal-path.sh).
+if [[ -n "${WITH_8PACK}" ]]; then
+  # shellcheck source=lib/benchlocal-path.sh
+  source "$ROOT_DIR/scripts/lib/benchlocal-path.sh"
+  if ! club_benchlocal_on_path; then
+    echo "✗ --with-8pack-thinking needs benchlocal-cli, which isn't on PATH or in ~/.local/bin." >&2
+    echo "  Install it (docs/QUALITY_TEST.md), add its directory to PATH, or drop --with-8pack-thinking." >&2
+    exit 2
+  fi
+fi
 
 # --- endpoint + model auto-detect ------------------------------------------
 # Source preflight if available; it sets URL + CONTAINER from running compose.
@@ -266,7 +284,7 @@ if ! curl -sf -m 5 "$URL/v1/models" >/dev/null 2>&1; then
   else
     echo "  start a compose first: gpu-mode <mode>" >&2
     echo "  or pass an external endpoint:" >&2
-    echo "    bash scripts/rebench-full.sh --url http://HOST:PORT --model NAME --engine vllm|llama-cpp|sglang|other" >&2
+    echo "    bash scripts/rebench-full.sh --url http://HOST:PORT --model NAME --engine vllm|llama-cpp|sglang|strata|other" >&2
   fi
   exit 1
 fi
@@ -274,6 +292,7 @@ fi
 # Resolve actual served model id — eliminates MODEL=qwen vs MODEL=gemma
 # typos that produce HTTP 404 from served-model-name mismatch.
 source "${ROOT_DIR}/scripts/lib/served-model.sh"   # #1360: TabbyAPI-aware served id
+source "${ROOT_DIR}/scripts/lib/served-slots.sh"   # #1577: the one slot-count detector
 DETECTED_MODEL="$(club_served_model_id "$URL")"
 if [[ -n "$DETECTED_MODEL" && -z "${MODEL:-}" ]]; then
   MODEL="$DETECTED_MODEL"
@@ -307,7 +326,16 @@ echo "  resume:      $RESUME"
 echo "  skips:       ${SKIP_CSV:-(none)}"
 echo "  8-pack:      ${WITH_8PACK:-(skipped — opt-in via --with-8pack-thinking=off|on|both)}"
 echo "  agentic:     bench-agentic.sh (sessions=${AGENTIC_SESSIONS:-1}, turns=${AGENTIC_TURNS:-12})"
-echo "  concurrency: rungs ${CONCURRENCY_RUNGS:-1 2 4 (capped at served slots)}$([[ "$WITH_CONCURRENCY_DEEP" == "1" ]] && echo " + deep N=4×10K" || echo " (deep rung off — --with-concurrency-deep)")"
+if [[ -n "${CONCURRENCY_RUNGS:-}" ]]; then
+  _conc_plan="rungs ${CONCURRENCY_RUNGS} (CONCURRENCY_RUNGS)"
+elif [[ "${CONTAINER:-}" == "none" ]]; then
+  # #1577: over --url only SGLang / llama.cpp report a slot count; a vLLM endpoint
+  # falls back to the N=1 control, so say it before the run, not only in the step log.
+  _conc_plan="rungs 1 2 4, capped at the served slot count read at step 1c — a vLLM endpoint reports none over --url, so only N=1 runs unless CONCURRENCY_RUNGS is set"
+else
+  _conc_plan="rungs 1 2 4 (capped at served slots)"
+fi
+echo "  concurrency: ${_conc_plan}$([[ "$WITH_CONCURRENCY_DEEP" == "1" ]] && echo " + deep N=4×10K" || echo " (deep rung off — --with-concurrency-deep)")"
 echo "  hermes env:  BENCHLOCAL_HERMES_RESOLVE_LOCALHOST=${BENCHLOCAL_HERMES_RESOLVE_LOCALHOST:-0}"
 echo "  thinking:    ${ENABLE_THINKING:-0}${THINKING_MAX_TOKENS:+ (max_tokens=$THINKING_MAX_TOKENS)}"
 echo "==============================================================="
@@ -315,10 +343,13 @@ date +"  started:     %Y-%m-%dT%H:%M:%SZ" -u
 echo
 
 # --- capture container snapshot (one-shot, used by rebench-report.py) ------
-# Picks the first vllm-*/llama-cpp-*/sglang-* container — same heuristic
-# preflight uses. Silently no-ops in endpoint-first mode (CONTAINER=none).
+# The container preflight chose (or you named) — #1584: re-picking "the first
+# of ours by name" here snapshotted a different container than the one the run
+# measured whenever two were up. The name heuristic is only the fallback.
+# Silently no-ops in endpoint-first mode (CONTAINER=none).
 if [[ "${CONTAINER:-}" != "none" ]] && command -v docker >/dev/null 2>&1; then
-  CONTAINER_NAME=$(docker ps --format '{{.Names}}' 2>/dev/null \
+  CONTAINER_NAME="${CONTAINER:-}"
+  [[ -n "$CONTAINER_NAME" ]] || CONTAINER_NAME=$(docker ps --format '{{.Names}}' 2>/dev/null \
     | command grep -E "$(club_container_re)" | head -1 || true)
   if [[ -n "$CONTAINER_NAME" ]]; then
     docker inspect "$CONTAINER_NAME" > "$OUT_DIR/container-config.json" 2>/dev/null || true
@@ -439,27 +470,22 @@ URL="$URL" MODEL="$MODEL" \
 # measure QUEUE WAIT and report it as concurrency (the #818 mislabeling), so
 # they are dropped with the reason stated.
 concurrency_rungs() {
-  local slots="" src="" cmd="" rungs=(1) n
-  if [[ "${CONTAINER:-}" != "none" ]] && command -v docker >/dev/null 2>&1 \
-     && [[ -n "${CONTAINER_NAME:-}" ]]; then
-    cmd="$(docker inspect "$CONTAINER_NAME" --format '{{join .Config.Cmd " "}}' 2>/dev/null || true)"
-    slots="$(command grep -oE 'max-num-seqs [0-9]+' <<<"$cmd" | command grep -oE '[0-9]+' | head -1 || true)"
-    [[ -n "$slots" ]] && src="container max-num-seqs"
-    if [[ -z "$slots" ]]; then
-      slots="$(command grep -oE '\-np +[0-9]+' <<<"$cmd" | command grep -oE '[0-9]+' | head -1 || true)"
-      [[ -n "$slots" ]] && src="container -np"
-    fi
-  fi
-  if [[ -z "$slots" ]]; then
-    slots="$(curl -s -m 3 "${URL}/props" 2>/dev/null \
-      | python3 -c 'import json,sys; v=json.load(sys.stdin).get("total_slots",""); print(v if isinstance(v,int) else "")' 2>/dev/null || true)"
-    [[ -n "$slots" ]] && src="server /props total_slots"
+  local slots="" src="" hit="" container="" rungs=(1) n
+  # ONE detector, shared with concurrency-probe.sh (#1577): this used to be a
+  # private, narrower copy with no SGLang sources, so an SGLang endpoint reached
+  # by --url fell back to N=1 while the probe could read its slot count.
+  [[ "${CONTAINER:-}" != "none" ]] && container="${CONTAINER_NAME:-}"
+  hit="$(served_slots "$URL" "$container")"
+  if [[ -n "$hit" ]]; then
+    slots="${hit%%$'\t'*}"; src="${hit#*$'\t'}"
   fi
 
   if [[ -z "$slots" ]]; then
     # Not fatal here (unlike concurrency-probe.sh's own detection, which gates a
     # validation verdict) — but we will not INVENT rungs the server may not have.
-    echo "[concurrency] served slot count undetected (no container cmd, no /props total_slots)."
+    # vLLM reports no slot count over HTTP, so this is the normal outcome for a vLLM
+    # endpoint reached by --url: say so here, in the summary and in REPORT.md (#1577).
+    echo "[concurrency] served slot count undetected (no container flag; no /get_server_info or /props slot count — vLLM exposes none over HTTP)."
     echo "[concurrency] running the N=1 control only — pass CONCURRENCY_RUNGS='1 2 4' to override."
     slots=1; src="undetected"
   else
@@ -472,10 +498,15 @@ concurrency_rungs() {
     fi
   done
   # Explicit override wins over detection, for a server whose slots we can't read.
+  local override=0
   if [[ -n "${CONCURRENCY_RUNGS:-}" ]]; then
     read -ra rungs <<<"$CONCURRENCY_RUNGS"
     echo "[concurrency] rungs overridden: ${rungs[*]}"
+    override=1
   fi
+  # What ran and why — read by the summary below and by rebench-report.py (#1577).
+  concurrency_slots_marker "$OUT_DIR/concurrency-slots.txt" \
+    "$( [[ "$src" == "undetected" ]] && echo undetected || echo "$slots" )" "$src" "${rungs[*]}" "$override"
 
   local rc=0
   for n in "${rungs[@]}"; do
@@ -509,9 +540,19 @@ URL="$URL" MODEL="$MODEL" \
 # --- step 3: 8-pack quality, reasoning OFF (opt-in: --with-8pack-thinking=off|both) --
 # Forces --no-thinking (all 8 packs think-OFF) for a clean with/without-reasoning
 # A/B against step 4 — NOT the pack-default mixed mode. Skipped unless opted in. #338.
+# Both legs run against THIS one boot. Under the server's sampler (the default since #1579) each
+# leg gets the sampler the compose booted with — and where that follows the thinking switch
+# (Qwen3.8: ENABLE_THINKING picks the card's row at boot), one leg runs on the other mode's row.
+# The packs' fixed sampler did not have this problem, so say so instead of measuring it silently.
+if [[ "$RUN_8PACK_OFF$RUN_8PACK_ON" == "11" && "${SAMPLING_FROM_SERVER:-1}" == "1" ]]; then
+  echo "[rebench] ⚠ --with-8pack-thinking=both runs both legs on this one boot, on the server's sampler." >&2
+  echo "[rebench]   Where the compose's sampler follows the thinking switch (Qwen3.8: ENABLE_THINKING," >&2
+  echo "[rebench]   chosen at boot), one leg runs on the other mode's card row. For those, run =off and" >&2
+  echo "[rebench]   =on on separate boots — or SAMPLING_FROM_SERVER=0 for the packs' fixed sampler on both." >&2
+fi
 if [[ "$RUN_8PACK_OFF" == "1" ]]; then
   URL="$URL" MODEL="$MODEL" \
-    SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-0}" \
+    SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-1}" \
     MAX_TOKENS="${MAX_TOKENS:-}" \
     NO_THINKING=1 \
     run_step quality-full "$OUT_DIR/quality-full.log" \
@@ -527,7 +568,7 @@ fi
 # <think> leaks into the graded answer. Skipped unless opted in. #338.
 if [[ "$RUN_8PACK_ON" == "1" ]]; then
   URL="$URL" MODEL="$MODEL" \
-    SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-0}" \
+    SAMPLING_FROM_SERVER="${SAMPLING_FROM_SERVER:-1}" \
     THINKING_MAX_TOKENS="${THINKING_MAX_TOKENS:-}" \
     MAX_TOKENS="${MAX_TOKENS:-}" \
     ENABLE_THINKING=1 \
@@ -539,11 +580,18 @@ else
 fi
 
 # --- step 5: soak-test ------------------------------------------------------
+# soak-test.sh reads SOAK_SESSIONS / SOAK_TURNS. Until 2026-10-31 this step passed
+# SESSIONS= / TURNS=, names it never read, so the halved default never applied and every
+# rebench soak ran soak-test.sh's own 20 sessions (#1857's ran out of its 1800 s cap at
+# session 15). The 10 is for fresh mode; any other SOAK_MODE keeps soak-test.sh's own
+# preset (continuous: 5) unless SOAK_SESSIONS is set.
+_soak_sessions="${SOAK_SESSIONS:-}"
+if [[ -z "$_soak_sessions" && "${SOAK_MODE:-fresh}" == fresh ]]; then _soak_sessions=10; fi
 URL="$URL" MODEL="$MODEL" \
   SOAK_MODE="${SOAK_MODE:-fresh}" \
   SOAK_OUTPUT="$OUT_DIR/soak-artifacts" \
-  SESSIONS="${SOAK_SESSIONS:-10}" \
-  TURNS="${SOAK_TURNS:-5}" \
+  SOAK_SESSIONS="$_soak_sessions" \
+  SOAK_TURNS="${SOAK_TURNS:-5}" \
   run_step soak "$OUT_DIR/soak.log" \
     bash "$ROOT_DIR/scripts/soak-test.sh"
 
@@ -571,6 +619,8 @@ echo "  artifacts:   $OUT_DIR"
 if [[ -f "$OUT_DIR/REPORT.md" ]]; then
   echo "  report:      $OUT_DIR/REPORT.md"
 fi
+_conc_note="$(concurrency_slots_note "$OUT_DIR/concurrency-slots.txt")"
+[[ -n "$_conc_note" ]] && echo "  ⚠ ${_conc_note}"
 echo
 echo "Headline pulls (grep through the logs):"
 echo "  TPS:           grep -E 'mean=|decode_TPS' $OUT_DIR/bench.log"
@@ -588,11 +638,16 @@ echo "  bash scripts/submit-bench.sh --tag $TAG"
 
 # --- measurement record + baseline-induction prompt (catalog-baselines slice 2) ---
 # Auto-emit the #249 measurement record into the per-rig corpus when the served
-# container EXACT-matches a registry slug (identity semantics — a port/substring
+# container is identified as a registry slug (identity semantics — a port/substring
 # match is a shape guess and must not stamp another slug's record; see the c3
 # detect layer). BYO/swap serves have no registry identity → skipped with a note.
+# The slug comes from the ONE resolver the per-step scripts use
+# (measurement_record.resolve_serving, #1477): core + local-layer slugs, pods, and a
+# guard that the container publishes the benchmarked URL's port. This used to be a
+# private core-only copy with no port guard, first match winning, so with two
+# models up a rebench could be recorded under the other one.
 if [[ -f "$OUT_DIR/bench.log" ]] && command -v python3 >/dev/null 2>&1; then
-  OUT_DIR="$OUT_DIR" TAG="$TAG" python3 - <<'PY_RECORD' || true
+  OUT_DIR="$OUT_DIR" TAG="$TAG" URL="$URL" python3 - <<'PY_RECORD' || true
 import json
 import os
 import re
@@ -603,9 +658,9 @@ from pathlib import Path
 root = Path(__file__).resolve().parent if "__file__" in dir() else Path.cwd()
 sys.path.insert(0, str(Path.cwd()))
 try:
-    from scripts.lib.profiles.compose_registry import COMPOSE_REGISTRY
+    from scripts.lib.profiles.compose_registry import get_registry
     from scripts.lib.profiles.measurement_record import (
-        build_record, parse_bench_output, write_record,
+        build_record, parse_bench_output, resolve_serving, write_record,
     )
 except Exception as exc:  # pragma: no cover - env without the profiles tree
     print(f"  record:      skipped (profiles unavailable: {exc})")
@@ -614,29 +669,17 @@ except Exception as exc:  # pragma: no cover - env without the profiles tree
 out_dir = Path(os.environ["OUT_DIR"])
 tag = os.environ["TAG"]
 
-# EXACT container -> slug (never port/substring).
+# The container that served the benchmarked URL -> its slug (identity, never
+# port/substring; the URL's port must be one the container publishes).
 slug = None
 try:
-    names = subprocess.run(
-        ["docker", "ps", "--format", "{{.Names}}"],
-        capture_output=True, text=True, timeout=10,
-    ).stdout.split()
-    norm = {n.replace("_", "-") for n in names}
-    for s, e in COMPOSE_REGISTRY.items():
-        # container name = the compose's container_name default
-        try:
-            txt = Path(e["compose_path"]).read_text(errors="replace")
-        except OSError:
-            continue
-        m = re.search(r'container_name:\s*"?(?:\$\{[^:}]*:-)?([A-Za-z0-9._-]+)\}?"?', txt)
-        if m and m.group(1).replace("_", "-") in norm:
-            slug = s
-            break
+    hit = resolve_serving(os.environ.get("URL"))
+    slug = hit[0] if hit else None
 except Exception:
     pass
 
 if not slug:
-    print("  record:      skipped — no running container exact-matches a registry slug")
+    print("  record:      skipped — no running container serving this URL matches a registry slug")
     raise SystemExit(0)
 
 
@@ -657,14 +700,18 @@ try:
     from scripts.lib.profiles.launch_compat import ProfileError, resolve_variant_pin
 
     exports = resolve_variant_pin(load_profiles(), slug)
-    # empty pin == no single injectable image var (#1365) -> compose default below
-    if exports and "VLLM_NIGHTLY_SHA" not in exports:
-        engine_pin = next(iter(exports.values()))
+    # Only the variable the compose's `image:` reads counts (an ik-llama/* compose
+    # reads IK_LLAMA_IMAGE though its engine injects LLAMACPP_IMAGE; a literal image
+    # ignores the injection). Anything else -> the compose default below.
+    _txt = Path(get_registry()[slug]["compose_path"]).read_text(errors="replace")
+    _m = re.search(r'^\s*image:\s*["\x27]?\$\{([A-Z_0-9]+):-', _txt, re.M)
+    if _m and _m.group(1) in exports:
+        engine_pin = exports[_m.group(1)]
 except Exception:
     pass
 if not engine_pin:
     try:
-        txt = Path(COMPOSE_REGISTRY[slug]["compose_path"]).read_text(errors="replace")
+        txt = Path(get_registry()[slug]["compose_path"]).read_text(errors="replace")
         m = re.search(r'^\s*image:\s*["\x27]?(?:\$\{[A-Z_0-9]+:-)?([^\s}"\x27]+)\}?', txt, re.M)
         engine_pin = m.group(1) if m else None
     except OSError:

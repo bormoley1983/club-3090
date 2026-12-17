@@ -56,6 +56,9 @@
 # GPU COUNT — a single-card slug with `count: all` sees every card on the host,
 # which would claim an all-reduce that never runs. vLLM's default is 1.
 # Custom all-reduce operates over the TP group, so TP is the relevant width.
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 _world_size() {
   local i prev=""
   for i in "$@"; do
@@ -220,7 +223,10 @@ case "$NVLINK_MODE" in
     GPU_COUNT="$_GPU_COUNT"
     if [ "$GPU_COUNT" -gt 2 ]; then
       # Check topology matrix for any NVLink connections (e.g. 2 bridges on 4 cards).
-      if nvidia-smi topo -m 2>/dev/null | command grep -qP '\bNV[0-9]+\b'; then
+      # Captured, then matched: piped into grep -q, nvidia-smi SIGPIPEs and a
+      # host-side caller under pipefail (launch.sh) reads the bridge as absent (#1574).
+      _TOPO_M="$(nvidia-smi topo -m 2>/dev/null)" || true
+      if command grep -qP '\bNV[0-9]+\b' <<<"$_TOPO_M"; then
         _NVLINK_ENABLED=1
         _NVLINK_FOUND=1   # a real NVLink finding (or force_on), not a PCIe peer path
         if _nvlink_full_mesh; then

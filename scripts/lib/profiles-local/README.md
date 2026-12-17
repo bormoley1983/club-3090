@@ -14,8 +14,18 @@ scripts/lib/profiles-local/
 ├── README.md            ← this file (committed)
 ├── .gitignore           ← keeps the contents below out of git (committed)
 ├── models.d/<id>.yml    ModelProfile YAML — same schema as scripts/lib/profiles/models/
+├── extends.d/<id>.yml   slugs attached to a CURATED model (see "Extending a core model")
+├── engines.d/<id>.yml   engine profiles — same schema as scripts/lib/profiles/engines/
+│                        (`catalog.sh register-engine`, or `register` for an unknown engine;
+│                        `catalog.sh unregister-engine` removes one no slug runs on)
 ├── composes/<id>/...    your compose files (same profile-schema layout as models/<id>/)
 └── registry.local.json  registry entries: { "<slug>": { …_entry kwargs… } }
+
+Editing them later: `catalog.sh update --slug S --set K=V` (a slug's entry),
+`catalog.sh update-weights --model M --variant V --set K=V` (a weights variant in
+models.d/ or extends.d/), `catalog.sh update-engine --id ID --add/--set …` (an engine).
+`catalog.sh list` shows all of it, and what is broken, shadowed or unused;
+`catalog.sh prune` removes the unused part.
 ```
 
 ## The easy way: c3 → ⑤ Promote
@@ -36,8 +46,8 @@ That writes all three artifacts above and prints `PROMOTE_OK <slug>`.
 ## Removing a local model
 
 ```
-python3 scripts/lib/profiles/demote.py --slug local/<name>            # asks first
-python3 scripts/lib/profiles/demote.py --slug local/<name> --dry-run  # show the plan
+python3 scripts/lib/profiles/demote.py --slug <engine>/<name>            # asks first
+python3 scripts/lib/profiles/demote.py --slug <engine>/<name> --dry-run  # show the plan
 ```
 
 Removes all three artifacts and prints `DEMOTE_OK <slug>`. It takes the
@@ -48,9 +58,11 @@ compose no longer exists.
 
 It only ever touches this layer. There is no `--layer core`: a curated entry
 lives in git-tracked files and git is its removal tool, so asking to remove a
-non-`local/` slug is refused before anything is read. If two local slugs share a
-model id, the shared profile and compose tree are **kept** and only the slug you
-named is unregistered.
+slug that isn't in this layer is refused before anything is read (a curated one is
+named as such). If two local slugs share a
+model id (only slugs attached to a core model can, see below), the shared compose
+tree is **kept** and only the slug you named is unregistered. An `extends.d` file
+is never removed by demote.
 
 ## The manual way
 
@@ -62,7 +74,7 @@ named is unregistered.
 
    ```json
    {
-     "local/my-model-dual-autoround-int4": {
+     "vllm/my-model-dual-autoround-int4": {
        "model": "my-model",
        "weights_variant": "autoround-int4",
        "workload": "long-ctx-single",
@@ -83,12 +95,56 @@ named is unregistered.
    Keys are exactly the `compose_registry._entry(...)` kwargs; defaults are
    applied the same way. Validate with `bash scripts/diagnose-profile.sh <slug>`.
 
+## Extending a core model (`extends.d/`)
+
+To run a local slug of a model the curated catalog already has (another engine,
+another quant, a fine-tune), don't invent a new model id. Attach it to the curated
+model with `extends.d/<core-model-id>.yml`. `catalog.sh register --model <core id>
+--weights-variant <variant>` writes the file, the compose and the entry for you
+(docs/BRING_YOUR_OWN.md §5, "Attaching a slug to a model we ship"); by hand it looks
+like this:
+
+```yaml
+schema_version: 1
+extends: qwen3.8-flash-next     # a CORE model id; must match this file's name
+weights:                        # NEW variants only
+  ista-iq3s:
+    path: "qwen3.8-flash-next-gsq-rco-gguf/IQ3_S"
+    size_gb: 83.6
+    format: "gguf"
+    hf_repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+    engine: "strata"
+    kind: "main"
+valid_tp_add: [1]               # optional: GPU counts the core profile doesn't list
+```
+
+Then register slugs in `registry.local.json` with `"model": "qwen3.8-flash-next"` and
+`"weights_variant": "ista-iq3s"`. Any number of slugs may attach to one core model,
+and c3 / `switch.sh --list` show them under it.
+
+**Additive only.** An extension can add weights variants and `valid_tp` values,
+nothing else. A variant key the curated profile already has is refused, as is an
+`extends:` that isn't a core model; the profile loader raises on a bad file, and a
+slug's undeclared variant fails the usual C14 check. The curated profile itself is
+never changed. (A `models.d/<core-id>.yml` is ignored with a warning: core wins.)
+Without the extension file, a local entry using a core model id is refused as before.
+
+`demote.py` never removes an extension; `catalog.sh prune` does, once no slug uses a
+variant or the file. `export_pr.py` exports attached slugs (cases 1
+and 2): their composes, registry entries and a weights snippet holding only the new
+variants, for the curated `models/<id>.yml` (see below).
+
 ## Rules
 
-- **Slug namespace:** local slugs MUST start with `local/`. The loader refuses
-  anything else, and refuses any slug or model id that collides with a core
-  catalog row (loudly — a broken `registry.local.json` fails the launch rather
-  than silently shrinking the catalog).
+- **Slug shape:** local slugs are `<engine>/<name>`, the same shape as curated
+  ones; the entry's `origin` field is what marks them local. The old `local/`
+  prefix was removed (#1202) and is refused, with the replacement named. The
+  loader refuses a malformed `registry.local.json`, a duplicate local slug, and a
+  local model id that is a curated model's unless `extends.d/` attaches it —
+  loudly, so a broken file fails the launch rather than silently shrinking the
+  catalog. A local slug whose name a curated one also uses is **not** an error:
+  core wins the lookup and yours is marked shadowed (rename it with
+  `catalog.sh rename`).
 - **Status:** local entries start at `"incubating"` — hidden from
   `switch.sh --list`, launched only with `--force` (see the Status enum in
   `compose_registry.py`). Promote up the enum locally as your model validates.
@@ -99,9 +155,9 @@ named is unregistered.
   model can never become someone's auto-default.
 - **No core writes:** adding a model to the CURATED catalog is a maintainer PR.
   `promote.py --layer core` exists for that workflow and is double-gated
-  (`--layer core` **and** `C3_ALLOW_CORE_PROMOTE=1`); it edits
-  `compose_registry.py` directly and should only ever run in a maintainer
-  checkout on a clean branch (git is the rollback).
+  (`--layer core` **and** `C3_ALLOW_CORE_PROMOTE=1`); it writes the curated
+  files and merges the entry into `registry.yaml`, and should only ever run in
+  a maintainer checkout on a clean branch (git is the rollback).
 
 ## Uninstall
 
@@ -111,7 +167,7 @@ was ever touched.
 
 ## Ports — the 202xx band
 
-The curated catalog occupies **8010–8199** and grows over time, so a local model
+The curated catalog occupies **8010–8299** and grows over time, so a local model
 parked there can collide with a slug that lands in a later `git pull` — and it turns
 the repo's own `test-compose-port-conflicts` guard red on *your* checkout, whose fix
 text invites editing a curated entry you should never touch.
@@ -149,22 +205,27 @@ complete, portable bundle and is the easiest way to do that.
 ## Contributing a local model back to the club catalog
 
 The local layer is a **staging ground for a contribution, not a dead end.** Once
-your model is validated here, one command turns it into a ready-to-commit PR
+your work is validated here, one command turns it into a ready-to-commit PR
 bundle — nothing in the repo is touched, output lands only under `--out`:
 
 ```bash
-python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --check          # validate only, writes nothing
-python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --out ./bundle   # write the bundle
+python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --check --network               # validate only, writes nothing
+python3 scripts/lib/profiles/export_pr.py --spec-file <spec>.json --network --out ~/pr-bundle-<id>   # write the bundle, outside the checkout
 ```
 
-The bundle contains `models/<id>.yml`, your compose translated to the **core**
-layout, and `registry-entry.yaml` (the `entries:` map in exactly the
-`registry.yaml` data subset, headed by its canonical merge command).
+The spec is `{"model_id": "<id>"}` for a model in `models.d/` (a new model) or for
+slugs attached to a curated model through `extends.d/`, and `{"engine_id": "<id>"}`
+for an engine in `engines.d/`. The bundle holds what the PR needs in the **core**
+layout, `registry-entry.yaml` (the `entries:` map in exactly the `registry.yaml`
+data subset, headed by its canonical merge command), and a `PR_BODY.md` filled from
+the repo's own PR template.
 
-`export_pr.py` **refuses (exit 3)** when the local model is missing what a
-maintainer would bounce the PR for — a real `display_name` / `family`, a
-well-formed weights map, complete registry-entry kwargs, a vLLM `kvcalc_key`, and
-the compose's mandatory `Status:` header. Fix what it names and re-run.
+`export_pr.py` **refuses (exit 3)** on what a maintainer would bounce the PR for:
+required profile and registry fields, the required catalog rules, and with
+`--network` the Hugging Face download and the anonymous image pull. Fix what it
+names and re-run. The full walkthrough, case by case, is
+[docs/BRING_YOUR_OWN.md](../../../docs/BRING_YOUR_OWN.md) §5.
 
-In the cockpit this is the **`E` — Export as PR bundle** action on the same
-Promote screen (`⏎ Write LOCAL layer · C WRITE CORE REGISTRY · E Export as PR bundle`).
+In the cockpit, a new model exports with the **`E` — Export as PR bundle** action on
+the same Promote screen (`⏎ Write LOCAL layer · C WRITE CORE REGISTRY · E Export as PR bundle`).
+Slugs attached to a curated model and engines are command-line only for now.

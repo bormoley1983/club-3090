@@ -26,6 +26,9 @@
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 [[ -n "${_PREFLIGHT_LOADED:-}" ]] && return 0
 # shellcheck source=lib/club-containers.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.sh"
@@ -35,6 +38,9 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/served-model.sh"
 # carry its own image regex and was blind to our own fork's image name.
 # shellcheck source=scripts/lib/engine-kind.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/engine-kind.sh"
+# #1584: ports_serve_url — does a container's published port serve URL= on this host?
+# shellcheck source=lib/listen-scope.sh
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/listen-scope.sh"
 _PREFLIGHT_LOADED=1
 _PREFLIGHT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -127,14 +133,16 @@ preflight_gpu() {
   # detected. Composes run cross-rig but per-class gotchas (ctx derate,
   # VRAM envelope, SM-gated kernels) live in the FAQ — easier to catch
   # the hint here than for a user to discover it after a confusing run.
-  if echo "$gpu_lines" | command grep -qE "RTX 4090"; then
+  if command grep -qE "RTX 4090" <<<"$gpu_lines"; then
     echo "[preflight] note:    4090 detected → docs/FAQ.md#can-i-use-a-4090-instead-of-a-3090 (ctx ceiling ~15–20% lower than headless 3090)"
   fi
-  if echo "$gpu_lines" | command grep -qE "RTX 5090"; then
+  if command grep -qE "RTX 5090" <<<"$gpu_lines"; then
     echo "[preflight] note:    5090 detected → docs/FAQ.md#can-i-use-a-5090 (32 GB envelope unlocks single-card configs)"
   fi
   # nvidia-container-toolkit check — needed for docker GPU access.
-  if ! docker info 2>/dev/null | command grep -qi 'Runtimes:.*nvidia'; then
+  local docker_info
+  if ! { docker_info="$(docker info 2>/dev/null)" \
+         && command grep -qi 'Runtimes:.*nvidia' <<<"$docker_info"; }; then
     echo "[preflight] WARN:  Docker doesn't list the 'nvidia' runtime. If 'docker compose up' fails" >&2
     echo "                   with 'unknown runtime' or 'could not select device driver', install:" >&2
     echo "                   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/" >&2
@@ -756,7 +764,7 @@ preflight_repo_drift() {
 
   # Fast bail-outs — silent.
   [[ "${PREFLIGHT_NO_FETCH:-0}" == "1" ]] && return 0
-  [[ -d "${repo_root}/.git" ]] || return 0
+  [[ -e "${repo_root}/.git" ]] || return 0   # -e: a worktree's .git is a file
   command -v git >/dev/null 2>&1 || return 0
 
   # Only check on master — on a feature branch, "behind master" is expected
@@ -805,11 +813,12 @@ preflight_repo_drift() {
   return 0
 }
 
-# preflight_hf_token — verify HF_TOKEN is set; warn if not.
+# preflight_hf_token — note when HF_TOKEN is not set.
 #
-# Soft warning (returns 0) — Qwen3.6-27B is T&C-gated on HuggingFace, so
-# missing HF_TOKEN will cause `hf download` to fail with a generic error
-# later. Surfacing the issue early saves a round-trip.
+# Soft (returns 0). Most repos the catalog downloads are public and need no
+# token; a gated one (its Hugging Face page asks you to accept terms) fails
+# with a 401 without it. Name no model here: the old text said Qwen3.6-27B was
+# gated and linked Qwen3-Next-80B, neither true nor in the catalog (#1742).
 #
 # Skip via: PREFLIGHT_NO_HF_TOKEN=1
 preflight_hf_token() {
@@ -817,12 +826,10 @@ preflight_hf_token() {
     return 0
   fi
   if [[ -z "${HF_TOKEN:-}" ]]; then
-    echo "[preflight] WARNING: HF_TOKEN is not set in the environment." >&2
-    echo "[preflight]          Qwen3.6-27B is T&C-gated on HuggingFace; downloads will fail without a token." >&2
-    echo "[preflight]          Fix: visit https://huggingface.co/settings/tokens, create a read token," >&2
-    echo "[preflight]               accept the model T&C at https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct" >&2
-    echo "[preflight]               (and any other Qwen3-Next variant you'll use)," >&2
-    echo "[preflight]               then export HF_TOKEN=hf_... in your shell or .env file." >&2
+    echo "[preflight] note: HF_TOKEN is not set. Public repos download without it." >&2
+    echo "[preflight]       A gated repo (its Hugging Face page asks you to accept terms) needs one:" >&2
+    echo "[preflight]       accept the terms on that page, create a read token at https://huggingface.co/settings/tokens," >&2
+    echo "[preflight]       then save it: bash scripts/settings.sh set HF_TOKEN=hf_...   (goes to secrets.env, 0600)" >&2
     return 0
   fi
   # Sanity check token format — HF tokens start with hf_ and are 30+ chars
@@ -913,6 +920,126 @@ _preflight_escapes_mount() {
   return 0                                            # escapes: container will not see it
 }
 
+# _preflight_compose_mounts_model_dir_whole <compose>... — true when a compose mounts
+# ${MODEL_DIR} itself at /models, so /models/<sub> in the container is
+# ${MODEL_DIR}/<sub> on the host.
+_preflight_compose_mounts_model_dir_whole() {
+  # No `grep -q` at the end of this pipe: the launchers and their tests run under pipefail,
+  # and once -q had matched and exited, the first grep's SIGPIPE turned "mounts it" into
+  # "doesn't", so a SGLang slug with no weights on disk passed preflight (seen under load:
+  # 4 of 960 calls on the reference rig, and test-preflight-compose-deps on GitHub's runner).
+  # A plain grep reads to the end; its matches go nowhere.
+  command grep -hv '^[[:space:]]*#' "$@" 2>/dev/null \
+    | command grep -E '\$\{MODEL_DIR[^}]*\}:/models(:ro)?(["'"'"'[:space:]]|$)' >/dev/null
+}
+
+# _preflight_compose_command_model_paths <compose>... — the /models/<path> elements
+# of an exec-form `command: [ ... ]` list, which may span lines.
+_preflight_compose_command_model_paths() {
+  awk '
+    FNR == 1 { incmd = 0 }
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      if (!incmd && line ~ /^[[:space:]]*command:[[:space:]]*\[/) {
+        incmd = 1
+        sub(/^[[:space:]]*command:[[:space:]]*/, "", line)
+      }
+      if (incmd) {
+        print line
+        if (line ~ /\]/) incmd = 0
+      }
+    }' "$@" 2>/dev/null \
+    | command grep -oE '/models/[^]"'"'"'\\[:space:],]+' || true
+}
+
+# _preflight_compose_tabby_model_paths <compose>... — /models/<name> for a TabbyAPI (ExLlamaV3)
+# command, which names its model as `--model-dir /models --model-name <folder>`: a folder name
+# and a directory, never a /models/<path> token, so neither reader above sees it. The exl3
+# slugs mount the whole ${MODEL_DIR} at /models, so `weights.sh show` listed no weights
+# folder for them and preflight never checked theirs. Reads the `command:` list in either
+# form (`[ ... ]` or one `- item` per line). Only --model-dir /models maps onto MODEL_DIR;
+# another directory, or no --model-dir, gives nothing rather than a guessed host path.
+_preflight_compose_tabby_model_paths() {
+  awk '
+    function flush() { if (dir == "/models" && name != "") print "/models/" name; dir = ""; name = ""; prev = "" }
+    function take(item) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
+      gsub(/^["\047]|["\047]$/, "", item)
+      if (item ~ /^--model-dir=/)  { dir = substr(item, 13); prev = ""; return }
+      if (item ~ /^--model-name=/) { name = substr(item, 14); prev = ""; return }
+      if (prev == "--model-dir")  dir = item
+      if (prev == "--model-name") name = item
+      prev = item
+    }
+    FNR == 1 { if (NR > 1) flush(); incmd = 0; flow = 0 }
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      sub(/[[:space:]]+#.*$/, "", line)
+      if (!incmd && line ~ /^[[:space:]]*command:/) {
+        incmd = 1
+        rest = line; sub(/^[[:space:]]*command:[[:space:]]*/, "", rest)
+        if (rest ~ /^\[/) {
+          flow = 1; sub(/^\[/, "", rest)
+          if (rest ~ /\]/) { sub(/\].*$/, "", rest); n = split(rest, a, ","); for (i = 1; i <= n; i++) take(a[i]); incmd = 0; flow = 0 }
+          else { n = split(rest, a, ","); for (i = 1; i <= n; i++) if (a[i] ~ /[^[:space:]]/) take(a[i]) }
+        }
+        next
+      }
+      if (incmd && flow) {
+        done_ = (line ~ /\]/); if (done_) sub(/\].*$/, "", line)
+        n = split(line, a, ","); for (i = 1; i <= n; i++) if (a[i] ~ /[^[:space:]]/) take(a[i])
+        if (done_) { incmd = 0; flow = 0 }
+        next
+      }
+      if (incmd) {
+        if (line ~ /^[[:space:]]*- /) { item = line; sub(/^[[:space:]]*- /, "", item); take(item); next }
+        if (line ~ /^[[:space:]]*$/) next
+        incmd = 0
+      }
+    }
+    END { flush() }' "$@" 2>/dev/null || true
+}
+
+# _preflight_compose_script_model_paths <compose>... — the /models/<path> that a
+# shell-script `command:` passes to SGLang's --model-path, written either literally or
+# through a variable the script assigns first:
+#
+#     M=/models/nanbeige4.3-33b-autoround-int4
+#     exec python3 -m sglang.launch_server --model-path "$$M" ...
+#
+# Every SGLang compose that mounts the whole ${MODEL_DIR} names its model this way, and
+# neither reader above sees it (the script is a block scalar, not a `command: [...]`
+# list), so with no weights on disk preflight passed and the user got an SGLang
+# traceback instead of the download recipe. Only the FIRST assignment counts: it is the
+# script's default, and a later one sits behind a condition this reader cannot evaluate.
+# Other /models/… paths in the script stay unread: a drafter behind ${DRAFTER_DIR:-…}
+# may be switched off with SPEC_N=0, and those scripts check it themselves.
+_preflight_compose_script_model_paths() {
+  local f val var
+  for f in "$@"; do
+    while IFS= read -r val; do
+      val="${val//\"/}"
+      val="${val//\'/}"
+      case "$val" in
+        /models/*) printf '%s\n' "$val" ;;
+        \$*)
+          var="${val//\$/}"
+          var="${var#\{}"
+          var="${var%\}}"
+          [[ "$var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+          command grep -v '^[[:space:]]*#' "$f" 2>/dev/null \
+            | command grep -m1 -E "^[[:space:]]*${var}=" \
+            | sed -E "s/^[[:space:]]*${var}=//; s/^[\"']//; s/[\"'][[:space:]]*\$//" || true
+          ;;
+      esac
+    done < <(command grep -v '^[[:space:]]*#' "$f" 2>/dev/null \
+               | command grep -oE -- '--model-path[[:space:]]+[^[:space:]\\]+' \
+               | awk '{print $2}' || true)
+  done | command grep -E '^(/models/|\$\{[A-Za-z_][A-Za-z0-9_]*:-/models/)' || true
+}
+
 _preflight_compose_flag_paths() {
   local flags="$1"
   shift
@@ -947,8 +1074,12 @@ _preflight_compose_path_default() {
   # Compose files commonly use ${VAR:-default/path}. Presence checks should use
   # the path the compose will use by default; explicit env overrides are handled
   # by callers for user-facing knobs such as GGUF_FILE.
-  value="$(printf '%s' "$value" | sed -E 's#\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}#\1#g')"
+  # ⚠️ ORDER MATTERS: strip the ${MODEL_DIR…} prefix BEFORE resolving defaults.
+  # The other way round, `${MODEL_DIR:-/mnt/models}/sub` resolved to
+  # `/mnt/models/sub`, the strip then found nothing, and the caller prefixed
+  # model_dir again: a doubled `/mnt/models//mnt/models/sub`, reported missing.
   value="$(printf '%s' "$value" | sed -E 's#\$\{MODEL_DIR[^}]*\}/?##g')"
+  value="$(printf '%s' "$value" | sed -E 's#\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}#\1#g')"
   value="${value#/models/}"
   value="${value#/root/.cache/huggingface/}"
   # Strip a trailing `}` left when a path is the DEFAULT inside an outer
@@ -1003,12 +1134,28 @@ _preflight_weights_reader() {
 
 _preflight_weight_recipe_for_path() {
   local rel="$1"
+  local model_hint="${2:-}"
   local reader env_lines
   reader="$(_preflight_weights_reader)"
   command -v python3 >/dev/null 2>&1 || return 1
   [[ -f "$reader" ]] || return 1
-  env_lines="$(python3 "$reader" lookup "$rel" 2>/dev/null)" || return 1
+  env_lines="$(python3 "$reader" lookup "$rel" ${model_hint:+--model "$model_hint"} 2>/dev/null)" || return 1
   eval "$env_lines"
+}
+
+# _preflight_compose_model_hint <compose_file> — the model a compose belongs to, from
+# its models/<id>/<engine>/compose/ path (or a local layer's composes/<id>/). Empty when
+# the path says nothing. It only breaks ties between models that declare the same
+# weights dir: the DFlash2 drafter is an entry of both qwen3.8-27b and
+# thinkingcap-qwen3.8-27b, and without it a Qwen3.8-27B slug fetched through
+# ThinkingCap's setup (#1742).
+_preflight_compose_model_hint() {
+  local compose_file="$1"
+  if [[ "$compose_file" =~ (^|/)models/([^/]+)/[^/]+/compose/ ]]; then
+    printf '%s' "${BASH_REMATCH[2]}"
+  elif [[ "$compose_file" =~ (^|/)profiles-local/composes/([^/]+)/ ]]; then
+    printf '%s' "${BASH_REMATCH[2]}"
+  fi
 }
 
 _preflight_weight_recipe_for_key() {
@@ -1028,7 +1175,27 @@ _preflight_weight_hf_command() {
   # same bytes setup.sh would. Unset -> no flag (track HEAD).
   local rev=""
   [[ -n "${WEIGHT_REVISION:-}" ]] && rev=" --revision ${WEIGHT_REVISION}"
-  if [[ -n "${WEIGHT_FILES:-}" ]]; then
+  local -a entries=()
+  local f quoted="" globbed=0
+  read -r -a entries <<< "${WEIGHT_FILES:-}"
+  for f in "${entries[@]}"; do
+    case "$f" in *[\*\?\[]*|*/) globbed=1 ;; esac
+    quoted+=" '${f//\'/\'\\\'\'}'"
+  done
+  if [[ "$globbed" == "1" ]]; then
+    # A glob entry (*.safetensors, tiktoken/*) is a pattern for hf, and quoted, or the
+    # user's shell expands it against their cwd first. Two or more names, given as
+    # names, are patterns to every hf CLI (0.36 and 1.x alike); --include can't carry
+    # them, because huggingface_hub 0.x keeps only the LAST of a repeated --include. A
+    # lone name is fetched as that literal file, so one pattern goes to --include.
+    if (( ${#entries[@]} == 1 )); then
+      printf 'hf download %s --include%s%s --local-dir %s/%s' \
+        "$WEIGHT_REPO" "$quoted" "$rev" "$model_dir_expr" "$WEIGHT_SUBDIR"
+    else
+      printf 'hf download %s%s%s --local-dir %s/%s' \
+        "$WEIGHT_REPO" "$quoted" "$rev" "$model_dir_expr" "$WEIGHT_SUBDIR"
+    fi
+  elif [[ -n "${WEIGHT_FILES:-}" ]]; then
     printf 'hf download %s %s%s --local-dir %s/%s' \
       "$WEIGHT_REPO" "$WEIGHT_FILES" "$rev" "$model_dir_expr" "$WEIGHT_SUBDIR"
   else
@@ -1048,13 +1215,14 @@ _preflight_weight_setup_command() {
 
 _preflight_weight_hint_keys() {
   local model_dir="$1"
-  shift
+  local model_hint="$2"
+  shift 2
   local item rel key
   local keys=()
 
   for item in "$@"; do
     rel="$(_preflight_missing_rel "$model_dir" "$item")"
-    if _preflight_weight_recipe_for_path "$rel"; then
+    if _preflight_weight_recipe_for_path "$rel" "$model_hint"; then
       key="$WEIGHT_KEY"
       if ! _preflight_list_has "$key" "${keys[@]}"; then
         keys+=("$key")
@@ -1066,7 +1234,8 @@ _preflight_weight_hint_keys() {
 
 _preflight_print_weight_hints() {
   local model_dir="$1"
-  shift
+  local model_hint="$2"
+  shift 2
   local key any_hint=0 setup_cmd hf_cmd
 
   echo "[preflight]   If weights are already elsewhere, export MODEL_DIR=/path/to/models and retry." >&2
@@ -1096,17 +1265,21 @@ _preflight_print_weight_hints() {
         echo "[preflight]     note: ${_wmn}" >&2
         unset _wmn
     fi
-  done < <(_preflight_weight_hint_keys "$model_dir" "$@")
+  done < <(_preflight_weight_hint_keys "$model_dir" "$model_hint" "$@")
 
   if [[ "$any_hint" != "1" ]]; then
     echo "[preflight]   Check the compose header for its model-specific hf download command." >&2
   fi
 }
 
+# Returns 0 when it fetched and the re-check passed, 2 when it fetched and the re-check
+# still failed (that check has printed its own ERROR, Fix and Skip lines, so the caller
+# adds nothing), and 1 when it offered nothing or the user declined.
 _preflight_offer_fetch_missing() {
   local compose_file="$1"
   local model_dir="$2"
-  shift 2
+  local model_hint="$3"
+  shift 3
 
   [[ "${PREFLIGHT_NO_FETCH_PROMPT:-0}" != "1" ]] || return 1
   [[ -t 0 && -t 1 ]] || return 1
@@ -1122,7 +1295,7 @@ _preflight_offer_fetch_missing() {
     if ! _preflight_list_has "$key" "${keys[@]}"; then
       keys+=("$key")
     fi
-  done < <(_preflight_weight_hint_keys "$model_dir" "$@")
+  done < <(_preflight_weight_hint_keys "$model_dir" "$model_hint" "$@")
 
   [[ ${#keys[@]} -gt 0 ]] || return 1
 
@@ -1133,12 +1306,14 @@ _preflight_offer_fetch_missing() {
   root_dir="$(_preflight_setup_root)"
   for key in "${keys[@]}"; do
     _preflight_weight_recipe_for_key "$key" || continue
-    local env_args=("MODEL_DIR=${model_dir}" "WEIGHT_KEY=${key}")
+    # SETUP_FOR_LAUNCH: the launch carries on after this, so setup.sh skips its
+    # "Next — launch it" block, which names the model's default slug, not this one.
+    local env_args=("MODEL_DIR=${model_dir}" "WEIGHT_KEY=${key}" "SETUP_FOR_LAUNCH=1")
     echo "[preflight] fetching ${WEIGHT_LABEL:-$key} ..." >&2
     env "${env_args[@]}" bash "${root_dir}/scripts/setup.sh" "${WEIGHT_SETUP_MODEL}"
   done
 
-  PREFLIGHT_NO_FETCH_PROMPT=1 preflight_compose_deps "$compose_file"
+  PREFLIGHT_NO_FETCH_PROMPT=1 preflight_compose_deps "$compose_file" || return 2
 }
 
 # _preflight_shard_scan <dir> — #1042 weight-shard presence scan.
@@ -1204,21 +1379,11 @@ for prefix, (total, width) in sorted(groups.items()):
 PY
 }
 
-preflight_compose_deps() {
-  local compose_file="$1"
-  if [[ "${PREFLIGHT_NO_COMPOSE_DEPS:-0}" == "1" ]]; then
-    return 0
-  fi
-  if [[ ! -f "$compose_file" ]]; then
-    echo "[preflight] ERROR: compose file not found: $compose_file" >&2
-    return 1
-  fi
-
-  local model_dir
-  model_dir="$(_preflight_compose_model_dir "$compose_file")"
-
-  local compose_files=("$compose_file")
-  local compose_dir extends_file
+# _preflight_compose_files <compose_file> — the compose plus every file it pulls in
+# through `extends: file:`, one per line, compose first.
+_preflight_compose_files() {
+  local compose_file="$1" compose_dir extends_file
+  printf '%s\n' "$compose_file"
   compose_dir="$(cd -- "$(dirname -- "$compose_file")" && pwd)"
   while IFS= read -r extends_file; do
     extends_file="$(_preflight_trim "$extends_file")"
@@ -1228,17 +1393,29 @@ preflight_compose_deps() {
     extends_file="${extends_file%'}"
     [[ -n "$extends_file" ]] || continue
     [[ "$extends_file" == /* ]] || extends_file="${compose_dir}/${extends_file}"
-    [[ -f "$extends_file" ]] && compose_files+=("$extends_file")
+    [[ -f "$extends_file" ]] && printf '%s\n' "$extends_file"
   done < <(command grep -hE '^[[:space:]]*file:[[:space:]]*[^#[:space:]]+' "$compose_file" \
     | sed -E 's/^[[:space:]]*file:[[:space:]]*//' || true)
+}
 
-  local missing=()
-  local escaped=()
-  # Model dirs that exist and are worth a #1042 shard scan (deduped below):
-  # HF subdirs with a config.json, GGUF/drafter/mmproj parent dirs, SGLang
-  # ${MODEL_DIR}/... volume dirs.
-  local shard_dirs=()
-  local shard_note=0
+# preflight_compose_weight_paths <compose_file> — every weights path the compose
+# mounts, as `<class><TAB><path relative to MODEL_DIR>` lines, in the order
+# preflight_compose_deps checks them. Classes:
+#   gguf / draft / mmproj — a llama.cpp-family FILE (-m / the drafter / --mmproj)
+#   hf                    — a vLLM HF-cache subdir (expects <dir>/config.json)
+#   volume                — a ${MODEL_DIR}/<path> volume source (file or dir)
+#   command               — a /models/<dir> named by a whole-MODEL_DIR compose's
+#                           exec-form or script `command:` (expects config.json)
+# The GGUF_FILE / DRAFT_FILE / MMPROJ_FILE overrides apply as they do at launch.
+#
+# This is THE reader of what a compose mounts: preflight_compose_deps checks these
+# paths and scripts/weights.sh (#1814) maps them to weights folders. Keep one copy —
+# a second reader would drift, and weights.sh deletes files on its answer.
+preflight_compose_weight_paths() {
+  local compose_file="$1"
+  [[ -f "$compose_file" ]] || return 1
+  local compose_files=()
+  mapfile -t compose_files < <(_preflight_compose_files "$compose_file")
 
   # Engine detection: llama.cpp composes mount ${MODEL_DIR}:/models and pass
   # `-m /models/<path>` or `--model /models/<path>`; vLLM composes mount
@@ -1267,11 +1444,11 @@ preflight_compose_deps() {
   done < <(command grep -hE '^[[:space:]]*image:' "${compose_files[@]}" \
              | sed -E 's/^[[:space:]]*image:[[:space:]]*//; s/^["'"'"']//; s/["'"'"']$//' || true)
 
+  local token path
   if [[ $is_llamacpp -eq 1 ]]; then
     local gguf_paths=()
     local draft_paths=()
     local mmproj_paths=()
-    local token path
 
     # Target weights: -m / --model
     while IFS= read -r token; do
@@ -1304,69 +1481,128 @@ preflight_compose_deps() {
       mmproj_paths=("$MMPROJ_FILE")
     fi
 
-    for path in "${gguf_paths[@]}"; do
-      if [[ ! -f "${model_dir}/${path}" ]]; then
-        missing+=("${model_dir}/${path} (llama.cpp GGUF weights)")
-      else
-        _preflight_escapes_mount "$model_dir" "${model_dir}/${path}" && escaped+=("${model_dir}/${path}")
-        shard_dirs+=("$(dirname -- "${model_dir}/${path}")")
-      fi
-    done
-    for path in "${draft_paths[@]}"; do
-      if [[ ! -f "${model_dir}/${path}" ]]; then
-        missing+=("${model_dir}/${path} (speculative drafter GGUF)")
-      else
-        _preflight_escapes_mount "$model_dir" "${model_dir}/${path}" && escaped+=("${model_dir}/${path}")
-        shard_dirs+=("$(dirname -- "${model_dir}/${path}")")
-      fi
-    done
-    for path in "${mmproj_paths[@]}"; do
-      if [[ ! -f "${model_dir}/${path}" ]]; then
-        missing+=("${model_dir}/${path} (vision projector)")
-      else
-        _preflight_escapes_mount "$model_dir" "${model_dir}/${path}" && escaped+=("${model_dir}/${path}")
-        shard_dirs+=("$(dirname -- "${model_dir}/${path}")")
-      fi
-    done
-  else
-    local seen_subdirs=" "
-    local subdir
+    for path in ${gguf_paths[@]+"${gguf_paths[@]}"};     do printf 'gguf\t%s\n' "$path"; done
+    for path in ${draft_paths[@]+"${draft_paths[@]}"};   do printf 'draft\t%s\n' "$path"; done
+    for path in ${mmproj_paths[@]+"${mmproj_paths[@]}"}; do printf 'mmproj\t%s\n' "$path"; done
+    return 0
+  fi
 
-    # vLLM path — collect every in-container HF model path the compose names:
-    # main `--model` entries and JSON `--speculative-config` draft models.
-    while IFS= read -r token; do
-      subdir="$(_preflight_compose_vllm_subdir "$token")"
-      [[ -n "$subdir" ]] || continue
-      if [[ "$seen_subdirs" != *" ${subdir} "* ]]; then
-        seen_subdirs+="${subdir} "
-        if [[ ! -f "${model_dir}/${subdir}/config.json" ]]; then
-          missing+=("${model_dir}/${subdir}/config.json (HF model)")
-        else
-          # Present enough to scan — the #1042 shard check runs on it below.
-          shard_dirs+=("${model_dir}/${subdir}")
-        fi
-      fi
-    # Char-class must NOT exclude `:` or `}` — model paths can be
-    # `/root/.cache/huggingface/${MODEL_SUBDIR:-default}` (vLLM) and excluding
-    # those truncated the token to `${MODEL_SUBDIR` before _preflight_compose_path_default
-    # could resolve the `:-default`, causing a false "missing" (the gemma-4-12b
-    # MODEL_SUBDIR/SPEC_MODEL_SUBDIR composes). Stop only at real delimiters
-    # (quote / whitespace / comma); the `${VAR:-default}` resolver runs downstream.
-    done < <(command grep -hv '^[[:space:]]*#' "${compose_files[@]}" 2>/dev/null | command grep -oE '/root/\.cache/huggingface/[^"'\''\\[:space:],]+' || true)
+  local seen_subdirs=" "
+  local subdir
 
-    # Experimental SGLang composes mount individual MODEL_DIR subdirectories to
-    # /models/target and /models/drafter instead of using the HF cache mount.
+  # vLLM path — collect every in-container HF model path the compose names:
+  # main `--model` entries and JSON `--speculative-config` draft models.
+  while IFS= read -r token; do
+    subdir="$(_preflight_compose_vllm_subdir "$token")"
+    [[ -n "$subdir" ]] || continue
+    if [[ "$seen_subdirs" != *" ${subdir} "* ]]; then
+      seen_subdirs+="${subdir} "
+      printf 'hf\t%s\n' "$subdir"
+    fi
+  # Char-class must NOT exclude `:` or `}` — model paths can be
+  # `/root/.cache/huggingface/${MODEL_SUBDIR:-default}` (vLLM) and excluding
+  # those truncated the token to `${MODEL_SUBDIR` before _preflight_compose_path_default
+  # could resolve the `:-default`, causing a false "missing" (the gemma-4-12b
+  # MODEL_SUBDIR/SPEC_MODEL_SUBDIR composes). Stop only at real delimiters
+  # (quote / whitespace / comma); the `${VAR:-default}` resolver runs downstream.
+  done < <(command grep -hv '^[[:space:]]*#' "${compose_files[@]}" 2>/dev/null | command grep -oE '/root/\.cache/huggingface/[^"'\''\\[:space:],]+' || true)
+
+  # Experimental SGLang composes mount individual MODEL_DIR subdirectories to
+  # /models/target and /models/drafter instead of using the HF cache mount.
+  while IFS= read -r token; do
+    path="$(_preflight_compose_path_default "$token")"
+    path="${path%%:*}"
+    [[ -n "$path" ]] || continue
+    printf 'volume\t%s\n' "$path"
+  # Comment lines are skipped, as in the vLLM extractor above: a compose header
+  # that MENTIONS `${MODEL_DIR}/sub` was otherwise checked as a mount.
+  done < <(command grep -hv '^[[:space:]]*#' "${compose_files[@]}" 2>/dev/null | command grep -oE '\$\{MODEL_DIR[^}]*\}/[^"[:space:]]+' || true)
+
+  # bucko-vllm mounts the whole ${MODEL_DIR} at /models and names the model (and
+  # the Swift slug's drafter) as bare exec-form `command:` arguments, with no flag,
+  # so none of the readers above saw them and a missing or misnamed folder got past
+  # preflight to fail inside the container (Discussion #1700). SGLang does the same
+  # with a shell-script `command:` whose --model-path names a variable set to
+  # /models/<sub>, and TabbyAPI (the exl3 slugs) with `--model-dir /models --model-name <folder>`.
+  # Only those three readers count: elsewhere `/models/…` is also a
+  # bind-mount TARGET (SGLang's chat templates) or a shell default, which must not be
+  # checked as a host path.
+  if _preflight_compose_mounts_model_dir_whole "${compose_files[@]}"; then
     while IFS= read -r token; do
       path="$(_preflight_compose_path_default "$token")"
-      path="${path%%:*}"
       [[ -n "$path" ]] || continue
-      if [[ ! -e "${model_dir}/${path}" ]]; then
-        missing+=("${model_dir}/${path} (MODEL_DIR volume path)")
-      elif [[ -d "${model_dir}/${path}" ]]; then
-        shard_dirs+=("${model_dir}/${path}")
-      fi
-    done < <(command grep -hoE '\$\{MODEL_DIR[^}]*\}/[^"[:space:]]+' "${compose_files[@]}" || true)
+      printf 'command\t%s\n' "$path"
+    done < <({ _preflight_compose_command_model_paths "${compose_files[@]}"
+               _preflight_compose_script_model_paths "${compose_files[@]}"
+               _preflight_compose_tabby_model_paths "${compose_files[@]}"; } | sort -u)
   fi
+  return 0
+}
+
+preflight_compose_deps() {
+  local compose_file="$1"
+  if [[ "${PREFLIGHT_NO_COMPOSE_DEPS:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ ! -f "$compose_file" ]]; then
+    echo "[preflight] ERROR: compose file not found: $compose_file" >&2
+    return 1
+  fi
+
+  local model_dir
+  model_dir="$(_preflight_compose_model_dir "$compose_file")"
+
+  local missing=()
+  local escaped=()
+  # Model dirs that exist and are worth a #1042 shard scan (deduped below):
+  # HF subdirs with a config.json, GGUF/drafter/mmproj parent dirs, SGLang
+  # ${MODEL_DIR}/... volume dirs.
+  local shard_dirs=()
+  local shard_note=0
+
+  # WHAT the compose mounts comes from preflight_compose_weight_paths (one reader,
+  # shared with scripts/weights.sh); this loop only decides what each path needs.
+  local cls path
+  while IFS=$'\t' read -r cls path; do
+    [[ -n "$path" ]] || continue
+    case "$cls" in
+      gguf|draft|mmproj)
+        local what="llama.cpp GGUF weights"
+        [[ "$cls" == "draft" ]] && what="speculative drafter GGUF"
+        [[ "$cls" == "mmproj" ]] && what="vision projector"
+        if [[ ! -f "${model_dir}/${path}" ]]; then
+          missing+=("${model_dir}/${path} (${what})")
+        else
+          _preflight_escapes_mount "$model_dir" "${model_dir}/${path}" && escaped+=("${model_dir}/${path}")
+          shard_dirs+=("$(dirname -- "${model_dir}/${path}")")
+        fi
+        ;;
+      hf)
+        if [[ ! -f "${model_dir}/${path}/config.json" ]]; then
+          missing+=("${model_dir}/${path}/config.json (HF model)")
+        else
+          # Present enough to scan — the #1042 shard check runs on it below.
+          shard_dirs+=("${model_dir}/${path}")
+        fi
+        ;;
+      volume)
+        if [[ ! -e "${model_dir}/${path}" ]]; then
+          missing+=("${model_dir}/${path} (MODEL_DIR volume path)")
+        elif [[ -d "${model_dir}/${path}" ]]; then
+          shard_dirs+=("${model_dir}/${path}")
+        fi
+        ;;
+      command)
+        if [[ ! -f "${model_dir}/${path}/config.json" ]]; then
+          missing+=("${model_dir}/${path}/config.json (HF model)")
+        elif _preflight_escapes_mount "$model_dir" "${model_dir}/${path}"; then
+          escaped+=("${model_dir}/${path}")
+        else
+          shard_dirs+=("${model_dir}/${path}")
+        fi
+        ;;
+    esac
+  done < <(preflight_compose_weight_paths "$compose_file")
 
   # Present on the host, unreachable from the container. Reported SEPARATELY from
   # `missing`, because the fix is completely different: the bytes are already
@@ -1432,10 +1668,13 @@ preflight_compose_deps() {
   fi
 
   echo "[preflight] Fix:" >&2
-  _preflight_print_weight_hints "$model_dir" "${missing[@]}"
-  if _preflight_offer_fetch_missing "$compose_file" "$model_dir" "${missing[@]}"; then
-    return 0
-  fi
+  local model_hint fetch_rc=0
+  model_hint="$(_preflight_compose_model_hint "$compose_file")"
+  _preflight_print_weight_hints "$model_dir" "$model_hint" "${missing[@]}"
+  _preflight_offer_fetch_missing "$compose_file" "$model_dir" "$model_hint" "${missing[@]}" || fetch_rc=$?
+  [[ "$fetch_rc" == "0" ]] && return 0
+  # 2: the re-check after the fetch already printed the Skip line (#1742 printed it twice).
+  [[ "$fetch_rc" == "2" ]] && return 1
   echo "[preflight] Skip this check:  PREFLIGHT_NO_COMPOSE_DEPS=1 bash scripts/switch.sh ..." >&2
   return 1
 }
@@ -1504,18 +1743,38 @@ preflight_kv_format_hint() {
 # Behaviour:
 #   - If $URL or $CONTAINER is already set in the environment, it WINS — never
 #     overwritten. This preserves explicit override behaviour.
-#   - Otherwise, scan `docker ps` for a club-3090-pattern container and extract
-#     its host port from the port-mapping. Print one [autodetect] line so the
-#     user knows what we picked.
+#   - Neither set: scan `docker ps` for a container publishing an engine port
+#     and take its host port. Print one [autodetect] line so the user knows what
+#     we picked.
+#   - URL= set (#1584): the container is the one that PUBLISHES that URL on this
+#     host (ports_serve_url). None does → CONTAINER=none, the host-only mode the
+#     callers already honour, so no script reads the logs of a server the run
+#     never talked to.
+#   - CONTAINER= set (#1584): the URL is THAT container's own port, not the first
+#     engine container's.
 #   - If nothing is detected (no container running, docker unavailable), the
 #     hardcoded defaults stand — same behaviour as before this helper existed.
 #
 # Outputs (mutates env in caller's scope when sourced):
 #   URL          — http://localhost:<port> if detected
-#   CONTAINER    — running container name if detected
+#   CONTAINER    — running container name if detected; `none` for a URL= that
+#                  no local container publishes
 #
 # Skip via: PREFLIGHT_NO_AUTODETECT=1
+#
+# Whichever CONTAINER this settles on (detected, given, or none), the engine's API key, when it
+# has one, is then sent with this shell's curl requests (scripts/lib/engine-auth.sh): Strata 0.2+
+# answers nothing but GET /health without it, and every autodetecting script comes through here.
 preflight_autodetect_endpoint() {
+  _preflight_autodetect_endpoint "$@"
+  local rc=$?
+  [[ "$(type -t club_engine_auth_enable)" == function ]] \
+    || source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/engine-auth.sh"
+  club_engine_auth_enable "${CONTAINER:-}"
+  return "$rc"
+}
+
+_preflight_autodetect_endpoint() {
   if [[ "${PREFLIGHT_NO_AUTODETECT:-0}" == "1" ]]; then
     return 0
   fi
@@ -1528,31 +1787,57 @@ preflight_autodetect_endpoint() {
   fi
 
   # Detect a running inference container by its ENGINE-INTERNAL port mapping
-  # (vLLM 8000 / llama.cpp 8080 / sglang 30000 / TabbyAPI 5000 — the last only
-  # for a container that is ours by name, see club_engine_port_lines), NOT a hardcoded model-name
-  # allowlist — so any compose is found regardless of model: gemma-4-12b,
-  # qwen-35b-a3b, beellama, a BYO container, etc. (#310: the old allowlist only
-  # knew qwen36-27b / gemma-4-31b, so everything else silently fell back to 8020).
-  # Among matches, prefer a recognised club-3090 engine-family prefix; otherwise
-  # take the first. Users running endpoint-first via `--url` bypass this entirely
-  # (PREFLIGHT_NO_AUTODETECT=1 set there).
+  # (vLLM 8000 / llama.cpp 8080 / sglang 30000 / TabbyAPI 5000 — the last two only
+  # with evidence it is an engine, see club_engine_port_lines), NOT a hardcoded
+  # model-name allowlist — so any compose is found regardless of model:
+  # gemma-4-12b, qwen-35b-a3b, beellama, a BYO container, etc. (#310: the old
+  # allowlist only knew qwen36-27b / gemma-4-31b, so everything else silently fell
+  # back to 8020). Among matches, prefer a recognised club-3090 engine-family
+  # prefix; otherwise take the first. Users running endpoint-first via `--url`
+  # bypass this entirely (PREFLIGHT_NO_AUTODETECT=1 set there).
   #
   # The `|| true` is load-bearing: grep -E returns 1 when nothing matches, which
   # under `set -euo pipefail` in the caller would silently abort rebench-full.sh
   # before its own "endpoint not responding" path. Empty = the no-container case.
-  local engine_lines found_line
-  engine_lines=$(docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null \
-    | club_engine_port_lines || true)
-  if [[ -z "$engine_lines" ]]; then
-    return 0   # nothing serving on an engine port; defaults stand
-  fi
-  # Prefer a recognised club-3090 engine-family prefix when several match.
-  found_line=$(printf '%s\n' "$engine_lines" \
-    | command grep -E "$(club_container_re_loose)" | head -1 || true)
-  [[ -z "$found_line" ]] && found_line=$(printf '%s\n' "$engine_lines" | head -1)
-  # Several inference containers up → we picked one; tell the user how to override.
-  if [[ "$(printf '%s\n' "$engine_lines" | command grep -c .)" -gt 1 ]]; then
-    echo "[autodetect] multiple inference containers running; picked '${found_line%%|*}' — set CONTAINER=/URL= to override" >&2
+  local ps_lines engine_lines found_line=""
+  ps_lines=$(docker ps --format '{{.Names}}|{{.Ports}}|{{.Image}}' 2>/dev/null || true)
+  engine_lines=$(club_engine_port_lines <<<"$ps_lines" || true)
+
+  if [[ -n "$explicit_url" ]]; then
+    # #1584: URL= names the server. The container is the one publishing it here
+    # through an engine port (club_container_for_url) — binding "the first engine
+    # container" made a run against another machine (or another local port) read
+    # this container's logs and boot facts as its own.
+    local url_container
+    url_container="$(club_container_for_url "$explicit_url")"
+    if [[ -z "$url_container" ]]; then
+      CONTAINER="none"
+      echo "[autodetect] no running container publishes ${explicit_url} on an engine port here — host-only mode (CONTAINER=none; set CONTAINER=<name> if one serves it)" >&2
+      return 0
+    fi
+    # club_container_for_url returns the NAME; the code below reads "name|ports|image".
+    found_line=$(awk -F'|' -v c="$url_container" '$1 == c' <<<"$ps_lines" | head -1)
+    [[ -n "$found_line" ]] || found_line="$url_container"
+  elif [[ -n "$explicit_container" ]]; then
+    # #1584: CONTAINER= names the server, so the URL is ITS port — not the first
+    # engine container's. Named by you, so it needs no evidence either.
+    found_line=$(awk -F'|' -v c="$explicit_container" '$1 == c' <<<"$ps_lines" | head -1)
+    if ! command grep -qE -- "->(${CLUB_ENGINE_PORTS_ANY})/tcp" <<<"$found_line"; then
+      echo "[autodetect] container '${explicit_container}' publishes no engine port — URL left at the default (set URL= to choose)" >&2
+      return 0
+    fi
+  else
+    if [[ -z "$engine_lines" ]]; then
+      return 0   # nothing serving on an engine port; defaults stand
+    fi
+    # Prefer a recognised club-3090 engine-family prefix when several match.
+    found_line=$(printf '%s\n' "$engine_lines" \
+      | command grep -E "$(club_container_re_loose)" | head -1 || true)
+    [[ -z "$found_line" ]] && found_line=$(printf '%s\n' "$engine_lines" | head -1)
+    # Several inference containers up → we picked one; tell the user how to override.
+    if [[ "$(printf '%s\n' "$engine_lines" | command grep -c .)" -gt 1 ]]; then
+      echo "[autodetect] multiple inference containers running; picked '${found_line%%|*}' — set CONTAINER=/URL= to override" >&2
+    fi
   fi
 
   local detected_name detected_port
@@ -1561,10 +1846,13 @@ preflight_autodetect_endpoint() {
   # or "127.0.0.1:8011->8000/tcp" forms (BIND_HOST=127.0.0.1 produces the last).
   # llama-cpp container maps to internal 8080, vllm to 8000, sglang to 30000,
   # TabbyAPI (exllamav3) to 5000.
-  detected_port=$(echo "${found_line#*|}" \
+  # `|| true` is load-bearing for the same reason as above: no match makes grep exit 1,
+  # and under the callers' `set -euo pipefail` the assignment would end the script
+  # silently (quality-test.sh with URL= set died with rc=1 and no output).
+  detected_port=$(cut -d'|' -f2 <<<"$found_line" \
     | command grep -oE "([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+->(${CLUB_ENGINE_PORTS_ANY})/tcp" \
     | head -1 \
-    | sed -E 's|^[^:]+:([0-9]+)->.*|\1|')
+    | sed -E 's|^[^:]+:([0-9]+)->.*|\1|' || true)
 
   # Apply, but only fields the user didn't already set explicitly.
   if [[ -z "$explicit_container" && -n "$detected_name" ]]; then
@@ -1575,16 +1863,15 @@ preflight_autodetect_endpoint() {
   fi
 
   # One-line surface so the user sees what we chose.
-  if [[ -z "$explicit_url" || -z "$explicit_container" ]]; then
-    local note=""
-    [[ -z "$explicit_container" ]] && note="container=${CONTAINER}"
-    [[ -z "$explicit_url" ]] && note="${note:+$note }url=${URL}"
-    echo "[autodetect] using running ${note}  (override with CONTAINER=/URL=, or PREFLIGHT_NO_AUTODETECT=1 to disable)" >&2
-    # #1330: remember that WE chose this endpoint. preflight_resolve_model_or_fail
-    # refuses the last-resort literal when we know which container is up but cannot
-    # read its model -- a guess is only reasonable when we know nothing.
-    PREFLIGHT_ENDPOINT_AUTODETECTED=1
-  fi
+  local note=""
+  [[ -z "$explicit_container" ]] && note="container=${CONTAINER}"
+  [[ -z "$explicit_url" ]] && note="${note:+$note }url=${URL}"
+  [[ -n "$explicit_url" ]] && note+=" (publishes ${explicit_url})"
+  echo "[autodetect] using running ${note}  (override with CONTAINER=/URL=, or PREFLIGHT_NO_AUTODETECT=1 to disable)" >&2
+  # #1330: remember that WE chose this endpoint. preflight_resolve_model_or_fail
+  # refuses the last-resort literal when we know which container is up but cannot
+  # read its model -- a guess is only reasonable when we know nothing.
+  PREFLIGHT_ENDPOINT_AUTODETECTED=1
   return 0
 }
 
@@ -1775,7 +2062,7 @@ _preflight_probe_thinking_reasoning_both() {
   curl -sf -m 90 "${url%/}/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -d "{\"model\": \"${model}\", \"messages\": [{\"role\": \"user\", \"content\": \"Say OK.\"}], \"max_tokens\": 96, \"reasoning_effort\": \"${effort}\", \"chat_template_kwargs\": ${kwargs}}" 2>/dev/null \
-    | python3 -c "import sys,json; print(len((json.load(sys.stdin)['choices'][0]['message'].get('reasoning_content') or '')))" 2>/dev/null \
+    | python3 -c "import sys,json; m=json.load(sys.stdin)['choices'][0]['message']; print(len((m.get('reasoning_content') or m.get('reasoning') or '')))" 2>/dev/null \
     || echo 0
 }
 
@@ -1815,8 +2102,121 @@ _preflight_probe_thinking_reasoning() {
   curl -sf -m 90 "${url%/}/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -d "{\"model\": \"${model}\", \"messages\": [{\"role\": \"user\", \"content\": \"Say OK.\"}], \"max_tokens\": 96, \"temperature\": 0.0, \"chat_template_kwargs\": ${kwargs}}" 2>/dev/null \
-    | python3 -c "import sys,json; print(len((json.load(sys.stdin)['choices'][0]['message'].get('reasoning_content') or '').strip()))" 2>/dev/null \
+    | python3 -c "import sys,json; m=json.load(sys.stdin)['choices'][0]['message']; print(len((m.get('reasoning_content') or m.get('reasoning') or '').strip()))" 2>/dev/null \
     || echo 0
+}
+
+_preflight_verify_off_switch() {
+  # Step 1b of preflight_detect_thinking_control: VERIFY the detected switch is
+  # HONOURED, not merely present. Called from BOTH branches -- the /props template
+  # scan and the behavioural probe for engines without /props (vLLM, SGLang).
+  #
+  # ⚠️ The behavioural branch used to skip it, and its key probe looks at CONTENT
+  # only. Inkling-2-Mini on vLLM (2026-11-21) answered `enable_thinking: false`
+  # with "OK" after 253 chars of reasoning: the probe accepted the ignored switch,
+  # TOK_SCALE stayed 1, and verify-full [3]/[5] failed on their 30/120-token
+  # budgets -- the very failure this step exists to prevent on the scan side.
+  # Same evidence, same verdict: a switch that leaves reasoning behind is
+  # downgraded (or its effort ladder walked) exactly as the scan branch does.
+  local url="$1" model="$2"
+  if [[ "$THINK_CONTROL" != "none" ]] && [[ "${THINK_PROBE:-0}" == "1" ]] \
+     && [[ -n "$model" ]] && curl -sf -m 5 "${url%/}/v1/models" >/dev/null 2>&1; then
+    local _off_probe_kw=""
+    case "$THINK_CONTROL" in
+      enable_thinking)  _off_probe_kw='{"enable_thinking": false}'   ;;
+      reasoning_effort) _off_probe_kw='{"reasoning_effort": "none"}' ;;
+    esac
+    # Ask whether the scan's off-value actually STOPS the reasoning. If it
+    # leaves reasoning behind it is not an off-switch, whatever it is named,
+    # and we must walk the ladder. Asymmetric on purpose, as before: a value
+    # that genuinely silences thinking (rlen 0) keeps the scan's answer and
+    # every model passing today keeps its exact request shape.
+    local _off_pair="" _off_rlen0=0
+    if [[ -n "$_off_probe_kw" ]]; then
+      _off_pair="$(_preflight_probe_thinking_pair "$url" "$model" "$_off_probe_kw")"
+      _off_rlen0="${_off_pair##*:}"
+      [[ "$_off_rlen0" =~ ^[0-9]+$ ]] || _off_rlen0=0
+    fi
+    local _off_clen0="${_off_pair%%:*}"
+    [[ "$_off_clen0" =~ ^[0-9]+$ ]] || _off_clen0=0
+    # Enter the ladder when EITHER signal says the value is not an off-switch:
+    #   rlen > 0  -> it left reasoning behind (the GLM case)
+    #   clen == 0 -> it produced no answer at all (the original "named but
+    #                ignored" case, and the only signal available on engines
+    #                that never expose reasoning_content -- vLLM inlines
+    #                thinking in content, so rlen is always 0 there and a
+    #                reasoning-only test would be blind).
+    # A genuine off-switch (rlen 0 AND clen > 0) still keeps the scan's answer.
+    if [[ -n "$_off_probe_kw" ]] && { (( _off_rlen0 > 0 )) || (( _off_clen0 == 0 )); }; then
+      # ⚠️ "this VALUE did not work" is NOT "this KEY does not exist" — the
+      # distinction caused a real misdiagnosis. `reasoning_effort: none` is
+      # INVALID on the GLM-5.3 family (vendor lists max|high|low only) and is
+      # silently ignored, so probing ONLY `none` declared GLM switch-less.
+      # Downstream that set THINK_OFF_KW={} — no switch on any check — and
+      # verify-full's [8] then spent its entire budget reasoning and failed with
+      # "empty completion", blaming the model rather than the probe value.
+      # So before giving up on an effort DIAL, try the other documented minimum.
+      # `low` is valid for GLM-5.3/5.3-Flash and is a listed level in llama.cpp's
+      # own --reasoning-effort help (minimal|low|medium|high|xhigh|max).
+      # ⚠️ WALK A LADDER, DO NOT HARDCODE A LEVEL. Valid levels differ per
+      # family and the dial is not always monotonic:
+      #   GLM-5.3       — `none` INVALID (max|high|low only); `high` measured
+      #                   beside `low` (11 ch vs 0), so `high` is NOT "on".
+      #   Qwen3.8-27B   — template FORCES xhigh and remaps high -> xhigh.
+      # llama.cpp's own --reasoning-effort help lists the level set:
+      #   minimal | low | medium | high | xhigh | max
+      # OFF ladder: first level that lets a 24-token reply produce CONTENT.
+      # ON  ladder: first level that produces REASONING.
+      # A model whose first candidate works is unaffected — the ladder stops there.
+      if [[ "$THINK_CONTROL" == "reasoning_effort" ]]; then
+        local _lvl
+        # ⚠️ PICK BY REASONING, NOT BY "IT ANSWERED". Taking the first level
+        # that returns content picks whichever is tried first, because on a
+        # trivial prompt every level answers. Probe all candidates and keep the
+        # one that reasons LEAST while still producing an answer -- that is the
+        # closest thing to "off" the model actually offers. For GLM-5.3-Flash
+        # only low|high are valid and everything else coerces to max, so
+        # `minimal` and `medium` reason heavily and `low` wins on merit rather
+        # than on loop order.
+        local _lvl _pair _clen _rlen _best_rlen=-1
+        for _lvl in minimal low medium; do
+          _pair="$(_preflight_probe_thinking_pair "$url" "$model" "{\"reasoning_effort\": \"${_lvl}\"}")"
+          _clen="${_pair%%:*}"; _rlen="${_pair##*:}"
+          [[ "$_clen" =~ ^[0-9]+$ ]] || continue
+          [[ "$_rlen" =~ ^[0-9]+$ ]] || continue
+          (( _clen > 0 )) || continue          # produced no answer -- unusable
+          if (( _best_rlen < 0 || _rlen < _best_rlen )); then
+            _best_rlen="$_rlen"; THINK_EFFORT_OFF_VALUE="$_lvl"
+          fi
+          (( _rlen == 0 )) && break            # a true off-switch; stop looking
+        done
+        # Reuse the winning measurement rather than spending another request.
+        (( _best_rlen > 0 )) && THINK_ALWAYS_ON=1
+        if [[ -z "${THINK_EFFORT_OFF_VALUE:-}" ]]; then
+          THINK_CONTROL="none"
+        else
+          # ⚠️ THE PROBE MUST NOT BE LOOSER THAN THE CONSUMER. An earlier
+          # revision accepted ANY non-zero reasoning, so the ladder blessed
+          # GLM's `high` on ~11 chars and verify-full [7], which then failed
+          # reasoning under 50 chars, REJECTED the value the probe had just
+          # chosen. [7] now passes short-but-present reasoning (2026-09-26:
+          # concise thinkers such as ThinkingCap were failing healthy boots), so
+          # this 50-char bar is the stricter of the two, which is the safe
+          # direction: the ladder still climbs to a level where thinking really
+          # engages. The probe budget above clears it comfortably (96 tok >> 50).
+          local _min_reasoning=50 _rlen
+          for _lvl in high xhigh max; do
+            _rlen="$(_preflight_probe_thinking_reasoning "$url" "$model" "{\"reasoning_effort\": \"${_lvl}\"}")"
+            if [[ "$_rlen" =~ ^[0-9]+$ ]] && (( _rlen >= _min_reasoning )); then
+              THINK_EFFORT_ON_VALUE="$_lvl"; break
+            fi
+          done
+        fi
+      else
+        THINK_CONTROL="none"
+      fi
+    fi
+  fi
 }
 
 preflight_detect_thinking_control() {
@@ -1875,104 +2275,7 @@ preflight_detect_thinking_control() {
          && [[ "$(_preflight_probe_thinking_key "$url" "$model" '{"reasoning_effort": "low"}')" != "0" ]]; then
         THINK_CONTROL="reasoning_effort"
       fi
-      if [[ "$THINK_CONTROL" != "none" ]] && [[ "${THINK_PROBE:-0}" == "1" ]] \
-         && [[ -n "$model" ]] && curl -sf -m 5 "${url%/}/v1/models" >/dev/null 2>&1; then
-        local _off_probe_kw=""
-        case "$THINK_CONTROL" in
-          enable_thinking)  _off_probe_kw='{"enable_thinking": false}'   ;;
-          reasoning_effort) _off_probe_kw='{"reasoning_effort": "none"}' ;;
-        esac
-        # Ask whether the scan's off-value actually STOPS the reasoning. If it
-        # leaves reasoning behind it is not an off-switch, whatever it is named,
-        # and we must walk the ladder. Asymmetric on purpose, as before: a value
-        # that genuinely silences thinking (rlen 0) keeps the scan's answer and
-        # every model passing today keeps its exact request shape.
-        local _off_pair="" _off_rlen0=0
-        if [[ -n "$_off_probe_kw" ]]; then
-          _off_pair="$(_preflight_probe_thinking_pair "$url" "$model" "$_off_probe_kw")"
-          _off_rlen0="${_off_pair##*:}"
-          [[ "$_off_rlen0" =~ ^[0-9]+$ ]] || _off_rlen0=0
-        fi
-        local _off_clen0="${_off_pair%%:*}"
-        [[ "$_off_clen0" =~ ^[0-9]+$ ]] || _off_clen0=0
-        # Enter the ladder when EITHER signal says the value is not an off-switch:
-        #   rlen > 0  -> it left reasoning behind (the GLM case)
-        #   clen == 0 -> it produced no answer at all (the original "named but
-        #                ignored" case, and the only signal available on engines
-        #                that never expose reasoning_content -- vLLM inlines
-        #                thinking in content, so rlen is always 0 there and a
-        #                reasoning-only test would be blind).
-        # A genuine off-switch (rlen 0 AND clen > 0) still keeps the scan's answer.
-        if [[ -n "$_off_probe_kw" ]] && { (( _off_rlen0 > 0 )) || (( _off_clen0 == 0 )); }; then
-          # ⚠️ "this VALUE did not work" is NOT "this KEY does not exist" — the
-          # distinction caused a real misdiagnosis. `reasoning_effort: none` is
-          # INVALID on the GLM-5.3 family (vendor lists max|high|low only) and is
-          # silently ignored, so probing ONLY `none` declared GLM switch-less.
-          # Downstream that set THINK_OFF_KW={} — no switch on any check — and
-          # verify-full's [8] then spent its entire budget reasoning and failed with
-          # "empty completion", blaming the model rather than the probe value.
-          # So before giving up on an effort DIAL, try the other documented minimum.
-          # `low` is valid for GLM-5.3/5.3-Flash and is a listed level in llama.cpp's
-          # own --reasoning-effort help (minimal|low|medium|high|xhigh|max).
-          # ⚠️ WALK A LADDER, DO NOT HARDCODE A LEVEL. Valid levels differ per
-          # family and the dial is not always monotonic:
-          #   GLM-5.3       — `none` INVALID (max|high|low only); `high` measured
-          #                   beside `low` (11 ch vs 0), so `high` is NOT "on".
-          #   Qwen3.8-27B   — template FORCES xhigh and remaps high -> xhigh.
-          # llama.cpp's own --reasoning-effort help lists the level set:
-          #   minimal | low | medium | high | xhigh | max
-          # OFF ladder: first level that lets a 24-token reply produce CONTENT.
-          # ON  ladder: first level that produces REASONING.
-          # A model whose first candidate works is unaffected — the ladder stops there.
-          if [[ "$THINK_CONTROL" == "reasoning_effort" ]]; then
-            local _lvl
-            # ⚠️ PICK BY REASONING, NOT BY "IT ANSWERED". Taking the first level
-            # that returns content picks whichever is tried first, because on a
-            # trivial prompt every level answers. Probe all candidates and keep the
-            # one that reasons LEAST while still producing an answer -- that is the
-            # closest thing to "off" the model actually offers. For GLM-5.3-Flash
-            # only low|high are valid and everything else coerces to max, so
-            # `minimal` and `medium` reason heavily and `low` wins on merit rather
-            # than on loop order.
-            local _lvl _pair _clen _rlen _best_rlen=-1
-            for _lvl in minimal low medium; do
-              _pair="$(_preflight_probe_thinking_pair "$url" "$model" "{\"reasoning_effort\": \"${_lvl}\"}")"
-              _clen="${_pair%%:*}"; _rlen="${_pair##*:}"
-              [[ "$_clen" =~ ^[0-9]+$ ]] || continue
-              [[ "$_rlen" =~ ^[0-9]+$ ]] || continue
-              (( _clen > 0 )) || continue          # produced no answer -- unusable
-              if (( _best_rlen < 0 || _rlen < _best_rlen )); then
-                _best_rlen="$_rlen"; THINK_EFFORT_OFF_VALUE="$_lvl"
-              fi
-              (( _rlen == 0 )) && break            # a true off-switch; stop looking
-            done
-            # Reuse the winning measurement rather than spending another request.
-            (( _best_rlen > 0 )) && THINK_ALWAYS_ON=1
-            if [[ -z "${THINK_EFFORT_OFF_VALUE:-}" ]]; then
-              THINK_CONTROL="none"
-            else
-              # ⚠️ THE PROBE MUST NOT BE LOOSER THAN THE CONSUMER. An earlier
-              # revision accepted ANY non-zero reasoning, so the ladder blessed
-              # GLM's `high` on ~11 chars and verify-full [7], which then failed
-              # reasoning under 50 chars, REJECTED the value the probe had just
-              # chosen. [7] now passes short-but-present reasoning (2026-09-26:
-              # concise thinkers such as ThinkingCap were failing healthy boots), so
-              # this 50-char bar is the stricter of the two, which is the safe
-              # direction: the ladder still climbs to a level where thinking really
-              # engages. The probe budget above clears it comfortably (96 tok >> 50).
-              local _min_reasoning=50 _rlen
-              for _lvl in high xhigh max; do
-                _rlen="$(_preflight_probe_thinking_reasoning "$url" "$model" "{\"reasoning_effort\": \"${_lvl}\"}")"
-                if [[ "$_rlen" =~ ^[0-9]+$ ]] && (( _rlen >= _min_reasoning )); then
-                  THINK_EFFORT_ON_VALUE="$_lvl"; break
-                fi
-              done
-            fi
-          else
-            THINK_CONTROL="none"
-          fi
-        fi
-      fi
+      _preflight_verify_off_switch "$url" "$model"
     elif [[ "${THINK_PROBE:-0}" == "1" ]] && [[ -n "$model" ]] && curl -sf -m 5 "${url%/}/v1/models" >/dev/null 2>&1; then
       # 2. Behavioural probe for engines that don't expose the template (vLLM,
       #    SGLang). At most two tiny requests, and only when step 1 no-ops.
@@ -2001,6 +2304,8 @@ preflight_detect_thinking_control() {
       else
         THINK_CONTROL="none"
       fi
+      # Verify it, as the scan branch does (step 1b, shared).
+      _preflight_verify_off_switch "$url" "$model"
     fi
   fi
   # THINK_*_STD is the OpenAI-standard TOP-LEVEL parameter, emitted as a JSON
@@ -2323,6 +2628,170 @@ preflight_offload_thp() {
   return 0
 }
 
+# preflight_nvidia_page_pool
+# WARN-only hint: host RAM parked in the NVIDIA open driver's system-memory page pool.
+#
+# OpenRM keeps freed system-memory pages in per-NUMA-node pools to speed up
+# reallocation (NVreg_EnableSystemMemoryPools, default 0x211 = 4K/64K/2M pages;
+# kernel-open/nvidia/nv-vm.c). A slug that keeps tens of GB of host memory through
+# CUDA VMM (cuMemCreate on a host NUMA node) leaves that much in the pool after it
+# stops. Those pages show in no /proc/meminfo category and are NOT in MemAvailable,
+# so the host-RAM gates below read them as used: on the reference rig a ~58 GiB pool
+# made available RAM read 160 GB against ~166 GB needed (2026-10-06). The pool has a
+# kernel shrinker, so `echo 2 > /proc/sys/vm/drop_caches` hands it back (measured
+# 17.4 -> 1.2 GiB) — no module reload.
+#
+# ⚠️ The gap (MemTotal minus every category) is NOT the pool size: a still-running
+#    process's VMM host memory sits there too, and so does the ZFS ARC (subtracted
+#    below). So this only HINTS, never blocks, and stays quiet unless the driver has
+#    pools enabled. Ordinary pinned memory (cudaHostAlloc, torch pin_memory, the
+#    llama.cpp / exl3 offload paths) does not fill the pool.
+#
+# Fixture overrides for tests: NV_POOL_MEMINFO, NV_POOL_PARAMS, NV_POOL_ARCSTATS.
+preflight_nvidia_page_pool() {
+  local meminfo="${NV_POOL_MEMINFO:-/proc/meminfo}"
+  local params="${NV_POOL_PARAMS:-/proc/driver/nvidia/params}"
+  local arcstats="${NV_POOL_ARCSTATS:-/proc/spl/kstat/zfs/arcstats}"
+  [[ -r "$meminfo" && -r "$params" ]] || return 0
+  local pools
+  pools="$(awk -F': *' '$1 == "EnableSystemMemoryPools" { print $2; exit }' "$params")"
+  [[ "$pools" =~ ^[0-9]+$ ]] && (( pools != 0 )) || return 0   # no pools -> nothing to hint
+
+  local gap_kb arc_kb=0
+  gap_kb="$(awk '
+    { v[$1] = $2 }
+    END {
+      if (!("MemTotal:" in v) || !("MemFree:" in v)) exit
+      hp = ("Hugetlb:" in v) ? v["Hugetlb:"] : v["HugePages_Total:"] * v["Hugepagesize:"]
+      known = v["MemFree:"] + v["Buffers:"] + v["Cached:"] + v["AnonPages:"] + v["Slab:"] \
+            + v["KernelStack:"] + v["PageTables:"] + v["SecPageTables:"] + v["VmallocUsed:"] \
+            + v["Percpu:"] + v["Zswap:"] + hp
+      printf "%d\n", v["MemTotal:"] - known
+    }' "$meminfo")"
+  [[ "$gap_kb" =~ ^-?[0-9]+$ ]] || return 0
+  if [[ -r "$arcstats" ]]; then
+    arc_kb="$(awk '$1 == "size" { printf "%d\n", $3 / 1024; exit }' "$arcstats")"
+    [[ "$arc_kb" =~ ^[0-9]+$ ]] || arc_kb=0
+  fi
+  gap_kb=$(( gap_kb - arc_kb ))
+  # 4 GiB: a freshly loaded driver leaves ~0.5-1.5 GiB unaccounted on the reference rig and the
+  # non-VMM offload engines add under 1 GiB; only a VMM host pool reaches tens of GB.
+  (( gap_kb >= 4 * 1024 * 1024 )) || return 0
+
+  local gap_gb=$(( gap_kb * 1024 / 1000000000 ))
+  echo "[preflight] NOTE: ~${gap_gb} GB of host RAM is held outside every /proc/meminfo category and" >&2
+  echo "            does not count as available. With no other GPU program running, this is" >&2
+  echo "            usually the NVIDIA driver's page pool, left by a slug that kept host memory" >&2
+  echo "            through CUDA VMM. The kernel can reclaim it; to free it now:" >&2
+  echo "              sync; echo 2 | sudo tee /proc/sys/vm/drop_caches" >&2
+  echo "            (drops only reclaimable kernel caches; cached model files stay. Relaunching" >&2
+  echo "            the slug that filled the pool reuses it, so skip it then.)" >&2
+  return 0
+}
+
+# --- Strata's n-gram (PLE) table and the RAM gate (#1888 follow-up) ----------
+# A Strata Flash-Next compose's CPU-Offload-Host-RAM-GB counts the ~28.8 GB n-gram
+# table in RAM, as it was MEASURED: the reference rig's model disk is rotational,
+# and there setup writes --ple-io ram whatever STRATA_PLE_AUTO_RAM says. On an SSD,
+# STRATA_PLE_AUTO_RAM=0 keeps the table on direct disk reads, so the gate leaves it
+# out. Two things still put it in RAM, and the gate prices both:
+#   • a rotational disk (setup's --ple-io ram, setup.py rotational_disk(), #605);
+#   • setup's own SSD rule: from <model ram_gb> + table + 16 GiB of MemTotal it
+#     writes --ple-io ram on an SSD too (147-verify), and the engine keeps a lock
+#     the args asked for ("--ple-io ram are kept as asked") — its 0.2.10 give-back
+#     covers only the lock its free-RAM policy took. The compose declares that point
+#     as Strata-PLE-Setup-Pins-From-GiB (rounded DOWN, so a box right at it counts
+#     as pinned).
+# A file with no block device behind it (btrfs, ZFS, NFS, tmpfs…) takes the SSD
+# path, as it does in setup (rotational_disk() returns None, and setup reads that
+# as "not rotational"); the pin point still applies. A compose without both
+# headers, or whose model files can't be found, keeps the table in the figure.
+
+# _strata_gguf_dir <compose_file>
+# The host folder the compose mounts at /gguf, with ${MODEL_DIR:-default} resolved
+# as compose resolves it (MODEL_DIR from the loaded settings, else the compose's
+# default relative to its own folder). Fails when there is no such mount or its
+# source uses any other variable. Does not check that the folder exists.
+_strata_gguf_dir() {
+  local compose_file="$1" line src def rest base
+  line="$(command grep -m1 -E '^[[:space:]]*-[[:space:]]*"?[^"#]*:/gguf(:ro)?"?[[:space:]]*$' "$compose_file" 2>/dev/null)" \
+    || return 1
+  src="${line#*-}"
+  src="${src#"${src%%[![:space:]]*}"}"
+  src="${src#\"}"
+  src="${src%%:/gguf*}"
+  if [[ "$src" =~ ^\$\{MODEL_DIR:-([^}]*)\}(.*)$ ]]; then
+    def="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
+    if [[ -n "${MODEL_DIR:-}" ]]; then
+      base="$MODEL_DIR"
+    else
+      base="$(cd -- "$(dirname -- "$compose_file")" && pwd)/${def}"
+    fi
+    src="${base}${rest}"
+  fi
+  [[ -n "$src" && "$src" != *'$'* ]] || return 1
+  printf '%s\n' "$src"
+}
+
+# _strata_ple_disk <file>…
+# The disk kind under the files, read the way Strata's setup reads it (setup.py
+# rotational_disk(): stat the file, /sys/dev/block/<major>:<minor>, then
+# queue/rotational on that node or, for a partition, on its disk). Prints
+# "rotational <disk>", "ssd <disk>" or "nodev". One rotational file makes the
+# set rotational; otherwise a file with no queue/rotational behind it (btrfs,
+# ZFS, NFS, tmpfs, overlay…, or one stat can't read) makes it "nodev", which
+# setup treats exactly like an SSD.
+_strata_ple_disk() {
+  local f dev major minor node q rot disk="" seen=0 nodev=0
+  for f in "$@"; do
+    dev="$(stat -L -c '%d' -- "$f" 2>/dev/null)" || { nodev=1; continue; }
+    [[ "$dev" =~ ^[0-9]+$ ]] || { nodev=1; continue; }
+    # glibc's gnu_dev_major / gnu_dev_minor
+    major=$(( ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfff) ))
+    minor=$(( (dev & 0xff) | ((dev >> 12) & ~0xff) ))
+    node="$(readlink -f "/sys/dev/block/${major}:${minor}" 2>/dev/null)" || { nodev=1; continue; }
+    rot=""
+    for q in "$node" "${node%/*}"; do
+      if [[ -r "$q/queue/rotational" ]]; then
+        rot="$(<"$q/queue/rotational")"; disk="${q##*/}"
+        break
+      fi
+    done
+    case "$rot" in
+      1) echo "rotational ${disk}"; return 0 ;;
+      0) seen=1 ;;
+      *) nodev=1 ;;
+    esac
+  done
+  if (( seen && ! nodev )); then echo "ssd ${disk}"; else echo nodev; fi
+}
+
+# _strata_ple_case <compose_file> <MemTotal kB>
+# Where Strata will keep the table on this box, before STRATA_PLE_AUTO_RAM is asked:
+# "ssd <disk>" or "nodev" (the setting decides), "rotational <disk>",
+# "setup-pins <GiB>" (setup's SSD branch, but its own rule pins the table from
+# this much RAM) or "unknown" (no headers, no /gguf mount, no model files).
+_strata_ple_case() {
+  local compose_file="$1" total_kb="$2" from dir f disk
+  local -a files=()
+  from="$(compose_meta_get "$compose_file" strata-ple-setup-pins-from-gib || true)"
+  [[ "$from" =~ ^[0-9]+$ && "$total_kb" =~ ^[0-9]+$ ]] || { echo unknown; return 0; }
+  dir="$(_strata_gguf_dir "$compose_file")" || { echo unknown; return 0; }
+  for f in "$dir"/*.gguf; do
+    [[ -e "$f" ]] && files+=("$f")
+  done
+  (( ${#files[@]} )) || { echo unknown; return 0; }
+  disk="$(_strata_ple_disk "${files[@]}")"
+  [[ "$disk" == rotational\ * ]] && { echo "$disk"; return 0; }
+  # setup.py compares MemTotal in GiB; the header is rounded down, so ">=" here
+  # can only call a box pinned that setup would not pin (the safe direction).
+  if (( total_kb / 1048576 >= from )); then
+    echo "setup-pins ${from}"
+  else
+    echo "$disk"
+  fi
+}
+
 # preflight_cpu_offload_ram <compose_file>
 # Guards an offload compose against a host that cannot hold the experts.
 #
@@ -2373,7 +2842,7 @@ preflight_cpu_offload_ram() {
     echo "[preflight] WARN:  cannot read /proc/meminfo; skipping CPU-offload RAM check." >&2
     return 0
   fi
-  local kb total_gb avail_gb
+  local kb total_kb total_gb avail_gb
   # ⚠️ DECIMAL GB, because the header key is `CPU-Offload-Host-RAM-GB` and every
   # value authored against it is decimal GB (weights sizes, `size_gb`, the
   # measured cgroup figures). This used to be `kb / 1024 / 1024`, i.e. GiB
@@ -2381,19 +2850,60 @@ preflight_cpu_offload_ram() {
   # documented contract on every offload slug, silently. /proc/meminfo is in KiB,
   # so bytes = kb * 1024, and GB = bytes / 1e9. (241 GB reads as 224 in GiB: on a
   # 135 GB slug that is the difference between "fits with room" and a refusal.)
-  kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)";     total_gb=$(( kb * 1024 / 1000000000 ))
-  kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"; avail_gb=$(( kb * 1024 / 1000000000 ))
+  total_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"; total_gb=$(( total_kb * 1024 / 1000000000 ))
+  kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)";  avail_gb=$(( kb * 1024 / 1000000000 ))
+
+  # Strata's n-gram table (see _strata_ple_case above): left out only with
+  # STRATA_PLE_AUTO_RAM=0 on an SSD, below setup's own SSD pin point.
+  local ple_gb ple_case="" ple_gone=0 ple_hint=""
+  ple_gb="$(compose_meta_get "$compose_file" strata-ple-table-gb || true)"
+  if [[ "$ple_gb" =~ ^[0-9]+$ ]] && (( ple_gb > 0 )); then
+    ple_case="$(_strata_ple_case "$compose_file" "$total_kb")"
+    if [[ "${STRATA_PLE_AUTO_RAM:-}" == "0" ]]; then
+      case "$ple_case" in
+        ssd\ *|nodev)
+          ple_gone=1
+          need_gb=$(( need_gb - ple_gb ))
+          (( need_gb < 1 )) && need_gb=1
+          if [[ "$ple_case" == nodev ]]; then
+            echo "[preflight] cpu-offload: STRATA_PLE_AUTO_RAM=0 and the model's filesystem has no block device" \
+                 "behind it (btrfs, ZFS, NFS…), which Strata's setup treats as an SSD: the ~${ple_gb} GB" \
+                 "n-gram table stays on disk, so it is left out of the RAM need"
+          else
+            echo "[preflight] cpu-offload: STRATA_PLE_AUTO_RAM=0 and the model is on an SSD (${ple_case#ssd }):" \
+                 "the ~${ple_gb} GB n-gram table stays on disk, so it is left out of the RAM need"
+          fi ;;
+        rotational\ *)
+          echo "[preflight] cpu-offload: STRATA_PLE_AUTO_RAM=0 is set, but the model is on a rotational disk" \
+               "(${ple_case#rotational }): Strata's setup keeps the ~${ple_gb} GB n-gram table in RAM there, so it still counts" ;;
+        setup-pins\ *)
+          echo "[preflight] cpu-offload: STRATA_PLE_AUTO_RAM=0 is set, but from ${ple_case#setup-pins } GiB of RAM" \
+               "Strata's setup keeps the ~${ple_gb} GB n-gram table in RAM on an SSD too, so it still counts" ;;
+        *)
+          echo "[preflight] cpu-offload: STRATA_PLE_AUTO_RAM=0 is set, but preflight could not find the model's" \
+               "files to check their disk, so the ~${ple_gb} GB n-gram table still counts" ;;
+      esac
+    elif [[ "$ple_case" == ssd\ * || "$ple_case" == nodev ]] && (( need_gb - ple_gb >= 1 )); then
+      local ple_where="SSD"
+      [[ "$ple_case" == nodev ]] && ple_where="filesystem"
+      ple_hint="On this ${ple_where}, STRATA_PLE_AUTO_RAM=0 keeps the ~${ple_gb} GB n-gram table on disk and lowers this to ~$(( need_gb - ple_gb )) GB (prompts 2-3% slower)."
+    fi
+  fi
 
   if (( total_gb < need_gb )); then
     echo "[preflight] ERROR: this compose offloads experts to host RAM and needs ~${need_gb} GB" >&2
     if (( grant_gb > 0 )); then
       echo "            on this rig (${need_hdr} GB worst case, minus ~${grant_gb} GB of experts" >&2
       echo "            residency keeps on your GPUs), but the machine has only ${total_gb} GB TOTAL." >&2
+    elif (( ple_gone )); then
+      echo "            (${need_hdr} GB less the ~${ple_gb} GB n-gram table, which stays on disk)," >&2
+      echo "            but the machine has only ${total_gb} GB TOTAL." >&2
     else
       echo "            (worst case: all experts on CPU), but the machine has only ${total_gb} GB TOTAL." >&2
     fi
     echo "            It cannot run here." >&2
     echo "            This is a hard gate, not a tuning knob: below it the box thrashes or OOMs." >&2
+    [[ -n "$ple_hint" ]] && echo "            ${ple_hint}" >&2
     echo "            Fix: use a lower-bit tier (the IQ2 slug needs ~86 GB), add RAM, or pick a" >&2
     echo "            model that fits VRAM." >&2
     # ⚠️ "more cards => less host RAM" holds ONLY for composes that can pin expert
@@ -2415,11 +2925,15 @@ preflight_cpu_offload_ram() {
     echo "[preflight] ERROR: needs ~${need_gb} GB of host RAM; only ${avail_gb} GB is AVAILABLE" >&2
     echo "            (of ${total_gb} GB total). Something else is holding memory." >&2
     echo "            Fix: stop other services and retry — 'docker ps' is the usual culprit." >&2
+    [[ -n "$ple_hint" ]] && echo "            ${ple_hint}" >&2
     return 1
   fi
   if (( grant_gb > 0 )); then
     echo "[preflight] cpu-offload: RAM ok — needs ~${need_gb} GB on this rig (${need_hdr} GB worst" \
          "case, residency keeps ~${grant_gb} GB of experts on GPU), ${avail_gb} GB available"
+  elif (( ple_gone )); then
+    echo "[preflight] cpu-offload: RAM ok — needs ~${need_gb} GB (${need_hdr} GB less the ~${ple_gb} GB" \
+         "n-gram table, which stays on disk), ${avail_gb} GB available"
   else
     echo "[preflight] cpu-offload: RAM ok — needs ~${need_hdr} GB (worst case), ${avail_gb} GB available"
   fi

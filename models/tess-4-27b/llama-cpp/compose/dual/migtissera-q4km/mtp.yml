@@ -1,7 +1,7 @@
 # ===========================================================================
 # Profile (at-a-glance):
 #   Model:     Tess-4-27B (Qwen3.5-based dense 27B, migtissera Q4_K_M GGUF)
-#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-mainline.yml install.spec; external draft-mtp)
+#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-local.yml install.spec; external draft-mtp)
 #   Topology:  Dual 3090 (layer-split -ts 1,1)
 #   Drafter:   MTP n=2 external (n-sweep sweet spot 2026-07-09) — --spec-draft-model mtp-Tess-*.gguf + --spec-type draft-mtp
 #              Toggle: SPEC_N=<n> sets depth; SPEC_N=0 (or SPEC=off) disables
@@ -11,7 +11,8 @@
 #   Template:  native (GGUF-embedded, Qwen-style)
 #   Max ctx:   262144 (q4_0 KV; validated to 240K NIAH on the dual split)
 #   Genesis:   N/A — llama.cpp engine
-#   Status:    ✅ Production
+#   Status:    🗑️ Deprecated
+#   Caveats:   Retired by the maintainer: the Tess-4-27B weights are no longer on the reference rig, so engine pin bumps can't boot-test it (not booted on llama.cpp v0.7.0)
 #   Engine-profile: llama-cpp-local
 #   Quality:   core 8-pack 116/150 (77%) think-off, 117/150 (78%) think-on single
 #              draw (benchlocal --full, shipped config @ b9967 + 16K budget,
@@ -62,8 +63,9 @@
 #
 # Engine pin: validated on `ghcr.io/ggml-org/llama.cpp:server-cuda-b9246` (the
 # shared `llama-cpp-local` pin). draft-mtp spec type (PR #22673, mainline) works
-# on it. Bump via env once a newer build is validated:
-#   LLAMACPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda-bXXXX
+# on it. The launchers inject the llama-cpp-local pin as LLAMACPP_IMAGE: export
+# it in the shell for a one-off build (a saved value loses to the pin), or move
+# the pin with engine-pin-bump.sh llama-cpp-local.
 #
 # Override defaults via .env or shell:
 #   MODEL_DIR              host dir to mount as /models  (default: ../../../../../../models-cache)
@@ -108,9 +110,9 @@
 
 services:
   llama-cpp-tess-4-27b:
-    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:52192a23c7b258044463aebba78826cdff39a7393b713edc313324b343a7b836}
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:e4cfff28678327b0ae7eda129e700e56a0fa55aa23db2f016256ea155c15c2b5}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-tess-4-27b}"
-    restart: unless-stopped
+    restart: ${CLUB3090_RESTART:-unless-stopped}
     ports:
       - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8115}}:8080"
     volumes:

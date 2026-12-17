@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Guard for #1147 — a compose caveat that promises an upstream fix, while the
 # compose ships OUR OWN patch in the same fault thread.
 #
@@ -34,6 +35,7 @@
 #   patches VENDOR the PR, so "clears when it merges" is legitimately true.
 #   Only `local-vendored` (ours, distinct from the PR) creates the ambiguity.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"

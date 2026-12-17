@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # Gate: every optional `WITH_*` download flag that setup.sh READS must be named
 # in the surface a user can reach — `bash scripts/setup.sh --help`
 # (club-3090#1304).
@@ -22,6 +23,7 @@
 # comment is documentation about some other script and is not a knob this file
 # offers, so the extractor ignores comment lines.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"

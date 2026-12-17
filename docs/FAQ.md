@@ -7,6 +7,8 @@ Common questions about club-3090. If your question isn't here, open a [GitHub Di
 - [Hardware](#hardware) — 4090/5090, NVLink, AMD, WSL2, dtype
 - [Engine choice](#engine-choice) — Ollama, LM Studio, MTP vs EAGLE
 - [Performance](#performance) — slow TPS, prefill cliffs
+- [Settings](#where-are-my-settings-saved-and-how-do-i-change-one) — where they're saved, `settings.sh`, the old repo `.env`
+- [Caches](#where-do-the-compile-caches-and-the-kv-disk-tier-go) — where the compile caches and the KV disk tier go, and how to move them
 - [Troubleshooting ladder](#before-symptom-matching--boot-the-simplest-stack-first) — 5-step isolation from minimal to dual-turbo
 
 ---
@@ -68,7 +70,7 @@ The composes don't currently auto-select Blackwell-specific FP4 compute paths on
 
 ### Do I need NVLink?
 
-No. Our dual-card configs use PCIe-only, no NVLink. Custom all-reduce is disabled in the composes. NVLink would help dual-card TPS but it's not required, and the user has explicitly declined NVLink bridges as a default — adding the dependency would exclude most consumer rigs. (If you *do* want to squeeze more out of the PCIe bus without NVLink — enabling P2P on a patched driver — see [PCIE_P2P.md](PCIE_P2P.md).)
+No. Our dual-card configs don't depend on it: they run over PCIe, and the vLLM and SGLang ones detect NVLink at boot when a bridge is fitted ([HARDWARE.md → NVLink](HARDWARE.md#nvlink)). NVLink helps dual-card TPS, but requiring it would exclude most consumer rigs. Custom all-reduce isn't fixed in the composes either: `scripts/detect_nvlink.sh` turns vLLM's on over NVLink or a driver-confirmed PCIe P2P grant (SGLang's only over a full NVLink mesh) and keeps it off otherwise, and `DISABLE_CUSTOM_ALL_REDUCE=1` is an opt-in override that drops only the kernel. The reference rig has run two RTX 3090s on a 4-slot NVLink bridge since 2026-11-25 and keeps that override set in its own settings by the maintainer's choice. (If you *do* want to squeeze more out of the PCIe bus without NVLink — enabling P2P on a patched driver — see [PCIE_P2P.md](PCIE_P2P.md).)
 
 ### What dtype/quant should I pick for my GPU?
 
@@ -121,20 +123,22 @@ running each entrypoint and inspecting the argv the engine would actually receiv
 
 ### What is the W4A8 knob and should I turn it on?
 
-`VLLM_MARLIN_INPUT_DTYPE=int8` on the Qwen vLLM composes (`vllm/dual`, `vllm/minimal`) runs
-**int8 activations on the int4 weights** — measured on the reference dual-3090 (single-variable
-A/B, env-only): **prefill +50%, decode neutral, quality tied with the default on both reasoning
-legs** (8-pack 110/111 vs 109).
-Turn it on if your workload is prefill-heavy (big agent prompts, RAG):
+W4A8 runs **int8 activations on the int4 weights**. It is **on by default** on the Qwen3.8-27B and
+ThinkingCap-Qwen3.8 AutoRound vLLM tiers (`vllm/qwen38-27b-*-fast`, `-superfast`, `-ultrafast` and
+the `thinkingcap38-27b-*` twins). Set `W4A8=0` for 16-bit activations:
 
 ```bash
-VLLM_MARLIN_INPUT_DTYPE=int8 bash scripts/switch.sh vllm/dual
+W4A8=0 bash scripts/switch.sh --force vllm/qwen38-27b-dual-fast   # --force: the tier is experimental
 ```
 
-Requirements: bf16 serving dtype (the composes' default path handles it) and positive-symmetric
-int4 weights — the shipped autoround checkpoint qualifies; an asymmetric AWQ checkpoint refuses
-with an actionable error instead of producing garbage. Off by default; unset = exactly the stock
-behavior. Full story: [QUANTIZATION.md](QUANTIZATION.md) "W4A8" + discussion #609.
+Measured on the reference dual-3090 on vLLM v0.34.0 (`dual-fast`, one boot per arm, 2026-11-17):
+prefill **2,555 / 1,626 tok/s** at 10K / 90K with W4A8, against 1,476 / 1,114 without; decode about
+level. Leave it on unless you are chasing a quality difference.
+
+From vLLM v0.34.0 W4A8 runs on `--quantization humming`, because that release removed Marlin's
+8-bit activations. `VLLM_MARLIN_INPUT_DTYPE` is no longer used, and v0.34.0 refuses to start if it
+is set at all. The Qwen3.6-27B composes (`vllm/dual`, `vllm/minimal`) dropped their W4A8 opt-in
+with that pin. History: [QUANTIZATION.md](QUANTIZATION.md) "W4A8" and discussion #609.
 
 ### My AWQ / FP8 model errors on `--kv-cache-dtype fp8` — why, and what do I use?
 
@@ -156,7 +160,7 @@ Yes — both engines work on WSL2. Make sure GPU passthrough is set up (`nvidia-
 
 **Dual-card vLLM**: mostly unaffected. Each card runs at ~17 GB with ~7 GB headroom — 1.3 GB overhead is noise.
 
-**Single-card vLLM**: drop a `.env` with `GPU_MEMORY_UTILIZATION=0.94` (default 0.95 assumes headless Linux). Already documented with a combined `.env` template — see [HARDWARE.md WSL2 section](HARDWARE.md#note-for-wsl2--windows-users).
+**Single-card vLLM**: if the compose's `GPU_MEMORY_UTILIZATION` default is above 0.94 (its header says; the higher defaults assume headless Linux), launch it with `GPU_MEMORY_UTILIZATION=0.94 bash scripts/switch.sh <slug>`. Set it per launch rather than saving it: a saved value applies to every vLLM compose, and most default lower. The combined WSL2 settings are below and in the [HARDWARE.md WSL2 section](HARDWARE.md#note-for-wsl2--windows-users).
 
 **Single-card llama.cpp / ik_llama**: this is the gap. llama.cpp composes allocate by fixed sizes, not a utilization ratio, so there's no `GPU_MEMORY_UTILIZATION` knob to dial. The shipped defaults are tight for headless Linux:
 
@@ -184,16 +188,21 @@ The ik_llama composes (IQ4_KS quants are smaller, ~15.1 GB weights) fit at defau
 **Other WSL2 gotchas** (all documented in [HARDWARE.md](HARDWARE.md#note-for-wsl2--windows-users)):
 
 1. **TDR timeout** — Windows force-resets the GPU after 2 seconds of kernel time. Long-context prompts trigger this. Fix: extend TDR to 60s via registry.
-2. **PyTorch `expandable_segments` crash** — `device not ready` at `gptq_marlin_repack` on some WSL2 drivers. Fix: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`.
+2. **PyTorch `expandable_segments` crash** — `device not ready` at `gptq_marlin_repack` on some WSL2 drivers. Fix: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`, which `setup.sh` saves to your settings when it detects WSL2 (unless you've already set `PYTORCH_CUDA_ALLOC_CONF`).
 3. **GDN activation spike** — OOM at ~50-65K tokens on reduced-VRAM rigs. Fix: `VLLM_ENFORCE_EAGER=1` (vLLM only, ~20-30% TPS cost).
 
-Combined `.env` for vLLM single-card WSL2 (drop into `models/qwen3.6-27b/vllm/compose/.env`):
+The three together for vLLM single-card on WSL2:
 
 ```sh
-GPU_MEMORY_UTILIZATION=0.94
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,max_split_size_mb:512
-VLLM_ENFORCE_EAGER=1
+# saved: applies to every vLLM launch on this machine (setup.sh already saves
+# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False when it detects WSL2)
+bash scripts/settings.sh set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,max_split_size_mb:512
+
+# per launch: only for a compose whose default is above 0.94; eager costs ~20-30% TPS
+GPU_MEMORY_UTILIZATION=0.94 VLLM_ENFORCE_EAGER=1 bash scripts/switch.sh <slug>
 ```
+
+Older versions of this answer said to put these in `models/qwen3.6-27b/vllm/compose/.env`, a file nothing reads. If you have one, move its lines into your [settings](#where-are-my-settings-saved-and-how-do-i-change-one) and delete it.
 
 ---
 
@@ -300,6 +309,11 @@ default: a coding agent, a planning loop and a summarizer each want different sa
 calling harness knows which is running. The compose default is a coding-biased fallback for clients
 that send nothing.
 
+**Qwen3.8-27B and ThinkingCap** are different: the card has one row for thinking on and one for
+thinking off, the composes serve the thinking row, and the thinking-off row's `presence_penalty: 1.5`
+can only come from the client. The values, and what omp, pi, Hermes Agent and Claude Code actually
+send, are in [CODING_AGENTS.md → Sampling](CODING_AGENTS.md#sampling).
+
 ### My TPS dropped after switching to 198K context. Why?
 
 It shouldn't, much — we measured 50.93 TPS narr at 192K vs 50.53 at 32K (within variance) on `long-vision.yml` pre-fix; the new 198K + 0.98 config is in the same range. If it dropped a lot, you're probably actually decoding *into* a long ctx (not just having KV pool reserved). Loaded-context decode is 2-4× cold short-prompt decode on any LLM. The TPS chart number is short-prompt cold; loaded numbers are in [BENCHMARKS.md](https://github.com/noonghunna/club-3090/blob/master/CHANGELOG.md).
@@ -380,7 +394,7 @@ KV-cache quant trades **quality ↔ context ceiling ↔ a little speed**, and th
 
 Two takeaways: **(1) K is the sensitive cache** — keep K higher and starve V (`q5_0`/`q4_1` beats symmetric `q4_1` at the same size); **(2) turbo/TCQ only pays at 2–3 bit** — at 4+ bits scalar `q4_0`/`q5_0` wins, and turbo3 is *not* quality-neutral (the TurboQuant paper's "neutral at 3.5 bits" is a perplexity-average claim; the tail disagrees).
 
-**On this stack:** the llama.cpp / ik_llama composes default to `q4_0` (max context — the per-token loss is small *on average*, but meaningful on the tail for structured output). If you serve **coding / agent / tool-calling** traffic, bump quality with the `KV_TYPE` override (shell env wins over `.env`):
+**On this stack:** the llama.cpp / ik_llama composes default to `q4_0` (max context — the per-token loss is small *on average*, but meaningful on the tail for structured output). If you serve **coding / agent / tool-calling** traffic, bump quality with the `KV_TYPE` override (a variable set in your shell wins over your saved settings):
 
 ```bash
 KV_TYPE=q5_0 bash scripts/switch.sh --force llamacpp/mtp     # ~93% tail vs q4_0's ~89%, at some context cost
@@ -416,7 +430,7 @@ After setup, run `bash scripts/launch.sh`. The wizard asks which model (filtered
 
 Two parts: *what's available* and *what happens if I don't have it yet.*
 
-**List what your machine can run.** `bash scripts/switch.sh --list` prints the variants runnable on *this* box — generated live from the compose registry (the single source of truth), then filtered to the topologies your GPU count supports (1 GPU → single-card configs only; 2 → single + dual; 4+ → everything). It prints a one-line note when it hides anything; add `--all` (`bash scripts/switch.sh --list --all`, or `--list-all`) to see every variant regardless of GPU count. Detection fails open — if it can't tell how many GPUs you have, it shows everything.
+**List what your machine can run.** `bash scripts/switch.sh --list` prints the variants runnable on *this* box — generated live from the compose registry (the single source of truth), then filtered to the topologies your GPU count supports (1 GPU → single-card configs only; 2 → single + dual; 4+ → everything) and to the configs your cards are big enough for (a compose's `Requires-min-vram-gb` against your smallest card). It prints a one-line note when it hides anything; add `--all` (`bash scripts/switch.sh --list --all`, or `--list-all`) to see every variant regardless of GPU count or card size. Detection fails open — if it can't tell how many GPUs you have, or how big they are, it shows everything.
 
 **Switch to one you've already downloaded.** Either re-run the wizard (`bash scripts/launch.sh`, which filters the menu to models present in `MODEL_DIR` and verifies the boot), or go direct by slug:
 
@@ -427,7 +441,7 @@ bash scripts/switch.sh vllm/qwen-27b-dual-max    # stateless: down the old, up t
 
 `launch.sh` wraps `switch.sh` and then `verify-full.sh`; `switch.sh` is the bare down-old/up-new if you just want the swap.
 
-**Don't want to remember a slug? Use `<model>/default`.** It auto-resolves to a config for *that model* on *your* hardware — your `.env` pin if you've set one (see the next Q), else the curated pick for the detected topology:
+**Don't want to remember a slug? Use `<model>/default`.** It auto-resolves to a config for *that model* on *your* hardware — your pin if you've set one (see the next Q), else the curated pick for the detected topology:
 
 ```bash
 bash scripts/launch.sh --variant qwen3.6-27b/default   # this model, picked for your rig
@@ -466,12 +480,13 @@ There are **two layers of "default"**, with different owners:
 By default `<model>/default` resolves to the *curated* pick — the first engine in `ENGINE_PREFERENCE` for your topology that has a healthy config (single-card Qwen → **`vllm/minimal`** since the 2026-08-12 retirements; dual → `vllm/dual`). To make it resolve to **your** choice instead, pin a slug:
 
 ```bash
-bash scripts/switch.sh --set-default vllm/qwen-27b-dual-max   # pin (writes .env)
+bash scripts/switch.sh --set-default vllm/qwen-27b-dual-max   # pin (saved in club3090.env)
 bash scripts/switch.sh --clear-default qwen3.6-27b      # remove the pin
 bash scripts/switch.sh --defaults                       # show what each model resolves to + pin vs curated
 ```
 
-- A pin is a **full slug**, so it captures engine + topology + config in one pick. It's stored in `.env` as `CLUB3090_DEFAULT_<MODELID>` (e.g. `CLUB3090_DEFAULT_QWEN3_6_27B=vllm/dual-turbo`) — one key per model.
+- A pin is a **full slug**, so it captures engine + topology + config in one pick. It's saved in your [settings](#where-are-my-settings-saved-and-how-do-i-change-one) (`~/.config/club-3090/club3090.env`) as `CLUB3090_DEFAULT_<MODELID>` (e.g. `CLUB3090_DEFAULT_QWEN3_6_27B=vllm/dual-turbo`), one key per model, so every checkout of the repo sees it. A pin in an old repo-root `.env` still counts; `--clear-default` removes that copy too.
+- c3 saves a per-model **thinking** default the same way: `[T]` in its serve dialog writes `CLUB3090_THINKING_<MODELID>` (`on`, `off` or `inherit`).
 - After any successful `bash scripts/launch.sh` boot, it offers: *"Make `<slug>` your default for `<model>`? [y/N]"* — one keypress to pin it.
 - A **bare** `bash scripts/launch.sh` with a pin set asks *"Launch your default `<slug>`? [Y/n]"* — one keypress to go.
 - Pins are **validated, never blocking**: if a pin names an unknown slug, the wrong model, a config for a different topology than your rig, or a known-unhealthy config, the resolver warns and falls back to the curated default — it never stops a launch.
@@ -485,9 +500,11 @@ Yes. The knob is `MODEL_DIR`, with **four ways** to set it (priority order):
    export MODEL_DIR=/mnt/your-second-drive/models
    bash scripts/setup.sh qwen3.6-27b
    ```
-2. **`.env` file at repo root** — picked up automatically on every script run. See [`.env.example`](../.env.example).
-3. **Interactive prompt** — `bash scripts/setup.sh` with nothing set first asks which model to download, then offers three model-dir choices: in-repo default, `~/models`, or custom path. After you pick custom, it asks "Save `MODEL_DIR=/your/path` to `.env` so we skip this next time?" — say `Y` and it persists for every subsequent `launch.sh` / `switch.sh` / `bench.sh` call.
+2. **Your saved settings** — `bash scripts/settings.sh set MODEL_DIR=/mnt/your-second-drive/models` saves it in `~/.config/club-3090/club3090.env`, which the launchers, c3 and every checkout of the repo read ([where settings live](#where-are-my-settings-saved-and-how-do-i-change-one)). c3's **`[S]` Settings** writes the same setting. A `MODEL_DIR` in an old repo-root `.env` still works; it's read after the saved settings.
+3. **Interactive prompt** — `bash scripts/setup.sh` with nothing set first asks which model to download, then offers three model-dir choices: in-repo default, `~/models`, or custom path. Then it asks "Save `MODEL_DIR=/your/path` to your club-3090 settings (…/club3090.env) so we skip this next time?" — say `Y` and every later `setup.sh` / `launch.sh` / `switch.sh` run uses it.
 4. **Silent fallback** — `<repo>/models-cache/`. Functional but pollutes the git tree; not recommended.
+
+A saved path is used exactly as written, so give the full path (`/data/models`, never `~/models` or `$HOME/models`).
 
 Every script that touches model paths reads from the same `MODEL_DIR`. The compose YAMLs' volume mount is `${MODEL_DIR:-...}:/root/.cache/huggingface` — once set, every container reads + writes there.
 
@@ -497,20 +514,77 @@ Every script that touches model paths reads from the same `MODEL_DIR`. The compo
 
 **On Windows / WSL2** — same mechanism. Docker Desktop handles path translation. Use Windows paths (`D:\models`) from PowerShell or WSL paths (`/mnt/d/models`) from WSL. If you flip between Linux and Windows on the same rig, point `MODEL_DIR` at a drive both OSes can see — the model files themselves are OS-agnostic.
 
+### Where are my settings saved, and how do I change one?
+
+In **`~/.config/club-3090/`** (`$XDG_CONFIG_HOME/club-3090/` if you set `XDG_CONFIG_HOME`, or any directory you name in `CLUB3090_CONFIG_DIR`). `setup.sh`, `launch.sh`, `switch.sh`, `report.sh`, `gpu-mode` and c3 all read the same files, from every checkout of the repo:
+
+| File | Holds | Saved there by |
+|---|---|---|
+| `club3090.env` | settings: `MODEL_DIR`, your pinned defaults (`CLUB3090_DEFAULT_<MODEL>`, `CLUB3090_THINKING_<MODEL>`), knobs such as `NVLINK_MODE` or `DISABLE_CUSTOM_ALL_REDUCE`, the AI Studio's `LANIP` / `COMFYUI_ROOT` / `COMFYUI_OUTPUT_DIR` / `STUDIO_DIRECTOR_DEVICE` | `settings.sh set`; `setup.sh` (the model-dir prompt, and the [WSL2 fix](#does-this-work-on-windows--wsl2)); `switch.sh --set-default`; c3's `[S]` Settings and `[T]`; the AI Studio setup |
+| `secrets.env` (mode 0600) | tokens and keys: `HF_TOKEN`, the gateway key `LITELLM_MASTER_KEY`, the keys your own gateway routes use | `settings.sh set` (a token- or key-like name goes here on its own); c3's `[S]` Settings (the HF token); `gateway-key.sh rotate` ([the gateway key](CODING_AGENTS.md#the-gateway-key)) |
+| `slugs.json` | settings for one slug (row 2 of the table below) | `switch.sh --set <slug>`; c3's Launch settings form (`E`) |
+| `litellm/config.local.yaml` | your own gateway routes: a cloud endpoint, a private service ([routes of your own](CODING_AGENTS.md#routes-of-your-own)) | you, starting from `services/litellm/config.local.yaml.example` |
+
+```bash
+bash scripts/settings.sh show                    # every setting, its value and where it comes from (secrets hidden)
+bash scripts/settings.sh get MODEL_DIR           # one setting's effective value
+bash scripts/settings.sh set NVLINK_MODE=force_off OFFLINE=1
+bash scripts/settings.sh set HF_TOKEN=hf_xxx     # goes to secrets.env
+bash scripts/settings.sh unset NVLINK_MODE       # removes it from both files and from the repo .env
+bash scripts/settings.sh path                    # where the files are
+```
+
+**Which value wins**, highest first:
+
+| | Source | Applies to |
+|---|---|---|
+| 1 | a variable set in your shell (`KV_TYPE=q5_0 bash scripts/switch.sh …`, or `export`ed), even an empty one | that command, or that shell |
+| 2 | the slug's own setting (`switch.sh --set <slug> KEY=VALUE`, saved in `slugs.json`) | that slug's launches through `switch.sh` (so `launch.sh` and c3 too) |
+| 3 | the model's thinking pin, `CLUB3090_THINKING_<MODEL>=on` or `off` (c3's `[T]`), which sets `ENABLE_THINKING` | that model's launches through `switch.sh` |
+| 4 | `club3090.env` | every launch |
+| 5 | `secrets.env` | every launch |
+| 6 | the repo-root `.env` (where settings used to live) | launches from that checkout |
+| 7 | the compose file's own default (`${VAR:-default}`) | — |
+
+- **Settings for one slug** (row 2): `bash scripts/switch.sh --set <slug> KEY=VALUE` saves one, `--unset <slug> KEY` removes it, and `--explain <slug>` shows every value with the row it came from. In c3, select the slug on the Catalog tab and press **`E`**. Only the launch knobs that slug's compose reads can be set this way (today `KV_OFFLOAD_GB`, `KV_OFFLOAD_DISK`, `KV_OFFLOAD_DISK_GB`, `ENABLE_THINKING`, `REASONING_EFFORT` and `SPEC_N`), and a bad value is refused before the running slug is stopped. An empty shell value turns a saved one off for a single launch: `KV_OFFLOAD_GB= bash scripts/switch.sh <slug>`. `gpu-mode`'s model modes run the compose directly, so rows 2 and 3 don't apply to them.
+
+- **A change applies at the next launch.** A running container keeps the values it started with.
+- **Values are taken literally.** `$HOME`, `${VAR}` and a leading `~` are not expanded, so write the full path; the launchers warn when a saved value contains one. `set` refuses a value that bash, docker compose and systemd would read differently (quotes, `$`, a backslash, ` #`).
+- **Still using the repo-root `.env`?** It keeps working, read last. `bash scripts/settings.sh migrate` copies every setting in it into your settings (`--dry-run` first shows what it would copy). It never changes or deletes `.env`, and skips a key you've already saved. From then on, change those settings with `settings.sh set`: editing `.env` no longer changes a migrated key, because your saved copy wins. Once `settings.sh show` lists nothing from the repo `.env`, you can delete it. The same command copies your own gateway routes (`services/litellm/config.local.yaml`) and the keys they use (`services/litellm/local.env`) out of the checkout; both keep working until you do, and it says which repo files you can then delete. You don't have to remember any of this: while something is still only in the checkout, `switch.sh`, `launch.sh`, `gpu-mode` and c3 say so **once** (and again only if a new key lands there), and re-running `setup.sh` in a terminal offers to copy it for you. The v0.12.0 announcement walks through the whole move: [#1501](https://github.com/noonghunna/club-3090/discussions/1501).
+- **A `.env` in `models/<model>/<engine>/compose/` is never read.** Older docs suggested one for WSL2; docker compose only looks for `.env` in the compose file's own directory (`<topology>/<quant>/`). Move its lines with `settings.sh set` and delete it.
+- **Running `docker compose` yourself** skips all of this. Pass what you need on the command line (`MODEL_DIR=/path/to/models docker compose -f …`), or hand compose all your settings the way the launchers resolve them: `envf="$(bash scripts/settings.sh compose-env-file)"; docker compose --env-file "$envf" -f … up -d; rm -f "$envf"` (a 0600 temp file, secrets included; `club3090.env` on its own would miss `secrets.env`, the repo `.env` and your shell).
+- **One checkout that should run differently, or a `~/.config` you sync between machines?** Export `CLUB3090_CONFIG_DIR=/some/other/dir` for it. `MODEL_DIR` and the GPU knobs belong to one machine, and `secrets.env` shouldn't travel.
+- **Filing a bug?** `report.sh` includes a Settings section, with secrets redacted.
+
+### Where do the compile caches and the KV disk tier go?
+
+vLLM compiles kernels the first time it starts (a few minutes) and keeps them, so later starts are quicker. The launchers keep that compile cache in **`~/.cache/club-3090/<engine image>/`**: one folder per engine image, shared by every checkout of the repo and every model that runs that image. A different image, or the same tag pulled again to a new version, gets its own folder. The KV-offload disk tier (`KV_OFFLOAD_DISK=1`) goes in **`~/.local/share/club-3090/kv-offload/`**.
+
+| Setting | Moves | Default |
+|---|---|---|
+| `CLUB3090_CACHE_DIR` | the compile caches | `$XDG_CACHE_HOME/club-3090`, else `~/.cache/club-3090` |
+| `CLUB3090_DATA_DIR` | the KV disk tier's default home | `$XDG_DATA_HOME/club-3090`, else `~/.local/share/club-3090` |
+| `KV_OFFLOAD_DIR` | the KV disk tier itself | `<data dir>/kv-offload` |
+
+- **Both are on your home filesystem by default.** One image's compile cache can reach tens of GB (22 GB for the Qwen3.8 composes in one checkout on the reference rig), and vLLM's KV disk tier has no size cap. If your home partition is small, move them to a bigger disk: `bash scripts/settings.sh set CLUB3090_CACHE_DIR=/data/club-3090-cache KV_OFFLOAD_DIR=/data/kv-offload`.
+- `bash scripts/settings.sh caches` lists each folder with its size, and the free space where the disk tier is.
+- **Older versions kept these inside the repo** (`models/<model>/vllm/cache/` and `kv-offload/`). They are no longer used. `bash scripts/settings.sh caches --remove-legacy` removes them after asking. Folders docker created as root can only be deleted by root; the command prints the `sudo rm -rf` line for those.
+- **Running `docker compose up` yourself?** With nothing set, a compose still uses the in-repo folders, as before. To use the shared ones, export the two lines `python3 scripts/lib/engine_cache.py prepare --compose <file>` prints (it creates the folders too), or launch through `switch.sh`.
+
 ### How do I keep my install up-to-date?
 
 Run `bash scripts/update.sh`. It does the safe sequence:
 
 1. Refuses if your tree has uncommitted edits — `git status` shows you what to commit/stash first. (We don't clobber the rare user who's tweaked a compose locally.)
 2. `git pull --ff-only origin master` — no merge commits, no rebase ambiguity. If your branch has diverged, you'll get a clear pointer to resolve manually.
-3. Re-runs `bash scripts/setup.sh qwen3.6-27b` so any Genesis-pin bump or vendored-patch update on master gets applied to your tree.
-4. Tells you to restart your container via `bash scripts/switch.sh <variant>` — doesn't auto-restart, so you can A/B old-vs-new before bringing the new variant up.
+3. Re-runs `bash scripts/setup.sh <slug>` for the slug each running club-3090 container was launched as (its `club3090.slug` label), which re-fetches any missing weights for that slug and its companions. With nothing running, or only a container started without the label, it skips this step and says so.
+4. Tells you the exact `bash scripts/switch.sh <slug>` that restarts what's running — doesn't auto-restart, so you can A/B old-vs-new before bringing the new variant up.
 5. Reports any **running support service** (Open WebUI, LiteLLM, Qdrant, SearXNG, spark-dashboard) whose image is behind the version the pull just pinned. Those never move on their own — `switch.sh`, reboots and `docker restart` all keep the old image — so run **`gpu-mode upgrade`**: it recreates only the running services that are behind, and backs up Qdrant's volume to `backups/` first (its storage migrates forward and can't be rolled back; `--no-backup` skips that). `gpu-mode status` shows the same drift any time.
 
 Flags:
 - `--dry-run` — shows what would happen without changing anything.
 - `--force` — re-runs `setup.sh` even when up-to-date (e.g. after you hand-edited the Genesis tree and want it re-pinned).
-- `MODEL=<other-model> bash scripts/update.sh` — defaults to `qwen3.6-27b`.
+- `bash scripts/update.sh <slug>` (or a model name, or `MODEL=<model>`) — checks that slug's or model's weights instead of what's running.
 
 You'll usually find out you're behind before you ask: `launch.sh` and `switch.sh` both run `preflight_repo_drift` at boot, which soft-warns when your local HEAD is behind `origin/master`, with the commit count + last-fetch age + the one-line fix. Opt out via `PREFLIGHT_NO_FETCH=1` for offline rigs.
 
@@ -522,8 +596,11 @@ Even with the weights already on disk and `--model` pointed at a local path, vLL
 
 1. **Set `OFFLINE=1`** (or the individual `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`). Every vLLM compose passes these through to the container, default-off, so it's one flag:
    ```bash
-   OFFLINE=1 docker compose -f <compose>.yml up    # or export it / put it in your .env
+   OFFLINE=1 bash scripts/switch.sh <slug>           # one launch
+   bash scripts/settings.sh set OFFLINE=1            # every launch from now on
+   OFFLINE=1 docker compose -f <compose>.yml up      # running a compose file yourself
    ```
+   A compose file you run with `docker compose` yourself doesn't read your saved settings, so pass it on the command line there.
    With it set, vLLM uses local files only and never phones home.
 
 2. **Pre-download everything the compose loads — including gated drafters.** Speculative-decoding composes (`*-mtp.yml`, `dflash.yml`) also load an assistant/MTP drafter, often a **gated** repo (e.g. `google/gemma-4-12B-it-assistant`). If only the main model is local, boot will still try to fetch the drafter. Either grab it too (into `MODEL_DIR`, while you still have network), or drop the `--speculative-config` lines to run the main model alone.
@@ -553,7 +630,7 @@ The 0.97 / 0.98 / 0.985 defaults assume a headless rig with ≥23.3 GiB consiste
 
 ### Can I run multiple variants at once on the same machine?
 
-You'd need different ports per variant. Set `PORT=9876` in `.env` (or pass inline: `PORT=9876 bash scripts/switch.sh vllm/default`) — every shipped compose now reads `${PORT}` for the host-side port mapping. Watch VRAM — two configs simultaneously typically don't fit on 24 GB.
+You'd need different ports per variant. Pass the port inline, `PORT=9876 bash scripts/switch.sh vllm/default` — every shipped compose now reads `${PORT}` for the host-side port mapping. (Saving `PORT` as a setting would move *every* launch to that port.) Watch VRAM — two configs simultaneously typically don't fit on 24 GB.
 
 ### Will this work behind Open WebUI?
 
@@ -737,6 +814,7 @@ usually saves a full round trip.
 - **WSL2: GPU OOM at model load with `Tried to allocate ~44 MiB` despite ample free VRAM** — misleading error message. Real cause is host RAM constraint at the model loader: WSL2 by default allocates 50% of Windows host RAM (or 8 GB, whichever is smaller). The 17.69 GB checkpoint won't fit if WSL2 has <18 GB available, vLLM disables auto-prefetch, falls back to a slow streaming path, and TP=2 concurrent loading fragments the CUDA allocator. **Fix:** edit `C:\Users\<You>\.wslconfig` to set `[wsl2]\nmemory=24GB\nswap=8GB`, run `wsl --shutdown` from PowerShell, restart your WSL terminal, then `free -h` should show 24Gi total. The smoking-gun log line if you suspect this: `[weight_utils.py:934] Auto-prefetch is disabled because ... checkpoint size (17.69 GiB) exceeds 90% of available RAM`. Captured automatically in `bash scripts/report.sh` boot-log highlights. First documented: [#32](https://github.com/noonghunna/club-3090/issues/32#issuecomment-4364986469) (RossNE99's repro).
 - **"Empty response" through VS Code Copilot LLM Gateway** — Copilot sends ~20K tokens of tool schemas + sometimes uses `max_tokens=64` which truncates tool-call JSON. Switch to `tools-text.yml` (75K) and check Copilot's max_tokens setting. See [#2](https://github.com/noonghunna/club-3090/issues/2) for full debug-log analysis.
 - **Per-stream TPS lower than expected** — re-run `bench.sh` with 3+ warmups + 5 measured runs first. Run-to-run variance is ~5%.
+- **`compose up` fails with `all predefined address pools have been fully subnetted`** — Docker has run out of network addresses. Every compose project gets a network of its own (`<project>_default`), and a container that was stopped or removed without `docker compose down` leaves its network behind; Docker's default pools hold about 30. `docker network prune` frees them. It removes every network no *running* container uses, including one a stopped container is still on, and that container then fails to start with `network … not found`: a club-3090 slug's stopped container is removed by the next `switch.sh` launch (its log saved under `~/.local/share/club-3090/logs/stopped-containers/`), anything else needs `docker compose up -d --force-recreate`. `switch.sh` brings down stopped club-3090 containers and ones whose compose file is gone, so its own launches don't build this up. Reported by paulp83 in [Discussion #1700](https://github.com/noonghunna/club-3090/discussions/1700#discussioncomment-18971548).
 
 If none match, open an issue with `docker logs <container> 2>&1 | tail -200` + `nvidia-smi` — see [`bug-report.yml` template](https://github.com/noonghunna/club-3090/issues/new?template=bug-report.yml).
 

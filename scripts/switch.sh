@@ -18,17 +18,30 @@
 #   bash scripts/switch.sh --local              # only models YOU registered (local layer)
 #   bash scripts/switch.sh --defaults           # just the per-model defaults view
 #   bash scripts/switch.sh --down               # just bring down whatever's up
-#   bash scripts/switch.sh --set-default <slug>  # pin <slug> as YOUR default for its model (.env)
+#   bash scripts/switch.sh --set-default <slug>  # pin <slug> as YOUR default for its model (saved in club3090.env)
 #   bash scripts/switch.sh --clear-default <model>  # remove your pinned default for <model>
-#   bash scripts/switch.sh --explain <slug>      # one slug's full story: registry row + engine/model/hardware/drafter facts + kv-calc fit verdict + measured BENCHMARKS row
+#   bash scripts/switch.sh --set <slug> KEY=VALUE...  # save launch settings for ONE slug (slugs.json), e.g.
+#                                                # --set sgl/qwen38-27b-dual-fast KV_OFFLOAD_GB=64 REASONING_EFFORT=medium
+#   bash scripts/switch.sh --unset <slug> KEY...  # remove launch settings saved for <slug>
+#   bash scripts/switch.sh --explain <slug>      # one slug's full story: registry row + engine/model/hardware/drafter facts + kv-calc fit verdict + measured BENCHMARKS row + its launch settings and their sources
 #   bash scripts/switch.sh --explain <slug> --json  # same, as a structured JSON object
+#
+# Launch settings (#1465) are the catalogued knobs in scripts/lib/profiles/launch-knobs.json
+# (KV_OFFLOAD_GB, KV_OFFLOAD_DISK, KV_OFFLOAD_DISK_GB, ENABLE_THINKING, REASONING_EFFORT, SPEC_N).
+# For each knob the slug's compose reads, the value comes from the first of:
+#   your shell (exported for this launch) > this slug (--set) > the model's thinking pin
+#   (ENABLE_THINKING only) > your global settings (club3090.env > secrets.env > repo .env)
+#   > the compose's own default.
+# A bad value, an unmet dependency (KV_OFFLOAD_DISK=1 without KV_OFFLOAD_GB) or a RAM tier
+# the host can't hold is refused BEFORE the running slug is taken down. Settings apply at
+# the next launch; `--explain <slug>` shows each value and where it comes from.
 #
 # `<…>/default` tokens auto-resolve to a concrete slug (design §13.1):
 #   <engine>/default        e.g. vllm/default — the maintainer's recommended
 #                           config for that engine on the detected topology.
 #   <engine>/<topo>/default e.g. vllm/dual/default — force the topology.
 #   <model>/default         e.g. qwen3.6-27b/default — YOUR preferred config:
-#                           your `.env` pin if set, else the curated pick
+#                           your saved pin (--set-default) if set, else the curated pick
 #                           (ENGINE_PREFERENCE walk) for the detected topology.
 #
 # Variant names are derived from the compose registry (the single source of
@@ -65,7 +78,9 @@
 #
 # Env overrides (rarely needed):
 #   COMPOSE_BIN     Default: "docker compose" (set to e.g. "podman compose" if needed)
-#   CLUB3090_GPU    Single-card GPU index override, e.g. "1" on a hetero rig
+#   CLUB3090_GPU    GPU index override, e.g. "1" on a hetero rig. Pins the card (by UUID)
+#                   on every single-card slug, --force included. A dual/multi slug takes
+#                   one index per card ("1,2"); a single index is ignored there
 #   FORCE           Set to 1 to skip hardware/free-VRAM preflight
 #   READY_URL       Default: http://localhost:8020/v1/models
 #   READY_TIMEOUT   Default: 600 (seconds — longer for cold cudagraph capture)
@@ -75,9 +90,11 @@
 #                 port is bound, and warms the moe-cache expert pool (allocated
 #                 on first inference). Set 0 to skip.
 #   READY_PROBE_TIMEOUT  Default: 90 (seconds) — hard cap on that one probe.
-#   CLUB3090_THINKING_<MODEL>  .env pin (on|off|inherit) → ENABLE_THINKING at
-#                 launch (#1014 follow-up; set it from the serve-confirm [T]).
-#                 An ENABLE_THINKING exported in the shell wins over the pin.
+#   CLUB3090_THINKING_<MODEL>  saved pin (on|off|inherit) → ENABLE_THINKING=true|false
+#                 at launch, on the slugs of that model whose compose reads it (#1014
+#                 follow-up; set it from the serve-confirm [T]). An ENABLE_THINKING exported
+#                 in the shell or saved for the slug wins over the pin; the pin wins over a
+#                 global ENABLE_THINKING.
 
 set -euo pipefail
 
@@ -89,45 +106,35 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_BIN="${COMPOSE_BIN:-docker compose}"
 READY_TIMEOUT="${READY_TIMEOUT:-600}"
 LAUNCH_PROFILE="${LAUNCH_PROFILE:-${ROOT_DIR}/scripts/lib/profiles/launch_compat.py}"
 
-# Load .env if present, so PORT / MODEL_DIR / etc. flow through to docker
-# compose AND to the ready-URL probe below.
-#
-# Precedence matches docker compose (and launch.sh): a variable already set in
-# the shell environment WINS over the .env file — so `export MODEL_DIR=…` is no
-# longer clobbered by a stale .env entry (#425). We parse line-by-line instead
-# of `source` (a) to honour that precedence per-variable and (b) to tolerate
-# CRLF line endings from Windows editors (#187). Values are taken literally
-# (no shell expansion), matching docker compose's own .env semantics.
-if [[ -f "${ROOT_DIR}/.env" ]]; then
-  while IFS= read -r _env_line || [[ -n "$_env_line" ]]; do
-    _env_line="${_env_line#"${_env_line%%[![:space:]]*}"}"   # strip leading whitespace
-    _env_line="${_env_line%$'\r'}"                           # strip trailing CR (CRLF .env)
-    [[ -z "$_env_line" || "$_env_line" == '#'* ]] && continue
-    _env_line="${_env_line#export }"
-    _env_key="${_env_line%%=*}"
-    [[ "$_env_key" == "$_env_line" || -z "$_env_key" ]] && continue   # no '=' on the line
-    [[ -n "${!_env_key+x}" ]] && continue                    # already set in env → shell wins
-    _env_val="${_env_line#*=}"
-    _env_val="${_env_val#\"}"; _env_val="${_env_val%\"}"     # strip surrounding double quotes
-    _env_val="${_env_val#\'}"; _env_val="${_env_val%\'}"     # strip surrounding single quotes
-    export "${_env_key}=${_env_val}"
-  done < "${ROOT_DIR}/.env"
-  unset _env_line _env_key _env_val
-fi
-# #632 — surface a user engine-image pin (ik-llama / llama.cpp images are NOT
-# profile-injected, so a .env/shell pin is the only override path; echo it so a
-# wrong-image boot is never silent).  Fires only when actually set.
+# Load settings so PORT / MODEL_DIR / etc. flow through to docker compose AND to
+# the ready-URL probe below — through the ONE loader (club-3090#1466): your
+# club-3090 config (~/.config/club-3090/club3090.env + secrets.env), then the repo
+# .env as a fallback. A variable already set in the shell wins, values are taken
+# literally, CRLF and `export ` are tolerated.
+# shellcheck source=lib/club-config.sh
+source "${ROOT_DIR}/scripts/lib/club-config.sh"
+club_config_load "${ROOT_DIR}"
+# shellcheck source=lib/engine-cache.sh
+source "${ROOT_DIR}/scripts/lib/engine-cache.sh"
+# shellcheck source=lib/slug-label.sh
+source "${ROOT_DIR}/scripts/lib/slug-label.sh"
+# #632 — surface a user ik-llama image pin (that image is NOT profile-injected, so
+# a .env/shell pin is the only override path; echo it so a wrong-image boot is
+# never silent). Fires only when actually set. LLAMACPP_IMAGE is injected from
+# llama-cpp-local's profile since 2026-10-13, so the pin arm below reports it.
 [[ -n "${IK_LLAMA_IMAGE:-}" ]] && echo "[switch] ik-llama image pinned: ${IK_LLAMA_IMAGE}"
-[[ -n "${LLAMACPP_IMAGE:-}" ]] && echo "[switch] llama.cpp image pinned: ${LLAMACPP_IMAGE}"
 
 # Surface the resolved MODEL_DIR + its source so the precedence is unambiguous
-# (the exact confusion behind #425 / #187). Unset → the compose's built-in
+# (the exact confusion fixed in 9a27de83 / #187). Unset → the compose's built-in
 # default applies; preflight_compose_deps notes that case.
 #
 # Routing: normally stdout (unchanged). But on the new `--explain … --json`
@@ -160,6 +167,8 @@ declare -A VARIANT_CONTAINER=()
 # shellcheck source=lib/registry-emit.sh
 source "${ROOT_DIR}/scripts/lib/registry-emit.sh"
 derive_switch_variant_tables "${ROOT_DIR}"
+# shellcheck source=lib/engine-kind.sh
+source "${ROOT_DIR}/scripts/lib/engine-kind.sh"
 # shellcheck source=lib/compose-meta.sh
 source "${ROOT_DIR}/scripts/lib/compose-meta.sh"
 
@@ -182,6 +191,57 @@ switch_gpu_profile_spec() {
 
 
 PRIMARY_MODEL="${PRIMARY_MODEL:-qwen3.6-27b}"
+
+# apply_club3090_gpu_pin <slug> — CLUB3090_GPU pins a slug to host GPUs: one index for a
+# single-card slug, one per card for a dual/multi slug (CLUB3090_GPU=1,2; #1939).
+# It used to be read only inside preflight_compose_hardware, which runs for vLLM slugs only,
+# returns early on a compose without Requires-* metadata, and is skipped under --force. So the
+# advertised override did nothing on every 🧪 slug (they need --force) and every non-vLLM
+# single-card slug, which then landed on GPU 0. Applied here, once, before anything reads the
+# GPU selection: the index is resolved to a UUID and exported as CUDA_/NVIDIA_VISIBLE_DEVICES,
+# the same thing launch.sh --gpus does (#610).
+apply_club3090_gpu_pin() {
+  local v="$1" eng dir file topo
+  [[ -n "${CLUB3090_GPU:-}" ]] || return 0
+  [[ -n "${VARIANTS[$v]:-}" ]] || return 0   # unknown slug: check_variant reports it
+  IFS='|' read -r eng dir file <<< "${VARIANTS[$v]}"
+  topo="${file%%/*}"
+  case "$topo" in
+    dual|multi*)
+      # A multi-card slug takes one index per card (c3's Catalog Start names its cards
+      # this way next to running pods, #1939). One index is a single-card pin, maybe a
+      # saved one, so it's ignored here as before; any other list is a mistake.
+      local need=2 idx
+      [[ "$topo" == multi* ]] && need="${topo#multi}"
+      case "$CLUB3090_GPU" in
+        *,*) ;;
+        *)
+          echo "[switch] CLUB3090_GPU=${CLUB3090_GPU} ignored: ${v} is a ${topo}-card slug. Give it ${need} indices (CLUB3090_GPU=$(seq -s, 0 $((need - 1)))), or pick cards with: bash scripts/launch.sh --variant ${v} --gpus <a,b>" >&2
+          return 0 ;;
+      esac
+      local -a _pin_idx=()
+      local -A _pin_seen=()
+      IFS=',' read -ra _pin_idx <<< "$CLUB3090_GPU"
+      for idx in "${_pin_idx[@]}"; do
+        if [[ ! "$idx" =~ ^[0-9]+$ || -n "${_pin_seen[$idx]:-}" ]]; then _pin_idx=(); break; fi
+        _pin_seen[$idx]=1
+      done
+      if [[ "${#_pin_idx[@]}" -ne "$need" ]]; then
+        echo "[switch] ERROR: CLUB3090_GPU='${CLUB3090_GPU}' must be ${need} different GPU indices for ${v}, a ${topo}-card slug, e.g. $(seq -s, 0 $((need - 1)))" >&2
+        exit 1
+      fi ;;
+    *)
+      case "$CLUB3090_GPU" in
+        ""|*[!0-9]*)
+          echo "[switch] ERROR: CLUB3090_GPU='${CLUB3090_GPU}' must be one GPU index as nvidia-smi numbers them, e.g. 1" >&2
+          exit 1 ;;
+      esac ;;
+  esac
+  # shellcheck source=lib/gpu-select.sh
+  source "${ROOT_DIR}/scripts/lib/gpu-select.sh"
+  gpu_select_export "$CLUB3090_GPU" "switch"
+  echo "[switch] CLUB3090_GPU=${CLUB3090_GPU}: ${v} pinned to ${CUDA_VISIBLE_DEVICES}" >&2
+}
 
 switch_topology_from_gpus() {
   local selector="${NVIDIA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}" count=0
@@ -211,7 +271,7 @@ resolve_default_variant() {
   #   <engine>/<topology>/default  → engine-recommendation, explicit topology
   #   <X>/default                  → dispatch on X: engine name → engine
   #                                   recommendation; model-id → the user's
-  #                                   model default (.env pin ‖ curated walk)
+  #                                   model default (saved pin ‖ curated walk)
   #   anything else                → passthrough (already a concrete slug)
   local variant="$1" engine topology target
   if [[ "$variant" =~ ^([^/]+)/(single|dual|multi[0-9]+)/default$ ]]; then
@@ -240,8 +300,12 @@ usage() {
   exit 0
 }
 
-# --- PR-B: user-pinnable model defaults (.env) -------------------------------
-ENV_FILE="${ROOT_DIR}/.env"
+# --- PR-B: user-pinnable model defaults ---------------------------------------
+# Pins are saved through the ONE writer (club_config_set, club-3090#1466) in your
+# club-3090 settings — club3090.env in $(club_config_dir), which every checkout
+# reads — not in this checkout's .env any more. A pin still sitting in the repo .env
+# is read (it is the lowest-precedence file), and --clear-default removes it from
+# there too, so a cleared pin can't come back from an old copy.
 
 # Derive (model, pin-key) from a slug, or fail with a message. Echoes
 # "<model>\t<pin-key>".
@@ -265,30 +329,31 @@ PY_SLUGINFO
   printf '%s' "$out"
 }
 
-# Write KEY=VALUE into .env, replacing any existing line for KEY (round-trips
-# with --clear-default). Preserves all other lines + ordering.
-env_set_key() {
-  local key="$1" value="$2" tmp
-  tmp="$(mktemp)"
-  if [[ -f "$ENV_FILE" ]]; then
-    # Drop any existing assignment for KEY (with or without `export`).
-    command grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" > "$tmp" || true
-  fi
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  mv "$tmp" "$ENV_FILE"
+# switch_saved_source KEY → the settings FILE holding KEY (club3090.env, secrets.env or
+# repo .env), ignoring the environment; empty when no file does. club_config_load
+# exported every saved value at startup, so the environment alone can't tell.
+# (awk reads to the end rather than `exit`: an early exit can SIGPIPE the writer,
+# which pipefail + set -e would turn into a silent exit.)
+switch_saved_source() {
+  ( unset "$1"; club_config_resolve "$ROOT_DIR" ) | awk -F'\t' -v k="$1" '$1 == k && !n++ { print $2 }'
 }
 
-# Remove any assignment for KEY from .env (no-op if .env or the key is absent).
-env_clear_key() {
-  local key="$1" tmp
-  [[ -f "$ENV_FILE" ]] || return 0
-  tmp="$(mktemp)"
-  command grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" > "$tmp" || true
-  mv "$tmp" "$ENV_FILE"
+# switch_setting_source KEY → where the value switch.sh sees for KEY comes from: the
+# settings file that holds that same value, else "your environment" (exported in the
+# shell, which beats every file).
+switch_setting_source() {
+  local key="$1" line rest
+  line="$( (unset "$key"; club_config_resolve "$ROOT_DIR") | awk -F'\t' -v k="$key" '$1 == k && !n++ { print }')"
+  rest="${line#*$'\t'}"
+  if [[ -n "$line" && "${rest#*$'\t'}" == "${!key-}" ]]; then
+    printf '%s' "${rest%%$'\t'*}"
+  else
+    printf 'your environment'
+  fi
 }
 
 set_default() {
-  local slug="$1" info model key
+  local slug="$1" info model key out
   if [[ -z "${VARIANTS[$slug]:-}" ]]; then
     echo "[switch] ERROR: '${slug}' is not a known variant — can't pin it." >&2
     echo "[switch]        Run: bash scripts/switch.sh --list" >&2
@@ -298,15 +363,21 @@ set_default() {
     exit 1
   fi
   IFS=$'\t' read -r model key <<< "$info"
-  env_set_key "$key" "$slug"
-  echo "[switch] pinned '${slug}' as your default for ${model} (${key} in .env)."
+  # The writer says where it saved ("[config] saved KEY to …/club3090.env"); on failure its
+  # last line says why (a refused value, or an unwritable settings dir).
+  if ! out="$(club_config_set "${key}=${slug}" 2>&1)"; then
+    echo "[switch] ERROR: your default for ${model} was NOT pinned: $(printf '%s\n' "$out" | tail -n 1)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
+  echo "[switch] pinned '${slug}' as your default for ${model} (${key} in club3090.env)."
   echo "[switch] bare 'launch.sh' / '${model%%/*}…' resolves there now; clear it with:"
   echo "[switch]   bash scripts/switch.sh --clear-default ${model}"
   exit 0
 }
 
 clear_default() {
-  local model="$1" key
+  local model="$1" key left out
   key="$(python3 - "$ROOT_DIR" "$model" <<'PY_CLEARKEY'
 import sys
 from pathlib import Path
@@ -315,75 +386,116 @@ from scripts.lib.profiles.compose_registry import model_default_pin_key  # noqa:
 print(model_default_pin_key(sys.argv[2]))
 PY_CLEARKEY
 )"
-  if [[ -f "$ENV_FILE" ]] && command grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE"; then
-    env_clear_key "$key"
-    echo "[switch] cleared your pinned default for ${model} (removed ${key} from .env)."
-  else
-    echo "[switch] no pinned default set for ${model} (${key} not in .env) — nothing to clear."
+  if [[ -z "$(switch_saved_source "$key")" ]]; then
+    echo "[switch] no pinned default saved for ${model} (${key} is in neither $(club_config_dir)/club3090.env nor the repo .env) — nothing to clear."
+    if [[ -n "${!key:-}" ]]; then
+      echo "[switch] note: ${key}=${!key} is set in your environment, which no saved setting overrides — unset it there."
+    fi
+    exit 0
   fi
+  # --root also removes it from this checkout's legacy .env; the writer says from where.
+  if ! out="$(club_config_unset --root "$ROOT_DIR" "$key" 2>&1)"; then
+    echo "[switch] ERROR: your pinned default for ${model} was NOT cleared: $(printf '%s\n' "$out" | tail -n 1)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
+  left="$(switch_saved_source "$key")"
+  if [[ -n "$left" ]]; then
+    echo "[switch] ERROR: ${key} is still set in ${left} — remove it there." >&2
+    exit 1
+  fi
+  echo "[switch] cleared your pinned default for ${model}."
   exit 0
 }
 
-# --- #1014 follow-up: persisted per-model THINKING pin (.env) ----------------
+# --- #1465: launch settings — per-slug store + the layered resolver ----------
 #
-# The serve-confirm modal's [T] persists the tri-state thinking choice as
-# CLUB3090_THINKING_<MODEL> in .env (same mechanism --set-default uses for
-# CLUB3090_DEFAULT_<MODEL>). This side makes that pin REAL: when resolving the
-# serve env for a launch we read it and inject ENABLE_THINKING accordingly.
+# The resolver is scripts/lib/launch_settings.py (the per-slug store is
+# scripts/lib/slug_settings.py): for each catalogued knob a slug's compose reads it
+# decides the effective value and its source — shell > this slug > model pin >
+# club3090.env > secrets.env > repo .env > compose default. This file only calls it:
+#   check_variant  → `check`   (refusals BEFORE the running slug is torn down)
+#   up_variant     → `exports` (the values are exported right before compose up)
+#   --explain      → `explain` · --set / --unset → `set` / `unset`
+# "Shell" means a key the settings loader did NOT export: club_config_load (top of this
+# script) records every key it exported in CLUB3090_CONFIG_SOURCE, passed as --loaded.
+# The per-model thinking pin (CLUB3090_THINKING_<MODEL>, #1014 follow-up) is one of the
+# layers: on → ENABLE_THINKING=true, off → false, inherit adds nothing.
+LAUNCH_SETTINGS_PY="${ROOT_DIR}/scripts/lib/launch_settings.py"
 
-# Echo the .env pin key for a model's thinking default — normalization identical
-# to model_default_pin_key (compose_registry.model_thinking_pin_key).
-thinking_pin_key_for() {
-  local model="$1"
-  python3 - "$ROOT_DIR" "$model" <<'PY_THINKKEY'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1]); sys.path.insert(0, str(root))
-from scripts.lib.profiles.compose_registry import model_thinking_pin_key  # noqa: E402
-print(model_thinking_pin_key(sys.argv[2]))
-PY_THINKKEY
+_launch_settings() {  # <subcommand> [args…]
+  local cmd="$1" k
+  shift
+  local -a loaded=()
+  if declare -p CLUB3090_CONFIG_SOURCE >/dev/null 2>&1; then
+    for k in "${!CLUB3090_CONFIG_SOURCE[@]}"; do
+      loaded+=(--loaded "${k}=${CLUB3090_CONFIG_SOURCE[$k]}")
+    done
+  fi
+  python3 "$LAUNCH_SETTINGS_PY" "$cmd" --root "$ROOT_DIR" --prefix "[switch]" "${loaded[@]}" "$@"
 }
 
-# Resolve a model's persisted thinking state to on | off | inherit. Reads the
-# ALREADY-LOADED environment (switch.sh loads .env above; shell-env-wins per
-# #425). Unknown/empty values degrade to inherit (the entrypoint default).
-thinking_pin_state() {
-  local model="$1" key val
-  key="$(thinking_pin_key_for "$model")" || { printf 'inherit'; return 0; }
-  val="${!key:-}"
-  case "${val,,}" in
-    on)  printf 'on' ;;
-    off) printf 'off' ;;
-    *)   printf 'inherit' ;;
-  esac
+# Export the slug's resolved launch settings for `compose up`: every value from this
+# slug, the model pin or a settings file (overriding a global value the loader already
+# exported); a shell value is only logged — it is already in the environment and wins.
+apply_launch_settings() {
+  local v="$1" rec key val line
+  rec="$(mktemp)"
+  if ! _launch_settings exports --slug "$v" > "$rec"; then
+    rm -f "$rec"
+    echo "[switch] ERROR: could not resolve the launch settings for ${v}." >&2
+    exit 1
+  fi
+  while IFS= read -r -d '' key && IFS= read -r -d '' val && IFS= read -r -d '' line; do
+    [[ -n "$key" ]] && export "${key}=${val}"
+    echo "[switch] ${line}"
+  done < "$rec"
+  rm -f "$rec"
 }
 
-# Apply the persisted pin to the LAUNCH env right before compose up:
-#   on      → ENABLE_THINKING=true (explicit — beats the passthrough default)
-#   off     → ENABLE_THINKING=false (explicit, per the #1010 lesson)
-#   inherit → nothing injected.
-# An ENABLE_THINKING already present in the SHELL wins (#425 precedence): the
-# .env pin is file-tier defaulting, never a shell override.
-apply_thinking_pin_env() {
-  local variant="$1" eng dir file model state key
-  IFS='|' read -r eng dir file <<< "${VARIANTS[$variant]:-}"
-  # dir = models/<model>/<engine>/compose → model is field 2 (list_variants).
-  IFS=/ read -ra _tp <<< "${dir:-}"
-  model="${_tp[1]:-}"
-  [[ -n "$model" ]] || return 0
-  state="$(thinking_pin_state "$model")"
-  case "$state" in
-    on|off)
-      if [[ -n "${ENABLE_THINKING+x}" ]]; then
-        echo "[switch] thinking pin '${state}' for ${model} ignored — shell exported ENABLE_THINKING=${ENABLE_THINKING} wins (#425)."
-        return 0
-      fi
-      if [[ "$state" == on ]]; then ENABLE_THINKING=true; else ENABLE_THINKING=false; fi
-      export ENABLE_THINKING
-      key="$(thinking_pin_key_for "$model")"
-      echo "[switch] thinking pinned ${state} for ${model} (${key} in .env) → ENABLE_THINKING=${ENABLE_THINKING}."
-      ;;
-  esac
+# #2059 — TEMP/TEMPERATURE are the sampler-temperature knobs, and composes
+# interpolate them straight from this process's environment. A caller that
+# exports TEMP as a path (AI-agent runtimes export TEMP/TMP/TMPDIR to scratch
+# directories) used to reach vLLM as temperature=/path and crash-loop the
+# container before the first token. Drop non-numeric values before compose up,
+# with a one-line warning naming the variable and what it held; numeric values
+# keep working as knobs either way.
+guard_sampler_env() {
+  local var value
+  for var in TEMP TEMPERATURE; do
+    value="${!var:-}"
+    if [[ -n "$value" ]] && ! [[ "$value" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+      echo "[switch] [sampler-env] ${var}='${value}' is not a number — dropping it for this launch. A numeric ${var} still sets sampler temperature; unset it to silence this. (#2059)" >&2
+      unset "$var"
+    fi
+  done
+}
+
+# --set <slug> KEY=VALUE… / --unset <slug> KEY… are terminal: every word after the
+# slug is a setting, so a flag there is a mistake, not an option.
+_slug_settings_args_ok() {  # <flag> <slug> <args…>
+  local flag="$1" slug="$2" a
+  shift 2
+  [[ $# -gt 0 ]] || { echo "ERROR: ${flag} ${slug} needs at least one $([[ "$flag" == --set ]] && echo KEY=VALUE || echo KEY)." >&2; exit 1; }
+  for a in "$@"; do
+    [[ "$a" != -* ]] || { echo "ERROR: ${flag} takes only $([[ "$flag" == --set ]] && echo KEY=VALUE || echo KEY) after the slug; got '${a}'." >&2; exit 1; }
+  done
+}
+
+set_slug_settings() {  # <slug> KEY=VALUE…
+  _slug_settings_args_ok --set "$@"
+  local slug="$1"
+  shift
+  _launch_settings set --slug "$slug" "$@" || exit $?
+  exit 0
+}
+
+unset_slug_settings() {  # <slug> KEY…
+  _slug_settings_args_ok --unset "$@"
+  local slug="$1"
+  shift
+  _launch_settings unset --slug "$slug" "$@" || exit $?
+  exit 0
 }
 
 
@@ -441,6 +553,59 @@ topology_gpu_label() {
   esac
 }
 
+# Smallest card a slug would run on here, in GB, rounded the way launch.sh's
+# picker rounds (compose_hw_vram_gb). Reads the cards the topology filter counts:
+# the NVIDIA/CUDA_VISIBLE_DEVICES indices when one is set, else every card.
+# Prints 0 when that can't be known (no readable card, or a selector of GPU
+# UUIDs), which switches the card-size filter off: --list fails open rather than
+# hide slugs on a guess.
+list_min_card_vram_gb() {
+  local selector="${NVIDIA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}" lines tok idx _name mib _sm gb min=0
+  local -A want=()
+  if [[ -n "$selector" && "$selector" != "all" && "$selector" != "void" ]]; then
+    IFS=',' read -ra _list_vram_tokens <<< "$selector"
+    for tok in "${_list_vram_tokens[@]}"; do
+      tok="${tok//[[:space:]]/}"
+      [[ -n "$tok" ]] || continue
+      if [[ ! "$tok" =~ ^[0-9]+$ ]]; then printf '0'; return 0; fi
+      want["$tok"]=1
+    done
+  fi
+  lines="$(compose_hw_detect_gpus 2>/dev/null)" || { printf '0'; return 0; }
+  while IFS=$'\t' read -r idx _name mib _sm; do
+    [[ "$mib" =~ ^[0-9]+$ ]] || continue
+    if [[ "${#want[@]}" -gt 0 && -z "${want[$idx]:-}" ]]; then continue; fi
+    gb="$(compose_hw_vram_gb "$mib")"
+    if [[ "$min" -eq 0 || "$gb" -lt "$min" ]]; then min="$gb"; fi
+  done <<< "$lines"
+  printf '%s' "$min"
+}
+
+# `Requires-min-vram-gb` of every listed compose, keyed by absolute path, read in
+# ONE grep pass: the first matching header line per file, the key matched the way
+# compose_meta_get normalises it (any case, '-', '_' or ' '). compose_meta_get per
+# file walks each header line by line, ~12 ms on the long CPU-offload headers.
+declare -A LIST_COMPOSE_MIN_VRAM=()
+list_load_compose_min_vram() {
+  local -a files=()
+  local v e d f p line rest
+  for v in "${!VARIANTS[@]}"; do
+    IFS='|' read -r e d f <<< "${VARIANTS[$v]}"
+    p="${ROOT_DIR}/${d}/${f}"
+    [[ -f "$p" ]] && files+=("$p")
+  done
+  [[ "${#files[@]}" -gt 0 ]] || return 0
+  while IFS= read -r line; do
+    p="${line%%:#*}"
+    rest="${line#"$p":}"
+    rest="${rest,,}"
+    if [[ "$rest" =~ ^#[[:space:]]*requires[-_\ ]min[-_\ ]vram[-_\ ]gb[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      LIST_COMPOSE_MIN_VRAM["$p"]="${BASH_REMATCH[1]}"
+    fi
+  done < <(command grep -H -m1 -i -E '^#[[:space:]]*requires[-_ ]min[-_ ]vram[-_ ]gb[[:space:]]*:' "${files[@]}" 2>/dev/null)
+  return 0
+}
+
 list_variants() {
   # Grouped by model · topology so each slug's binding is visible at a glance.
   # VARIANTS stores "<engine>|<dir>|<file>" where
@@ -456,9 +621,26 @@ list_variants() {
   # DEVICES then nvidia-smi). `--list --all` (LIST_ALL=1) shows everything for
   # discoverability. Fail-open: if detection is unavailable we show ALL rather
   # than hide based on a failed probe.
+  # Card-size filter: a compose whose header declares `Requires-min-vram-gb` above
+  # the smallest card here is hidden too, the rule launch.sh's picker already
+  # applies (variant_survives_filter). Same fail-open and --all behaviour.
   # Provenance (#1202). Local rows were INDISTINGUISHABLE in this listing: nothing
   # rendered a marker, which mattered little while they lived under a `local/`
   # namespace and matters a lot now they share the curated <engine>/<name> shape.
+  # The model a listing row groups under. Curated composes live at
+  # models/<model>/…, so the 2nd path segment is the model. LOCAL composes live at
+  # scripts/lib/profiles-local/composes/<model>/… — taking the 2nd segment there
+  # grouped every local slug under a model called "lib". Use the segment after
+  # composes/ instead: the local layer's own layout, and for slugs attached to a
+  # core model (extends.d) that segment is the core id, so they list under it.
+  _list_model_of_dir() {
+    local d="$1"
+    if [[ "$d" == scripts/lib/profiles-local/composes/* ]]; then
+      d="${d#scripts/lib/profiles-local/composes/}"; printf '%s' "${d%%/*}"
+    else
+      local -a _s; IFS=/ read -ra _s <<< "$d"; printf '%s' "${_s[1]:-?}"
+    fi
+  }
   declare -A _is_local=(); local _shadowed=""
   if declare -F registry_local_slugs >/dev/null; then
     local _k _v
@@ -481,6 +663,11 @@ list_variants() {
   else
     max_rank="$(topology_rank "$detected_topo")"
   fi
+  local min_card_gb=0
+  if [[ "$show_all" != "1" ]]; then
+    min_card_gb="$(list_min_card_vram_gb)"
+    if [[ "$min_card_gb" -gt 0 ]]; then list_load_compose_min_vram; fi
+  fi
 
   echo "Available variants — grouped by model · topology (right cols: <quant>/<serving>.yml · max-ctx + health):"
   echo "  Health: bare max-ctx = production · (caveats, <ctx>) = works w/ documented limits · (NA: …, <ctx>) = needs --force"
@@ -489,7 +676,7 @@ list_variants() {
   # Counts: split into VISIBLE vs HIDDEN by the hardware filter, so the header
   # reflects what's actually shown (+ how many were hidden). Health split is
   # over the VISIBLE set; the by-topology hidden tally drives the note.
-  local _prod=0 _cav=0 _na=0 _hidden=0 _dep_hidden=0 _gated_hidden=0 _inc_hidden=0
+  local _prod=0 _cav=0 _na=0 _hidden=0 _dep_hidden=0 _gated_hidden=0 _inc_hidden=0 _vram_hidden=0
   declare -A _seen_models=() _hidden_by_topo=()
   for v in "${!VARIANTS[@]}"; do
     IFS='|' read -r _e _d _f <<< "${VARIANTS[$v]}"
@@ -513,10 +700,14 @@ list_variants() {
       _hidden_by_topo["$_vtopo"]=$(( ${_hidden_by_topo["$_vtopo"]:-0} + 1 ))
       continue
     fi
+    if [[ "$min_card_gb" -gt 0 && "${LIST_COMPOSE_MIN_VRAM["${ROOT_DIR}/${_d}/${_f}"]:-0}" -gt "$min_card_gb" ]]; then
+      _vram_hidden=$((_vram_hidden + 1))
+      continue
+    fi
     if [[ "${LIST_LOCAL:-0}" == "1" && -z "${_is_local[$v]:-}" ]]; then
       continue                       # --local: yours only
     fi
-    _seen_models["${_ds[1]:-?}"]=1
+    _seen_models["$(_list_model_of_dir "$_d")"]=1
     case "${VARIANT_STATUS[$v]:-production}" in
       production) _prod=$((_prod + 1)) ;;
       caveats)    _cav=$((_cav + 1)) ;;
@@ -554,6 +745,10 @@ list_variants() {
   if [[ "$_inc_hidden" -gt 0 ]]; then
     _inc_note="  (+${_inc_hidden} incubating hidden — --all)"
   fi
+  local _vram_note=""
+  if [[ "$_vram_hidden" -gt 0 ]]; then
+    _vram_note="  (+${_vram_hidden} needing cards over ${min_card_gb} GB hidden — --all)"
+  fi
   if [[ -n "$_shadowed" ]]; then
     echo ""
     echo "  ⚠ shadowed local slug(s): ${_shadowed}"
@@ -561,12 +756,12 @@ list_variants() {
     echo "    Your registration is intact but unreachable by slug — rename it:"
     echo "      bash scripts/catalog.sh unregister --slug <slug>   # then re-register under another name"
   fi
-  echo "  Models: ${#_seen_models[@]} · variants: ${_visible} (${_prod} production · ${_cav} caveats · ${_na} NA)${_hidden_note}${_dep_note}${_gated_note}${_inc_note}"
+  echo "  Models: ${#_seen_models[@]} · variants: ${_visible} (${_prod} production · ${_cav} caveats · ${_na} NA)${_hidden_note}${_dep_note}${_gated_note}${_inc_note}${_vram_note}"
 
   {
     for v in "${!VARIANTS[@]}"; do
       IFS='|' read -r eng dir file <<< "${VARIANTS[$v]}"
-      IFS=/ read -ra dseg <<< "$dir"    # dseg[1] = model
+      _lm="$(_list_model_of_dir "$dir")"
       IFS=/ read -ra fseg <<< "$file"   # fseg[0]=topology fseg[1]=quant fseg[2]=serving
       topo="${fseg[0]:-unknown}"
       rank="$(topology_rank "$topo")"
@@ -580,9 +775,12 @@ list_variants() {
       if [[ "$show_all" != "1" && "$rank" -gt "$max_rank" ]]; then
         continue
       fi
+      if [[ "$min_card_gb" -gt 0 && "${LIST_COMPOSE_MIN_VRAM["${ROOT_DIR}/${dir}/${file}"]:-0}" -gt "$min_card_gb" ]]; then
+        continue
+      fi
       marker="$(status_marker "${VARIANT_STATUS[$v]:-production}")"
       printf '%s\t%d\t%s\t%s\t%s/%s\t%s\t%s\t%s\n' \
-        "${dseg[1]:-?}" "$rank" "$topo" "$v" "${fseg[1]:-?}" "${fseg[2]:-${file}}" "$marker" "${VARIANT_CTX[$v]:-}" \
+        "${_lm:-?}" "$rank" "$topo" "$v" "${fseg[1]:-?}" "${fseg[2]:-${file}}" "$marker" "${VARIANT_CTX[$v]:-}" \
         "${_is_local[$v]:+local}"
     done
   } | LC_ALL=C sort -t$'\t' -k1,1 -k2,2n -k4,4 | awk -F'\t' '
@@ -612,6 +810,10 @@ list_variants() {
     echo
     echo "(showing ${detected_topo}-GPU configs for this ${_gpu_label}-GPU machine — use --list --all for ${_topo_list})"
   fi
+  if [[ "$_vram_hidden" -gt 0 ]]; then
+    echo
+    echo "(hiding ${_vram_hidden} config(s) that need cards bigger than this machine's ${min_card_gb} GB — use --list --all to see them)"
+  fi
   echo
   show_defaults_view
   echo
@@ -622,14 +824,15 @@ list_variants() {
 
 # Discoverability (design §7): per model, what `<model>/default` resolves to on
 # the DETECTED topology, marked user-pin vs curated, with a hint to pin. Shared
-# between `--list` (appended) and `--defaults` (standalone). Reads the .env pin
-# straight from the loaded environment (callers load .env above).
+# between `--list` (appended) and `--defaults` (standalone). Reads the pin
+# straight from the environment club_config_load filled above; a pin that isn't
+# from club3090.env (the legacy repo .env, or your environment) is labelled so.
 show_defaults_view() {
   local topology
   topology="$(switch_topology_from_gpus)"
   echo "Defaults — what \`<model>/default\` resolves to on this rig (${topology}):"
-  echo "  (pin = your .env pin · curated = ENGINE_PREFERENCE walk · — = none for this topology)"
-  local models model pin_key pin_value resolved source note
+  echo "  (pin = your --set-default pin, saved in $(club_config_dir)/club3090.env · curated = ENGINE_PREFERENCE walk · — = none for this topology)"
+  local models model pin_key pin_value pin_from resolved source note
   models="$(python3 -c "import sys; sys.path.insert(0,'$ROOT_DIR'); from scripts.lib.profiles.compose_registry import model_set; print('\n'.join(sorted(model_set())))")"
   while IFS= read -r model; do
     [[ -n "$model" ]] || continue
@@ -639,6 +842,8 @@ show_defaults_view() {
     if resolved="$(model_default_target "$ROOT_DIR" "$model" "$topology" 2>/dev/null)"; then
       if [[ -n "$pin_value" && "$resolved" == "$pin_value" ]]; then
         source="pin"
+        pin_from="$(switch_setting_source "$pin_key")"
+        if [[ "$pin_from" != club3090.env ]]; then note="  (from ${pin_from})"; fi
       elif [[ -n "$pin_value" ]]; then
         source="curated"
         note="  (your pin ${pin_value} was ignored — invalid/mismatched; see warnings)"
@@ -668,7 +873,7 @@ defaults_view_standalone() {
 # data as a structured object; the default is a readable block.
 #
 # This is a READ-ONLY, terminal action — it never brings a container up/down,
-# never touches .env, and is strictly additive to the existing flag set.
+# never writes a setting, and is strictly additive to the existing flag set.
 
 # Map the local GPU (nvidia-smi name) to a hardware-profile id under
 # scripts/lib/profiles/hardware/<id>.yml, which is what kv-calc's `--fit --card`
@@ -683,6 +888,16 @@ explain_detect_card() {
   local name=""
   if command -v nvidia-smi >/dev/null 2>&1; then
     name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"
+  fi
+  # CMP 170HX: only the ~64 GB boards have a profile (launch_compat.py does the same);
+  # a stock 8 GB board takes the default below like any other unmapped card.
+  if [[ "$name" == *"CMP 170HX"* ]]; then
+    local mem_mib=""
+    mem_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9' || true)"
+    if [[ -n "$mem_mib" ]] && (( mem_mib >= 61440 )); then
+      printf 'cmp-170hx-64gb'
+      return 0
+    fi
   fi
   case "$name" in
     *"RTX 3090 Ti"*) printf 'rtx-3090-ti' ;;
@@ -701,7 +916,7 @@ explain_detect_card() {
 # never reimplements the row). Exits non-zero with a message on an unknown slug.
 explain_registry_json() {
   local root="$1" slug="$2"
-  python3 - "$root" "$slug" <<'PY_EXPLAIN_REG'
+  python3 - "$root" "$slug" "${MODEL_DIR:-}" <<'PY_EXPLAIN_REG'
 import json
 import sys
 from pathlib import Path
@@ -747,6 +962,40 @@ out = {
     "compose_path": cp,
     "serving_file": serving,
 }
+
+# Where the weights must be: the folder under MODEL_DIR that setup.sh downloads to
+# and the compose mounts. Read from the model profile by the slug's own variant, not
+# looked up by path. Additive keys; a profile that can't be read leaves them null
+# rather than failing --explain.
+def _weights_dir(model, variant):
+    import os.path
+    meta = ((_models.get(model) or {}).get("weights") or {}).get(variant) or {}
+    subdir = str(meta.get("local_subdir") or meta.get("path") or "").strip("/")
+    rel = str(meta.get("path") or subdir).strip("/")
+    files = meta.get("files") or []
+    if isinstance(files, str):
+        files = [files]
+    if subdir and files:
+        # A drafter shipped inside another artifact lives in a subdir of it.
+        full = [f"{subdir}/{f}" for f in files]
+        common = os.path.dirname(full[0]) if len(full) == 1 else os.path.commonpath(full)
+        if common.startswith(f"{rel}/"):
+            rel = common
+    return rel or None
+
+model_dir = sys.argv[3] if len(sys.argv) > 3 else ""
+try:
+    from scripts.lib.profiles import weights as _weights_mod  # noqa: E402
+    _models = _weights_mod._load_models()
+except (Exception, SystemExit):
+    _models = {}
+companions = {}
+for c in entry.get("weights_companions") or []:
+    cm, _, cv = c.partition(":") if ":" in c else (out["model"], ":", c)
+    companions[c] = _weights_dir(cm, cv)
+out["weights_path"] = _weights_dir(out["model"], out["weights_variant"])
+out["weights_companion_paths"] = companions
+out["model_dir"] = model_dir or None
 print(json.dumps(out))
 PY_EXPLAIN_REG
 }
@@ -817,7 +1066,12 @@ explain_assemble_json() {
   local serving
   serving="$(printf '%s' "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("serving_file",""))')"
   bench="$(explain_benchmarks_json "$root" "$serving")"
-  python3 - "$reg" "$fit" "$bench" "$card" <<'PY_EXPLAIN_ASSEMBLE'
+  # #1465: each launch knob the slug reads, its effective value and source. Never
+  # fails --explain: an unreadable settings file is reported inside the object.
+  local settings
+  settings="$(_launch_settings explain --slug "$slug" 2>/dev/null)" \
+    || settings='{"available": false, "reason": "launch_settings.py failed"}'
+  python3 - "$reg" "$fit" "$bench" "$card" "$settings" <<'PY_EXPLAIN_ASSEMBLE'
 import json
 import sys
 
@@ -825,6 +1079,7 @@ reg = json.loads(sys.argv[1])
 fit = json.loads(sys.argv[2])
 bench = json.loads(sys.argv[3])
 card = sys.argv[4]
+settings = json.loads(sys.argv[5])
 
 out = {
     "slug": reg["slug"],
@@ -832,6 +1087,7 @@ out = {
     "card": card,
     "fit": fit,
     "benchmarks": bench,
+    "launch_settings": settings,
 }
 print(json.dumps(out, indent=2))
 PY_EXPLAIN_ASSEMBLE
@@ -863,6 +1119,12 @@ print()
 print("  Config (registry):")
 show("engine", reg.get("engine"))
 show("weights", reg.get("weights_variant"))
+_mdir = reg.get("model_dir") or "$MODEL_DIR"
+if reg.get("weights_path"):
+    show("weights dir", f"{_mdir}/{reg['weights_path']}")
+for _c, _p in (reg.get("weights_companion_paths") or {}).items():
+    if _p:
+        show("  + " + _c.split(":")[-1], f"{_mdir}/{_p}")
 show("workload", reg.get("workload"))
 show("drafter", reg.get("drafter"))
 show("KV", reg.get("kv_format"))
@@ -905,6 +1167,35 @@ if not bench:
 else:
     for b in bench:
         print(f"    {b['row']}")
+
+# #1465 — launch settings: what the NEXT launch of this slug would use, and why.
+ls = obj.get("launch_settings") or {}
+print()
+if not ls.get("available"):
+    print("  Launch settings:")
+    print(f"    (unavailable — {ls.get('reason') or 'no data'})")
+else:
+    print("  Launch settings (next launch; " + " > ".join(ls.get("order") or []) + "):")
+    knobs = ls.get("knobs") or []
+    if not knobs:
+        print("    (this slug's compose reads no catalogued launch settings)")
+    for k in knobs:
+        src = k["source"] + (f" — {k['detail']}" if k.get("detail") else "")
+        over = "; ".join(f"{o['source']}={o['value']}" for o in k.get("overrides") or [])
+        print(f"    {k['knob']:<20} {k['value']:<14} {src}" + (f"   (overrides {over})" if over else ""))
+    unread = ls.get("unread") or []
+    if unread:
+        print("    Saved but not read by this slug (no effect here):")
+        for u in unread:
+            print(f"      {u['knob']}={u['value']}   ({u['source']})")
+    for w in ls.get("warnings") or []:
+        print(f"    ⚠ {w}")
+    errs = ls.get("errors") or []
+    if errs:
+        print("    ✗ the next launch would be REFUSED (before the running slug is taken down):")
+        for e in errs:
+            print(f"      - {e}")
+    print(f"    Change: bash scripts/switch.sh --set {obj['slug']} KEY=VALUE   ·   --unset {obj['slug']} KEY")
 PY_EXPLAIN_HUMAN
 }
 
@@ -926,6 +1217,42 @@ explain_variant() {
   exit 0
 }
 
+# The log of a stopped managed container, or of a running one that has restarted, saved
+# before teardown removes it: it is what a user reads after a crash. <data dir>/logs/
+# stopped-containers/<name>-<finished at>.log (for a restarted one, when its last run ended);
+# the newest 10 are kept. Prints the path. Fails when it can't be written: the caller then
+# keeps a stopped container, and only warns for a running one (the switch goes on).
+_save_stopped_container_log() {
+  local c="$1" dir finished file
+  dir="$(club_config_data_dir)/logs/stopped-containers"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  finished="$(docker inspect --format '{{.State.FinishedAt}}' "$c" 2>/dev/null || true)"
+  finished="${finished%%.*}"; finished="${finished//[^0-9T]/}"   # 2026-10-16T12:03:04.1Z -> 20261016T120304
+  [[ "$finished" == 0001* || -z "$finished" ]] && finished="never-started"
+  file="${dir}/${c}-${finished}.log"
+  docker logs "$c" > "$file" 2>&1 || { rm -f "$file"; return 1; }
+  # shellcheck disable=SC2012  # our own files, named <container>-<stamp>.log: no spaces
+  ls -1t "$dir"/*.log 2>/dev/null | tail -n +11 | xargs -r rm -f --
+  printf '%s\n' "$file"
+}
+
+# Compose down by the container's project label alone, for when its compose files are
+# gone (a removed worktree, a renamed compose). `docker stop` used to be the only
+# fallback, and it left the container and its network behind; enough of those exhaust
+# Docker's address pools (paulp83, Discussion #1700). It runs from an empty directory
+# with COMPOSE_FILE unset, so no compose file from the current directory or the
+# environment is read in. `docker stop` stays the last resort: no project label, or a
+# compose that can't do a down without a file (docker-compose v1).
+_teardown_by_project() {
+  local c="$1" project empty rc=1
+  project="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null || true)"
+  if [[ -n "$project" && "$project" != "<no value>" ]] && empty="$(mktemp -d 2>/dev/null)"; then
+    (cd "$empty" && env -u COMPOSE_FILE ${COMPOSE_BIN} -p "$project" down --remove-orphans) && rc=0
+    rmdir "$empty" 2>/dev/null || true
+  fi
+  [[ $rc -eq 0 ]] || docker stop "$c" >/dev/null
+}
+
 down_running() {
   # Closed-world teardown: bring down ONLY containers switch.sh manages — those
   # whose name is in the registry-derived VARIANT_CONTAINER set — each via its
@@ -934,8 +1261,14 @@ down_running() {
   # name, unrelated user containers) are left untouched; gpu_preflight() is the
   # safety net for any non-managed process still pinning the GPU. This catches
   # beellama-/ik-llama-/sglang- containers the old prefix regex missed (#281).
-  local running c
-  running=$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+  #
+  # A managed container that is NOT running (crashed, exited, or created and never
+  # started) is brought down too. Skipped, it kept its compose network forever, and
+  # after a `docker network prune` (the fix for exhausted address pools) the next
+  # `compose up` of that slug tried to restart it and failed with "network ... not
+  # found". Its log is saved first (_save_stopped_container_log); one whose log can't
+  # be saved is left as it is.
+  local c state saved
   # Set of container names we manage (deduped, non-empty values of the map).
   local -A managed=()
   local slug
@@ -943,20 +1276,64 @@ down_running() {
     [[ -n "${VARIANT_CONTAINER[$slug]}" ]] && managed["${VARIANT_CONTAINER[$slug]}"]=1
   done
   local brought_down=0
-  for c in $running; do
-    [[ -n "${managed[$c]:-}" ]] || continue   # not ours — leave it alone
+  # {{.Status}}, not {{.State}}: every Docker version has it ("Up 2 hours", "Exited (1)
+  # 3 minutes ago", "Created", "Dead"). Anything not plainly stopped is brought down as
+  # a running one, as before.
+  # The list comes in on fd 3, so nothing in the loop can read it off stdin.
+  while IFS=$'\t' read -r c state <&3; do
+    [[ -n "$c" && -n "${managed[$c]:-}" ]] || continue   # not ours — leave it alone
+    case "$state" in
+      Exited*|Created*|Dead*)
+        if ! saved="$(_save_stopped_container_log "$c")"; then
+          echo "[switch] leaving stopped container ${c} as it is: its log could not be saved to $(club_config_data_dir)/logs." >&2
+          echo "[switch]   read it with 'docker logs ${c}', then remove it and its network with:" >&2
+          echo "[switch]   docker compose -p $(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null) down" >&2
+          continue
+        fi
+        echo "[switch] removing stopped container: ${c} (${state}); its log: ${saved}" ;;
+      *)
+        # A running container that has restarted crashed at least once, and its log, kept across
+        # the restarts, is the only record of why. #1846: an engine that died mid-8-pack and came
+        # back lost its log when the user switched slugs. So it is saved first, like a stopped one's.
+        local restarts
+        restarts="$(docker inspect --format '{{.RestartCount}}' "$c" 2>/dev/null || true)"
+        if [[ "$restarts" =~ ^[1-9][0-9]*$ ]]; then
+          if saved="$(_save_stopped_container_log "$c")"; then
+            echo "[switch] bringing down: ${c} (it restarted ${restarts} time(s); its log: ${saved})"
+          else
+            echo "[switch] bringing down: ${c} (it restarted ${restarts} time(s); its log could not be saved to $(club_config_data_dir)/logs)" >&2
+          fi
+        else
+          echo "[switch] bringing down: ${c}"
+        fi ;;
+    esac
     brought_down=1
-    echo "[switch] bringing down: ${c}"
-    # derive the compose dir/file from the container's labels — stop fallback
+    # derive the compose dir/file from the container's labels — project-label fallback
     local lbl_dir lbl_file
     lbl_dir=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c" 2>/dev/null || true)
     lbl_file=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.config_files"}}' "$c" 2>/dev/null || true)
-    if [[ -n "$lbl_dir" && -n "$lbl_file" ]]; then
-      (cd "$lbl_dir" && ${COMPOSE_BIN} -f "$lbl_file" down --remove-orphans) || docker stop "$c" >/dev/null
+    # config_files is COMMA-JOINED when the container came up with more than one -f, which
+    # is every launch since #1498 (the club3090.slug label override). Passed whole as one
+    # -f it is a path that doesn't exist, so every teardown fell back to `docker stop` and
+    # left stopped containers, networks and orphans behind (#1515). One -f per file, and a
+    # file that is gone by now is dropped: the label override only adds labels, and a data
+    # dir that moved must not cost the down.
+    local -a cfg_args=() cfg_files=()
+    local cfg
+    IFS=',' read -ra cfg_files <<< "$lbl_file"
+    for cfg in "${cfg_files[@]}"; do
+      [[ -n "$cfg" ]] || continue
+      if [[ "$cfg" == /* ]]; then [[ -e "$cfg" ]] || continue
+      else [[ -e "${lbl_dir}/${cfg}" ]] || continue
+      fi
+      cfg_args+=(-f "$cfg")
+    done
+    if [[ -n "$lbl_dir" && ${#cfg_args[@]} -gt 0 ]]; then
+      (cd "$lbl_dir" && ${COMPOSE_BIN} "${cfg_args[@]}" down --remove-orphans) || _teardown_by_project "$c"
     else
-      docker stop "$c" >/dev/null
+      _teardown_by_project "$c"
     fi
-  done
+  done 3< <(docker ps -a --format '{{.Names}}\t{{.Status}}' 2>/dev/null || true)
   [[ "$brought_down" -eq 1 ]] || echo "[switch] no club-3090 container running"
   # Teardown must prune too, or `--down` leaves the OWUI picker advertising a
   # model that is no longer serving — the same stale-entry class that let seven
@@ -967,8 +1344,25 @@ down_running() {
   fi
   # Same for the gateway: after a teardown its local routes point at ports that
   # are no longer listening, which is the dead-route state this sync exists to
-  # prevent. Cloud routes are untouched.
-  bash "$(dirname "$0")/lib/litellm-sync.sh" --quiet || true
+  # prevent. Cloud routes are untouched. On a SWITCH (SWITCH_GATEWAY_OPTIMISTIC,
+  # set in main) the render advertises the model being LOADED: LITELLM_BOOTING_PORT
+  # tells the renderer to include the target's route before its port answers, so
+  # the gateway points at the new model (a retryable 500 while it boots) instead
+  # of going routeless (a terminal 400 on `live`). The accurate render at ready
+  # corrects the name and key. `--down` (no new model coming) prunes as before.
+  if [[ "${SWITCH_GATEWAY_OPTIMISTIC:-0}" == "1" ]]; then
+    _boot_port="${READY_URL:-}"; _boot_port="${_boot_port#*://}"; _boot_port="${_boot_port#*:}"; _boot_port="${_boot_port%%/*}"
+    if [[ "$_boot_port" =~ ^[0-9]+$ ]]; then
+      LITELLM_BOOTING_PORT="$_boot_port" bash "$(dirname "$0")/lib/litellm-sync.sh" --quiet \
+        && echo "[switch] gateway now advertises the model loading on :${_boot_port} (retryable until it answers)" \
+        || echo "[switch] WARN: gateway render failed; the booting model is not advertised"
+    else
+      echo "[switch] WARN: could not derive the booting port from READY_URL='${READY_URL:-}'; rendering without the hint"
+      bash "$(dirname "$0")/lib/litellm-sync.sh" --quiet || true
+    fi
+  else
+    bash "$(dirname "$0")/lib/litellm-sync.sh" --quiet || true
+  fi
 }
 
 gpu_preflight() {
@@ -987,20 +1381,37 @@ gpu_preflight() {
   fi
   # Free MiB per GPU. Tolerate small overhead (driver, X server) — abort
   # if any selected GPU has <80% of its total memory free.
+  # A selection names cards by index or by UUID: CLUB3090_GPU and launch.sh --gpus
+  # export UUIDs (#610). This loop used to match indices only, so a UUID selection
+  # matched no card and the check passed with the pinned card full. A token that
+  # names no card here (a MIG id, a partial UUID) means every card is checked.
   local mem_query
-  mem_query=$(nvidia-smi --query-gpu=index,memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null) || return
+  mem_query=$(nvidia-smi --query-gpu=index,uuid,memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null) || return
   local selector="${NVIDIA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}"
   local selector_specific=0
   if [[ -n "$selector" && "$selector" != "all" && "$selector" != "void" ]]; then
     selector_specific=1
+    local tok known
+    known=",$(awk -F', *' '{printf "%s,%s,", $1, $2}' <<< "$mem_query")"
+    IFS=',' read -ra _gp_tokens <<< "$selector"
+    for tok in "${_gp_tokens[@]}"; do
+      tok="${tok//[[:space:]]/}"
+      if [[ -n "$tok" && "$known" != *",${tok},"* ]]; then
+        echo "[switch] GPU selection '${tok}' names no card here; checking every card." >&2
+        selector_specific=0
+        break
+      fi
+    done
+    selector=",${selector//[[:space:]]/},"
   fi
   local bad=0
-  while IFS=',' read -r idx free total; do
+  while IFS=',' read -r idx uuid free total; do
     free=$(echo "$free" | tr -d ' ')
     total=$(echo "$total" | tr -d ' ')
     idx=$(echo "$idx" | tr -d ' ')
+    uuid=$(echo "$uuid" | tr -d ' ')
     [[ -z "$free" || -z "$total" ]] && continue
-    if [[ "$selector_specific" -eq 1 && ",${selector}," != *",${idx},"* ]]; then
+    if [[ "$selector_specific" -eq 1 && "$selector" != *",${idx},"* && "$selector" != *",${uuid},"* ]]; then
       continue
     fi
     # Require ≥80% free. Compose default gpu-memory-utilization is 0.92.
@@ -1043,9 +1454,11 @@ gpu_preflight() {
 # switch.sh, which exports again into the inherited env) -- and that is safe:
 # resolve-variant-pin OMITS any key whose env var is already set (the user-env
 # rule at launch_compat.py:217/311/355/401/506), so pass 2 receives an empty or
-# image-only result and re-exports nothing. Pass 1's values stand, and the
-# per-key "keeping your value" branches below stay silent instead of reporting
-# the launcher's own first-pass export as a user override. Guarded by the
+# image-only result and re-exports nothing. The image key is the exception: the
+# resolver always emits it, and pass 2 finds pass 1's export equal to the pin and
+# re-exports it silently (#1632). Pass 1's values stand, and the per-key
+# "keeping your value" branches below stay silent instead of reporting the
+# launcher's own first-pass export as a user override. Guarded by the
 # double-invocation section of test-launch-compat.sh -- if the resolver ever
 # stops suppressing, that test reds before a user sees a doubled message.
 export_variant_engine_pin() {
@@ -1070,19 +1483,31 @@ export_variant_engine_pin() {
   while IFS='=' read -r key value; do
     [[ -n "$key" ]] || continue
     case "$key" in
-      VLLM_NIGHTLY_SHA) export VLLM_NIGHTLY_SHA="$value" ;;
-      VLLM_IMAGE) export VLLM_IMAGE="$value" ;;
-      BEELLAMA_IMAGE) export BEELLAMA_IMAGE="$value" ;;
-      # #1365: the remaining engines' image pins. resolve_engine_pin used to RAISE
-      # for these, so the launchers gated the whole call behind a vllm/beellama
-      # prefix test and 73 of 138 slugs got no hardware injection at all. Now that
-      # it returns the engine profile's own image_env, each var needs an arm here
-      # or the `*)` below turns it into exit 2. Caught by the #1363 matrix guard.
-      EXLLAMAV3_IMAGE) export EXLLAMAV3_IMAGE="$value" ;;
-      SGLANG_IMAGE) export SGLANG_IMAGE="$value" ;;
-      LLAMACPP_CLUB3090_IMAGE) export LLAMACPP_CLUB3090_IMAGE="$value" ;;
-      LLAMACPP_PRISM_IMAGE) export LLAMACPP_PRISM_IMAGE="$value" ;;
-      LLAMACPP_PRISM_MTP_IMAGE) export LLAMACPP_PRISM_MTP_IMAGE="$value" ;;
+      # The engine's image pin, one arm for every engine's image var. #1365: the
+      # non-vLLM ones used to RAISE in resolve_engine_pin, so the launchers gated the
+      # whole call behind a vllm/beellama prefix test and 73 of 138 slugs got no
+      # hardware injection at all; each var needs a name here or the `*)` below
+      # turns it into exit 2. Caught by the #1363 matrix guard.
+      # #1632: a value YOU exported in the shell wins for this launch (AGENTS.md
+      # precedence: the shell first; docs/UPSTREAM.md documents VLLM_IMAGE as the
+      # full-image override). This arm used to re-export the pin over it silently.
+      # A SAVED value (club3090.env, secrets.env, repo .env) does not win: one var
+      # serves several engines (nine vLLM engine profiles declare VLLM_IMAGE), so
+      # a saved image would repoint all of them and outlive every pin bump. The loader
+      # records the keys it exported in CLUB3090_CONFIG_SOURCE; any other value
+      # is the shell's. Empty counts as unset, so the pin applies.
+      # Lines go to STDOUT: check_variant dry-runs this function with stdout
+      # discarded, so a stderr line would print twice.
+      VLLM_NIGHTLY_SHA|VLLM_IMAGE|BEELLAMA_IMAGE|EXLLAMAV3_IMAGE|SGLANG_IMAGE|LLAMACPP_IMAGE|LLAMACPP_CLUB3090_IMAGE|LLAMACPP_PRISM_IMAGE|BUCKO_IMAGE|STRATA_IMAGE|STRATA_MAYA_IMAGE|QENGINE_IMAGE)
+        if [[ -z "${!key:-}" || "${!key}" == "$value" ]]; then
+          export "${key}=${value}"
+        elif [[ "$(declare -p CLUB3090_CONFIG_SOURCE 2>/dev/null)" == "declare -A"* \
+              && -n "${CLUB3090_CONFIG_SOURCE[$key]+x}" ]]; then
+          echo "[switch] ${key}: ignoring the saved value from ${CLUB3090_CONFIG_SOURCE[$key]}, which would repoint every engine that reads ${key}; using the engine profile's pin ${value}. For a one-off image, export ${key} in the shell."
+          export "${key}=${value}"
+        else
+          echo "[switch] ${key}: keeping your value ${!key} (the engine profile pins ${value}; this slug's patches are validated against the pin only)"
+        fi ;;
       # #246 arch-aware env (pilot slugs; hardware-profile balanced default)
       # KV_CACHE_DTYPE) — arm REMOVED 2026-09-21 (#1371) along with the #246
       # Phase 1 injector that emitted it. Nothing resolves it any more, so an arm
@@ -1122,7 +1547,7 @@ export_variant_engine_pin() {
           echo "[switch] GPU_MEMORY_UTILIZATION: keeping your value ${GPU_MEMORY_UTILIZATION} (hardware profile suggested ${value})" >&2
         else
           export GPU_MEMORY_UTILIZATION="$value"
-          echo "[switch] memory-fraction floor: GPU_MEMORY_UTILIZATION=${value} (unified-memory card can't safely give the default — #246 Phase 2)"
+          echo "[switch] memory-fraction floor: GPU_MEMORY_UTILIZATION=${value} (a unified-memory card in the GPU set shares its memory with the OS — #246 Phase 2; set GPU_MEMORY_UTILIZATION to override)"
         fi ;;
       MEM_FRACTION)
         # SGLang's spelling of the memory-fraction floor (#1365). Same one-way
@@ -1201,7 +1626,7 @@ _note_brief() {
 status_gate() {
   # Lifecycle gate (PR-A health flag). production → launch silently;
   # caveats → launch with a one-line notice; the (NA) set
-  # (experimental/preview/upstream-gated/deprecated) → warn + require --force.
+  # (experimental/incubating/preview/upstream-gated/deprecated) → warn + require --force.
   local v="$1" status note
   status="${VARIANT_STATUS[$v]:-production}"
   note="${VARIANT_STATUS_NOTE[$v]:-}"
@@ -1224,8 +1649,15 @@ status_gate() {
   esac
 }
 
-up_variant() {
-  local v="$1"
+# Every check that can refuse a launch WITHOUT needing the running slug's GPUs or
+# RAM back. main runs it BEFORE down_running, so a refused launch leaves the rig
+# serving what it was. It used to tear the running slug down first and refuse
+# afterwards — an experimental slug without --force, a mistyped slug, model files
+# missing on this host (a worktree without MODEL_DIR) — leaving nothing serving.
+# Checks that measure free VRAM or host RAM stay in up_variant, after the teardown
+# has freed them.
+check_variant() {
+  local v="$1" eng dir file full_dir
   if [[ -z "${VARIANTS[$v]:-}" ]]; then
     echo "ERROR: unknown variant '${v}'." >&2
     echo "Run: bash scripts/switch.sh --list" >&2
@@ -1233,31 +1665,69 @@ up_variant() {
   fi
   status_gate "$v"
   IFS='|' read -r eng dir file <<< "${VARIANTS[$v]}"
-  local full_dir="${ROOT_DIR}/${dir}"
+  full_dir="${ROOT_DIR}/${dir}"
   if [[ ! -f "${full_dir}/${file}" ]]; then
     echo "ERROR: compose file missing at ${full_dir}/${file}" >&2
     exit 1
   fi
-
-  # Pre-up sanity:
+  # #1465 launch settings: a value outside the slug's catalogued domain, an unmet
+  # dependency (KV_OFFLOAD_DISK=1 without KV_OFFLOAD_GB), a RAM tier this host can't
+  # hold, or an unreadable slugs.json. Warns about saved values this slug doesn't read.
+  local -a _ls_force=()
+  [[ "${FORCE:-0}" == "1" ]] && _ls_force=(--force)
+  _launch_settings check --slug "$v" "${_ls_force[@]}" || exit 1
+  # QE_METRICS_PORT (QEngine's own setting) publishes its metrics port on 127.0.0.1 in
+  # up_variant; a value that isn't a port is refused here, before the teardown.
+  if [[ "$(engine_kind_from_slug "$v")" == "qengine" ]]; then
+    python3 "${ROOT_DIR}/scripts/lib/qengine_metrics.py" check --port "${QE_METRICS_PORT:-}" || exit 1
+  fi
   #  - repo_drift: warn if local HEAD is behind origin/master
   #  - compose_deps: HARD error if compose mounts a model dir that doesn't exist on host
   #    (catches the "you didn't WITH_DFLASH_DRAFT=1 then tried dual-dflash-noviz" case;
   #     see club-3090#37 — this is the canonical fix raphael / snoby asked for)
-  #  - kv_format_hint: soft warn if VRAM class needs --kv-cache-dtype override (#47)
+  #  - compose_hardware: GPU count / SM / total VRAM — the cards, not what is free on them
+  #  - offload_split_mode: reads only SPLIT_MODE, so it needs none of the resolvers below
   if [[ -f "${ROOT_DIR}/scripts/preflight.sh" ]]; then
     # shellcheck source=preflight.sh
     source "${ROOT_DIR}/scripts/preflight.sh"
     preflight_repo_drift "${ROOT_DIR}" || true
     preflight_compose_deps "${full_dir}/${file}" || exit 1
-    if [[ "$eng" == "vllm" ]]; then
+    # The engine KIND, not the slug prefix ($eng): a vLLM derivative with its own prefix
+    # (vllm-hyperqwen/, bucko-vllm/) gets the vLLM preflights too.
+    if [[ "$(engine_kind_from_slug "$v")" == "vllm" ]]; then
       preflight_compose_hardware "${full_dir}/${file}" "$v" "${FORCE:-0}" || exit 1
+    fi
+    preflight_offload_split_mode "${full_dir}/${file}" || exit 1
+  fi
+  # The engine-pin resolver can refuse a slug for this hardware (exit 2). Dry-run it
+  # in a subshell so a refusal lands here; its exports still happen in up_variant,
+  # where the preflights between have always run without them.
+  ( export_variant_engine_pin "$v" ) >/dev/null || exit $?
+}
+
+up_variant() {
+  local v="$1"
+  # check_variant has already vetted the slug, its status, compose file, model
+  # files and hardware — before the teardown. What is left needs freed resources.
+  IFS='|' read -r eng dir file <<< "${VARIANTS[$v]}"
+  local full_dir="${ROOT_DIR}/${dir}"
+
+  # Pre-up sanity that needs the old slug gone:
+  #  - kv_format_hint: soft warn if VRAM class needs --kv-cache-dtype override (#47)
+  if [[ -f "${ROOT_DIR}/scripts/preflight.sh" ]]; then
+    # shellcheck source=preflight.sh
+    source "${ROOT_DIR}/scripts/preflight.sh"
+    if [[ "$(engine_kind_from_slug "$v")" == "vllm" ]]; then   # the kind, not the slug prefix
       # Free-VRAM gate: fail fast (not a 600s restart-loop) when the GPUs don't have
       # room for this config's gpu_memory_utilization — e.g. a desktop/other scene
       # still holding VRAM after a switch (club-3090 #535). Runs AFTER down_running(),
       # so its settle-retry also covers the just-torn-down container's VRAM lag.
       preflight_compose_gpu_fit "${full_dir}/${file}" "${FORCE:-0}" || exit 1
     fi
+    # NVIDIA driver page-pool hint — WARN-only, runs even under --force, and BEFORE the
+    # host-RAM gates below: a just-stopped slug's CUDA VMM host memory stays in the
+    # driver's pool, outside MemAvailable, so those gates would read it as used.
+    preflight_nvidia_page_pool || true
     # LMCache host-RAM guard — runs even under --force (incubating LMCache slugs
     # launch WITH --force, yet over-sizing --l1-size-gb can OOM the host; #133).
     # No-op for composes without an LMCache-l1-gb metadata header.
@@ -1272,9 +1742,12 @@ up_variant() {
     # LOWERS host RAM (the CPU worker holds the tail), so the two never fight.
     # No-op on every compose without the CPU-MoE-* headers.
     resolve_cpu_moe_split     "${full_dir}/${file}"
+    # vLLM UVA expert offload (CPU_OFFLOAD_GB), from the compose's MEASURED points
+    # only (bucko on 32 GB cards, #1700). Same place and contract as the two above;
+    # a lower value only ever LOWERS host RAM. No-op without CPU-Offload-GB-Measured.
+    resolve_cpu_offload_gb    "${full_dir}/${file}"
     # CPU-offload guards: marker-scoped, no-ops on non-offload composes (#deepseek-flash)
     preflight_cpu_offload_ram "${full_dir}/${file}" || exit 1
-    preflight_offload_split_mode "${full_dir}/${file}" || exit 1
     preflight_kv_format_hint "${full_dir}/${file}" || true
     # WARN-only first-token-latency hint; never blocks a boot.
     preflight_offload_thp "${full_dir}/${file}" || true
@@ -1290,10 +1763,36 @@ up_variant() {
   bash "$(dirname "$0")/lib/shm-cleanup.sh" || true
 
   echo "[switch] bringing up: ${v}  (${dir}/${file})"
+  # A local engine profile that breaks the engine schema loads with a warning until the
+  # next minor release makes it an error. The pin resolver runs the loader at log level
+  # ERROR inside a 2>&1 KEY=VALUE capture, so it can't say so: print them here, once, on
+  # stderr. Only when the local layer has engine profiles; never stops the launch.
+  if compgen -G "${ROOT_DIR}/scripts/lib/profiles-local/engines.d/*.yml" >/dev/null; then
+    python3 "$LAUNCH_PROFILE" local-engine-warnings || true
+  fi
   export_variant_engine_pin "$v"
   preflight_ik_llama_image "$v"   # #633 — cu12 fallback on <13.2 drivers (unless pinned)
-  apply_thinking_pin_env "$v"     # #1014 follow-up — persisted CLUB3090_THINKING_<MODEL> → ENABLE_THINKING
-  (cd "${full_dir}" && ${COMPOSE_BIN} -f "${file}" up -d --remove-orphans)
+  apply_launch_settings "$v"      # #1465 — per-slug / thinking-pin / global launch settings → the compose env
+  guard_sampler_env               # #2059 — drop a non-numeric TEMP/TEMPERATURE (e.g. a harness's scratch path) before compose interpolates it
+  # #1466 4a/4b — compile caches in ~/.cache/club-3090/<engine image>/, the KV disk tier in
+  # ~/.local/share/club-3090/kv-offload: created as you, keyed by the image this compose
+  # is about to run (so AFTER the engine pin and launch settings above). No-op for a
+  # compose that mounts neither; on any problem the compose keeps its in-repo default.
+  club_engine_cache_export "${full_dir}" "${file}" --root "${ROOT_DIR}" --compose-bin "${COMPOSE_BIN}"
+  # Label the container with the slug it runs (club3090.slug): two slugs can share one
+  # compose file, and measurement records / c3 need to know which one this is.
+  local label_override=""
+  label_override="$(club_slug_label_override "$v" "${full_dir}/${file}" "${ROOT_DIR}")"
+  # QEngine's metrics and dashboard port, on 127.0.0.1 only, when QE_METRICS_PORT asks for
+  # it: compose can't publish a port conditionally, so an override carries the mapping.
+  local metrics_override=""
+  if [[ "$(engine_kind_from_slug "$v")" == "qengine" ]]; then
+    metrics_override="$(python3 "${ROOT_DIR}/scripts/lib/qengine_metrics.py" override \
+      --slug "$v" --compose "${full_dir}/${file}" --port "${QE_METRICS_PORT:-}")" || exit 1
+    [[ -n "$metrics_override" ]] \
+      && echo "[switch] QEngine metrics and dashboard: http://127.0.0.1:${QE_METRICS_PORT}/ (QE_METRICS_PORT; loopback only)"
+  fi
+  (cd "${full_dir}" && ${COMPOSE_BIN} -f "${file}" ${label_override:+-f "$label_override"} ${metrics_override:+-f "$metrics_override"} up -d --remove-orphans)
 }
 
 resolve_ready_url() {
@@ -1399,18 +1898,67 @@ ready_probe() {
   esac
 }
 
+# #1462: an engine can take disable_custom_all_reduce=False, fail to build its custom
+# all-reduce, log a single warning and serve on NCCL. Nothing else in a launch says
+# so, and a custom-AR benchmark from that boot measures NCCL. Detection is the shared
+# classifier's (scripts/lib/p2p-state.sh), so report.sh, bench.sh and this agree.
+warn_if_custom_ar_setup_failed() {
+  local container="${VARIANT_CONTAINER[$VARIANT]:-}" log
+  [[ -n "$container" ]] || return 0
+  # shellcheck source=lib/p2p-state.sh
+  source "${ROOT_DIR}/scripts/lib/p2p-state.sh" 2>/dev/null || return 0
+  log="$(docker logs "$container" 2>&1 || true)"
+  [[ "$(printf '%s\n' "$log" | p2p_engine_log_evidence | p2p_classify_engagement 2>/dev/null)" == "nccl_only_failed" ]] || return 0
+  echo "[switch] ⚠️ custom all-reduce was requested but its SETUP FAILED — the engine fell back to NCCL, so the kernel is NOT running." >&2
+  printf '%s\n' "$log" | command grep -m1 -F "Setup Custom allreduce failed" | sed 's/^/[switch]   | /' >&2
+  echo "[switch]    Serving is unaffected; a custom-AR benchmark from this boot measures NCCL. See club-3090#1462." >&2
+}
+
+schedule_post_ready_sync() {
+  # #1522 — the accurate gateway and OWUI syncs below the launch only run after a
+  # WAITED ready. With --no-wait, or a boot slower than READY_TIMEOUT, they never
+  # ran: the gateway kept advertising the model optimistically (a 500) but never
+  # got the accurate name and key. Hand the same two steps to a detached waiter
+  # that runs them once the port answers. On a timeout the EXIT trap has already
+  # pruned the gateway (fail fast at READY_TIMEOUT); the waiter renders when the
+  # slow boot comes up and prunes on its own failure paths (the --no-wait case,
+  # where the trap never fires).
+  local container="$1" port log_dir log
+  port="${READY_URL#*://}"; port="${port#*:}"; port="${port%%/*}"
+  if [[ -z "$container" ]]; then
+    echo "[switch] once :${port} answers, sync the gateway with:  bash scripts/lib/litellm-sync.sh"
+    return 0
+  fi
+  log_dir="$(club_config_data_dir)/logs"
+  mkdir -p "$log_dir" 2>/dev/null || log_dir="${TMPDIR:-/tmp}"
+  log="${log_dir}/post-ready-sync-${container}.log"
+  local -a args=(--url "$READY_URL" --container "$container" --port "$port")
+  [[ "$OWUI_REGISTER" -eq 1 ]] && args+=(--owui)
+  nohup bash "${ROOT_DIR}/scripts/lib/post-ready-sync.sh" "${args[@]}" </dev/null >>"$log" 2>&1 &
+  disown 2>/dev/null || true
+  echo "[switch] the gateway$([[ "$OWUI_REGISTER" -eq 1 ]] && echo ' and Open WebUI') will be synced in the background once :${port} answers"
+  echo "[switch]   (no generation check on that path; log: ${log})"
+}
+
 wait_ready() {
   # Find the container we just brought up so we can detect crashes mid-boot
   # AND surface stage progress markers from its logs while we wait.
-  local container
+  local container running_names
   container="${VARIANT_CONTAINER[$VARIANT]:-}"
-  if [[ -z "$container" ]] || ! docker ps --format '{{.Names}}' 2>/dev/null | command grep -Fxq -- "$container"; then
+  if [[ -z "$container" ]] \
+     || ! { running_names="$(docker ps --format '{{.Names}}' 2>/dev/null)" \
+            && command grep -Fxq -- "$container" <<<"$running_names"; }; then
     # Compose started but no container is up — almost always a syntax error
     # or env-var issue caught before vLLM even started.
     echo "[switch] ERROR: no container running after 'compose up' — boot failed before vLLM started." >&2
     echo "[switch]        Run 'docker compose -f <file> logs' for the compose-level error." >&2
     exit 1
   fi
+
+  # The engine's API key, when it has one (Strata 0.2+ answers nothing but /health without it),
+  # goes with every curl from here on: the poll below, the served-model read, the generation probe.
+  source "${ROOT_DIR}/scripts/lib/engine-auth.sh"
+  club_engine_auth_enable "$container"
 
   echo "[switch] waiting for ${READY_URL} (container=${container}, timeout ${READY_TIMEOUT}s)..."
   local elapsed=0 step=4 last_marker=""
@@ -1476,14 +2024,20 @@ wait_ready() {
     if [[ $elapsed -ge $READY_TIMEOUT ]]; then
       echo "[switch] timeout — server not ready after ${READY_TIMEOUT}s" >&2
       echo "[switch] tail logs:  docker logs --tail 100 ${container}" >&2
+      # The crash checks above passed this round, so the container is still
+      # booting, not broken. The EXIT trap prunes the gateway now (fail fast at
+      # READY_TIMEOUT); the waiter re-renders when the slow boot comes up
+      # (#1522). Still exit 1, because nothing has answered yet.
+      echo "[switch] the container is still booting (raise READY_TIMEOUT to wait longer)." >&2
+      schedule_post_ready_sync "$container" >&2
       exit 1
     fi
   done
 
   # F3 (CLI parity with c3's serving card): print the USABLE endpoint — the LAN
   # URL an agent/client should point at, the served model id, and the auth
-  # status. LANIP's source of truth is the repo .env (#512, loaded above; shell
-  # env wins); fall back to the shared c3_lan_ip helper in a SUBSHELL
+  # status. LANIP comes from your saved settings (#512: club3090.env, or the legacy
+  # repo .env; loaded above; shell env wins); fall back to the shared c3_lan_ip helper in a SUBSHELL
   # (comfyui-paths.sh sets studio paths at source time — keep that contained),
   # then localhost.
   local _lanip _served _port
@@ -1503,7 +2057,9 @@ wait_ready() {
   ready_probe "$container" "$_served" || exit 1
 
   echo "[switch] ✓ ready (${elapsed}s)"
-  echo "[switch] ▶ API:  http://${_lanip}:${_port}/v1   (model: ${_served:-?} · OpenAI-compatible · no auth)"
+  local _auth="no auth"
+  [[ -n "${CLUB_ENGINE_API_KEY:-}" ]] && _auth="API key required: Authorization: Bearer <the container's API_KEY>"
+  echo "[switch] ▶ API:  http://${_lanip}:${_port}/v1   (model: ${_served:-?} · OpenAI-compatible · ${_auth})"
 }
 
 # --- arg parsing ---
@@ -1560,6 +2116,16 @@ while [[ $# -gt 0 ]]; do
       [[ -n "${2:-}" ]] || { echo "ERROR: --clear-default needs a <model> (e.g. qwen3.6-27b)." >&2; exit 1; }
       clear_default "$2"
       ;;
+    # #1465 — per-slug launch settings. Terminal actions: everything after the slug
+    # is the KEY=VALUE (--set) or KEY (--unset) list.
+    --set)
+      [[ -n "${2:-}" && "$2" != --* ]] || { echo "ERROR: --set needs <slug> KEY=VALUE... (e.g. --set sgl/qwen38-27b-dual-fast KV_OFFLOAD_GB=64)." >&2; exit 1; }
+      set_slug_settings "${@:2}"
+      ;;
+    --unset)
+      [[ -n "${2:-}" && "$2" != --* ]] || { echo "ERROR: --unset needs <slug> KEY... (e.g. --unset sgl/qwen38-27b-dual-fast KV_OFFLOAD_GB)." >&2; exit 1; }
+      unset_slug_settings "${@:2}"
+      ;;
     --down) down_running; exit 0 ;;
     --no-wait) WAIT=0 ;;
     --force) FORCE=1 ;;
@@ -1611,15 +2177,39 @@ fi
 
 [[ -n "$VARIANT" ]] || usage
 VARIANT="$(resolve_default_variant "$VARIANT")"
+# Before anything reads the GPU selection (the arch warning, the engine pin, the preflights).
+apply_club3090_gpu_pin "$VARIANT"
 # Explicit selection / pin of an off-arch default (e.g. beellama/dflash on a
 # 4090) still launches — but warn loudly (#693). The curated default already
 # steered away; this catches the deliberate-or-pinned case.
 warn_if_default_arch_gated "$ROOT_DIR" "$VARIANT" "$(primary_sm_from_gpu_spec "$(switch_gpu_profile_spec 2>/dev/null || true)")"
 
 resolve_ready_url "${VARIANT}"
+# #1466 — settings still in this checkout (repo .env, gateway files): say once how to
+# move them to ~/.config/club-3090. They keep working either way.
+club_config_migrate_notice "${ROOT_DIR}" "[switch]"
+check_variant "${VARIANT}"   # every refusal that doesn't need freed resources, BEFORE the teardown
+# The teardown render (see down_running) advertises the model being loaded —
+# LITELLM_BOOTING_PORT — so the gateway points at the new model (a retryable 500
+# while it boots) instead of going routeless (a terminal 400 on `live`). The
+# accurate render at ready corrects the name and key. If the switch dies before
+# that render — a crash, or a boot that outlasts READY_TIMEOUT — this EXIT trap
+# renders back to what actually answers, so a failed boot ends with a pruned
+# gateway at the timeout. A scheduled detached waiter still renders when a slow
+# boot comes up.
+SWITCH_GATEWAY_OPTIMISTIC=1
+switch_gateway_render_on_fail() {
+  local rc=$?
+  [[ "$rc" -ne 0 ]] || return 0
+  bash "${ROOT_DIR}/scripts/lib/litellm-sync.sh" --quiet || true
+}
+trap switch_gateway_render_on_fail EXIT
 down_running
 up_variant "${VARIANT}"
 [[ $WAIT -eq 1 ]] && wait_ready
+[[ $WAIT -eq 1 ]] && warn_if_custom_ar_setup_failed
+# --no-wait: the syncs below are skipped, so a detached waiter runs them (#1522).
+[[ $WAIT -eq 0 ]] && schedule_post_ready_sync "${VARIANT_CONTAINER[$VARIANT]:-}"
 # OWUI sync (default on; --no-owui to skip): surface the just-launched endpoint in
 # Open WebUI's model picker AND prune club-owned connections that are no longer
 # serving, so the picker matches reality. No-op if OWUI isn't running. Only
@@ -1636,4 +2226,8 @@ fi
 if [[ "$WAIT" -eq 1 ]]; then
   bash "$(dirname "$0")/lib/litellm-sync.sh" --quiet || true
 fi
-echo "[switch] done. Try:  curl -s ${READY_URL%/v1/models}/v1/models | jq ."
+if [[ -n "${CLUB_ENGINE_API_KEY:-}" ]]; then   # the engine wants its key (engine-auth.sh, in wait_ready)
+  echo "[switch] done. Try:  curl -s -H \"Authorization: Bearer \$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' ${VARIANT_CONTAINER[$VARIANT]:-<container>} | sed -n 's/^API_KEY=//p')\" ${READY_URL%/v1/models}/v1/models | jq ."
+else
+  echo "[switch] done. Try:  curl -s ${READY_URL%/v1/models}/v1/models | jq ."
+fi

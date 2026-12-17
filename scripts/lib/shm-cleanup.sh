@@ -26,6 +26,9 @@
 #   CLUB3090_SHM_IMAGE         helper image (default: the first LOCAL one of alpine:3.20, alpine:3,
 #                              alpine:latest, busybox:latest; pulls alpine:3 only when none is present)
 
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 club_shm_cleanup() {
   [[ "${CLUB3090_SHM_CLEANUP:-1}" == "0" ]] && return 0
   local dir="${CLUB3090_SHM_DIR:-/dev/shm}" age="${CLUB3090_SHM_MIN_AGE_MIN:-5}"
@@ -57,13 +60,13 @@ club_shm_cleanup() {
       inuse="$(for p in /proc/[0-9]*; do
                  cat "$p/maps" 2>/dev/null
                  for fd in "$p"/fd/*; do readlink "$fd" 2>/dev/null; done
-               done | grep -oE "/dev/shm/[^ ]+" | sed "s/ (deleted)\$//" | sort -u)"
+               done | command grep -oE "/dev/shm/[^ ]+" | sed "s/ (deleted)\$//" | sort -u)"
       n=0; kb=0
       for f in $(find /shm -maxdepth 1 -type f -user 0 -mmin "+$AGE" \
                    \( -name "psm_*" -o -name "sgl_*" -o -name "sglang_*" -o -name "torch_*" \
                       -o -name "sem.mp-*" -o -name "vllm_offload_*.mmap" \)); do
         b="${f#/shm/}"
-        printf "%s\n" "$inuse" | grep -qxF "/dev/shm/$b" && continue
+        printf "%s\n" "$inuse" | command grep -qxF "/dev/shm/$b" && continue  # sigpipe-ok: POSIX sh in the helper container, no pipefail and no here-strings
         k=$(du -k "$f" | cut -f1)
         rm -f "$f" && n=$((n+1)) && kb=$((kb+k))
       done

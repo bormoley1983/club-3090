@@ -14,9 +14,10 @@
 # What it does (per supported model):
 #   - downloads model weights into $MODEL_DIR with SHA256 verification against
 #     the hub's published x-linked-etag (no-redirect resolve HEAD via
-#     scripts/lib/profiles/hf_fetch.py). A file the hub publishes no hash for is
-#     reported UNVERIFIED and EXCLUDED from the verified count — "verified"
-#     never attaches to a size-only check (#857)
+#     scripts/lib/profiles/hf_fetch.py). A plain (non-LFS) git file, for which the
+#     hub publishes a git blob SHA-1 instead of a sha256, is checked against that.
+#     A file the hub publishes no hash for is reported UNVERIFIED and EXCLUDED
+#     from the verified count — "verified" never attaches to a size-only check (#857)
 #   - downloads the always-required drafter (Gemma 4: MTP "assistant"; Qwen3.6:
 #     no always-required drafter — DFlash is optional via WITH_DFLASH_DRAFT=1;
 #     Qwen3.8: DFlash2 optional via WITH_DFLASH_DRAFT=1 — REQUIRED by the 12
@@ -54,6 +55,11 @@
 #   WITH_PRISM_EAGLE3   Set to 1 to ALSO download the Prism EAGLE3 drafter when
 #                       the model registers one (setup: prism_eagle3).
 #                       Default: 0.
+#   SETUP_FOR_LAUNCH    Set to 1 by preflight's "fetch missing weights now?" offer,
+#                       which runs in the middle of a switch.sh / launch.sh launch:
+#                       downloads as usual, then exits without the optional-drafter
+#                       notice and the "Next — launch it" block, which name the
+#                       model's default slug rather than the one being launched (#1742).
 #   HF_DOWNLOAD_RETRIES Attempts per repo download before giving up. Default: 4.
 #                       A transfer is resumable, so a retry costs only the
 #                       reconnect; raise it on a flaky link.
@@ -76,6 +82,9 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 WEIGHTS_READER="${ROOT_DIR}/scripts/lib/profiles/weights.py"
@@ -583,17 +592,40 @@ load_weight_recipe "${PRIMARY_WEIGHT_KEY}"
 # ---------- MODEL_DIR resolution ----------
 # Order of precedence:
 #   1. MODEL_DIR already exported in the calling shell  → use as-is
-#   2. .env at repo root sets MODEL_DIR                  → source it
+#   2. saved settings set MODEL_DIR (club3090.env, or the legacy repo .env) → use it
 #   3. Interactive prompt (only if stdin is a TTY)       → ask user
 #   4. Silent fallback to <repo>/models-cache            → in-repo default
 #
 # The prompt only fires for fresh users on a TTY who haven't set anything.
 # CI / scripted runs (no TTY) get the silent fallback, preserving prior behavior.
 
-# Step 2: source repo-root .env if present (lets a saved choice persist)
-if [[ -z "${MODEL_DIR:-}" && -f "${ROOT_DIR}/.env" ]]; then
-  # shellcheck source=/dev/null
-  set -a; source "${ROOT_DIR}/.env"; set +a
+# Step 2: load saved settings (lets a saved choice persist) through the ONE
+# loader (club-3090#1466): your club-3090 config, then the repo .env. An exported
+# value still wins.
+# shellcheck source=lib/club-config.sh
+source "${ROOT_DIR}/scripts/lib/club-config.sh"
+club_config_load "${ROOT_DIR}"
+
+# An older install keeps its settings in the repo .env (and its gateway routes/keys in
+# services/litellm). They keep working; re-running setup after a pull is the natural
+# moment to offer the move to ~/.config/club-3090 (#1466). A copy — the repo files stay.
+# Offered only where the copy can land (a config dir that exists or can be created);
+# end of input (Ctrl-D, a scripted run) counts as "no", never as a setup failure.
+if [[ -t 0 && -t 1 ]] && mkdir -p "$(club_config_dir)" 2>/dev/null; then
+  _pending="$(club_config_migrate_pending "${ROOT_DIR}")"
+  if [[ -n "$_pending" ]]; then
+    echo ""
+    echo "Your settings still live in this checkout (${_pending})."
+    echo "  Copying them to $(club_config_dir)/ lets every checkout and worktree share them; the repo files stay as they are."
+    read -rp "Copy them now? [Y/n]: " _ans || _ans=n
+    if [[ ! "${_ans:-}" =~ ^[Nn] ]]; then
+      bash "${ROOT_DIR}/scripts/settings.sh" migrate || echo "  → migrate failed; your settings still work from the checkout." >&2
+    else
+      echo "  → left as they are. Any time: bash scripts/settings.sh migrate --dry-run"
+    fi
+  fi
+else
+  club_config_migrate_notice "${ROOT_DIR}" "[setup]"
 fi
 
 # Step 3: prompt if still unset + interactive
@@ -625,20 +657,19 @@ if [[ -z "${MODEL_DIR:-}" && -t 0 && -t 1 ]]; then
   done
   echo ""
 
-  # Offer to persist the choice so future runs skip the prompt
-  read -rp "Save MODEL_DIR=${MODEL_DIR} to .env so we skip this next time? [Y/n]: " save
+  # Offer to persist the choice so future runs skip the prompt. Saved through the ONE
+  # writer (club-3090#1466) in your club-3090 settings, which every checkout reads —
+  # not in this checkout's .env. The writer refuses a value that bash, docker compose
+  # and systemd would read differently (quotes, `$`, backslashes, ` #`) and says why;
+  # this run still uses the path, it just isn't saved.
+  read -rp "Save MODEL_DIR=${MODEL_DIR} to your club-3090 settings ($(club_config_dir)/club3090.env) so we skip this next time? [Y/n]: " save
   if [[ "${save:-y}" =~ ^[Yy]$ || -z "${save:-}" ]]; then
-    if [[ -f "${ROOT_DIR}/.env" ]]; then
-      # Update existing .env (replace MODEL_DIR= line if present, else append)
-      if grep -qE "^MODEL_DIR=" "${ROOT_DIR}/.env"; then
-        sed -i "s|^MODEL_DIR=.*|MODEL_DIR=${MODEL_DIR}|" "${ROOT_DIR}/.env"
-      else
-        echo "MODEL_DIR=${MODEL_DIR}" >> "${ROOT_DIR}/.env"
-      fi
+    if _saved="$(club_config_set "MODEL_DIR=${MODEL_DIR}" 2>&1)"; then
+      echo "  → saved to $(club_config_dir)/club3090.env (every checkout reads it; an exported MODEL_DIR still wins)."
     else
-      echo "MODEL_DIR=${MODEL_DIR}" > "${ROOT_DIR}/.env"
+      echo "  → NOT saved: $(printf '%s\n' "$_saved" | tail -n 1)" >&2
+      echo "    Using ${MODEL_DIR} for this run only; set MODEL_DIR=... when re-running, or you'll get this prompt again." >&2
     fi
-    echo "  → saved. (.env is gitignored.)"
   else
     echo "  → not saved. Set MODEL_DIR=... when re-running, or you'll get this prompt again."
   fi
@@ -651,10 +682,18 @@ if [[ "${SETUP_BOTH_MODE:-0}" == "1" ]]; then
   export MODEL_DIR
   echo "[setup] downloading the recommended defaults into ${MODEL_DIR}: ${BOTH_MODELS[*]}"
   echo ""
+  # Each model runs in its own setup.sh; a failed one used to be ignored and this still said
+  # "✓ All recommended models downloaded" and exited 0. Collect the failures instead.
+  _both_failed=()
   for _both_model in "${BOTH_MODELS[@]}"; do
-    bash "$0" "${_both_model}"
+    bash "$0" "${_both_model}" || _both_failed+=("${_both_model}")
     echo ""
   done
+  if [[ ${#_both_failed[@]} -gt 0 ]]; then
+    echo "[setup] ✗ ${#_both_failed[@]} of ${#BOTH_MODELS[@]} downloads failed: ${_both_failed[*]}" >&2
+    echo "[setup]   Re-run the same command; finished files are skipped and partial ones resume." >&2
+    exit 1
+  fi
   echo "[setup] ✓ All recommended models downloaded."
   echo "[setup] Next: bash scripts/launch.sh"
   exit 0
@@ -746,39 +785,67 @@ preflight_hf_token  # soft-warn only; downloads will surface the hard failure
 echo "[preflight] ok."
 echo ""
 
-# ---------- WSL2 detection — auto-configure .env for known WSL2 boot crash ----------
+# ---------- WSL2 detection — save the known WSL2 boot-crash workaround ----------
 # WSL2 + driver 596.36 + vLLM nightly hit a `gptq_marlin_repack` boot crash
 # with `cudaErrorNotReady`. Workaround is `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`
 # (PR #84). The compose default is `expandable_segments:True,max_split_size_mb:512`
-# which works on bare-metal Linux but fails on WSL2 — so we auto-create a .env
-# override here on detected WSL2 systems. Cross-rig validated by @timxx (issue #60),
+# which works on bare-metal Linux but fails on WSL2 — so we save an override
+# here on detected WSL2 systems. Cross-rig validated by @timxx (issue #60),
 # @easel, and others. Safe no-op on bare-metal (only runs when /proc/version
-# contains "microsoft").
+# contains "microsoft"; SETUP_PROC_VERSION points the check at another file, for tests).
+#
+# Where it goes (club-3090#1466): your club-3090 settings (club3090.env), through the
+# ONE writer. switch.sh / launch.sh export saved settings before `docker compose`, and
+# gpu-mode passes them as --env-file, so every vLLM compose's
+# `${PYTORCH_CUDA_ALLOC_CONF:-…}` picks it up. It used to be written to
+# models/<model>/vllm/compose/.env, which docker compose never reads: every compose lives
+# in <topology>/<quant>/, and compose loads .env from the compose FILE's directory, not
+# the working directory (checked with `docker compose config`, v5.5.1). A value already
+# set anywhere — shell, club3090.env, the legacy repo .env — is never replaced.
 COMPOSE_DIR="${ROOT_DIR}/models/${MODEL_NAME}/vllm/compose"
-if [[ -f /proc/version ]] && command grep -qi microsoft /proc/version 2>/dev/null; then
-  ENV_FILE="${COMPOSE_DIR}/.env"
-  if [[ -d "${COMPOSE_DIR}" ]]; then
-    if [[ ! -f "${ENV_FILE}" ]]; then
-      cat > "${ENV_FILE}" <<'EOF'
-# WSL2 boot-crash workaround — see PR #84 + issue #60.
-# vLLM + WSL2 + driver 596.36 hit `gptq_marlin_repack` cudaErrorNotReady on boot
-# with the default `expandable_segments:True`. This override fixes it.
-# Auto-created by scripts/setup.sh on detected WSL2 systems. Safe to delete
-# on bare-metal Linux (the compose default works there).
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
-EOF
-      echo "[wsl2] detected WSL2 — created ${ENV_FILE} with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False"
+_proc_version="${SETUP_PROC_VERSION:-/proc/version}"
+if [[ -f "${_proc_version}" ]] && command grep -qi microsoft "${_proc_version}" 2>/dev/null; then
+  _wsl_fix="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False"
+  if [[ -z "${PYTORCH_CUDA_ALLOC_CONF+x}" ]]; then        # set nowhere (club_config_load exported any saved value)
+    if _saved="$(club_config_set "${_wsl_fix}" 2>&1)"; then
+      echo "[wsl2] detected WSL2 — saved ${_wsl_fix} to $(club_config_dir)/club3090.env"
       echo "[wsl2] this fixes the known gptq_marlin_repack boot crash on WSL2 + driver ≥596.36 (issue #60)."
-    elif ! grep -q "expandable_segments:False" "${ENV_FILE}"; then
-      echo "[wsl2] WARN: detected WSL2 but ${ENV_FILE} exists without the expandable_segments:False override."
-      echo "[wsl2]       If vLLM fails to boot with cudaErrorNotReady, add:"
-      echo "[wsl2]         PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False"
-      echo "[wsl2]       See PR #84 / issue #60 for context."
     else
-      echo "[wsl2] detected WSL2 — ${ENV_FILE} already has the expandable_segments:False override. ✓"
+      echo "[wsl2] WARN: detected WSL2 but could not save ${_wsl_fix}: $(printf '%s\n' "$_saved" | tail -n 1)" >&2
+      echo "[wsl2]       If vLLM fails to boot with cudaErrorNotReady, export it before launching." >&2
     fi
+  elif [[ "${PYTORCH_CUDA_ALLOC_CONF}" != *expandable_segments:False* ]]; then
+    echo "[wsl2] WARN: detected WSL2 but PYTORCH_CUDA_ALLOC_CONF is already set to '${PYTORCH_CUDA_ALLOC_CONF}'"
+    echo "[wsl2]       (from ${CLUB3090_CONFIG_SOURCE[PYTORCH_CUDA_ALLOC_CONF]:-your environment}) without the expandable_segments:False override."
+    echo "[wsl2]       If vLLM fails to boot with cudaErrorNotReady, change it to:"
+    echo "[wsl2]         ${_wsl_fix}"
+    echo "[wsl2]       See PR #84 / issue #60 for context."
+  else
+    echo "[wsl2] detected WSL2 — PYTORCH_CUDA_ALLOC_CONF already has the expandable_segments:False override. ✓"
+  fi
+  if [[ -f "${COMPOSE_DIR}/.env" ]]; then
+    echo "[wsl2] note: ${COMPOSE_DIR}/.env (written by an older setup.sh, or by hand) is not read by docker compose —"
+    echo "[wsl2]       the composes live in subdirectories, and compose reads .env next to the compose file."
+    echo "[wsl2]       Settings belong in $(club_config_dir)/club3090.env; that file can be deleted once moved."
   fi
 fi
+
+# ---------- Gateway key — one of its own on a fresh install (club-3090#1467) ----------
+# Unless a key is stored, the LiteLLM gateway (:4000, every interface) runs on the public
+# default key every club-3090 install shares. `gateway-key.sh init` stores a random one in
+# secrets.env (0600, never printed) ONLY on a fresh install: no key set anywhere, and no
+# sign the gateway or a client of it has been used here (its container or Open WebUI's,
+# this checkout's rendered gateway config, an omp / pi / Hermes setup, …; the full rule is
+# in gateway-key.sh). On an existing install it changes nothing — clients may hold the
+# current key — and says why. Before the model download, so SKIP_MODEL=1 runs it too.
+# club_config_load exported any STORED key into this shell above; unset that copy, so
+# init sees where it is stored. A key the user exported stays and counts as chosen.
+# Never fatal: the weights are what setup.sh is for.
+(
+  [[ -n "${CLUB3090_CONFIG_SOURCE[LITELLM_MASTER_KEY]:-}" ]] && unset LITELLM_MASTER_KEY
+  CLUB3090_DIR="${ROOT_DIR}" bash "${ROOT_DIR}/scripts/gateway-key.sh" init
+) || echo "[gateway-key] WARN: could not set up a gateway key (above); setup continues. Later: bash scripts/gateway-key.sh rotate" >&2
+echo ""
 
 # ---------- Tool checks ----------
 need() {
@@ -891,6 +958,40 @@ _hf_download_repo() {
     exit 1
   fi
 
+  # A file over huggingface_hub's 50 GB classic-download ceiling is refused client-side ("The
+  # file is too large to be downloaded using the regular download method"), because this path
+  # forces HF_HUB_DISABLE_XET=1; retrying can't help (paulp83, #1700: ISTA's 54.8 GB shard).
+  # Ask the resilience ladder's preflight first: it reads the published sizes, moves no bytes,
+  # and says "needs-fallback" when the classic path can't serve this pull. The ladder then
+  # serves it: rung 1 (`hf download`), then single-stream resumable curl with a sha256 gate
+  # (scripts/lib/profiles/hf_fetch.py, #804). A preflight that can't run (offline, no python)
+  # changes nothing: the classic path below runs as before.
+  local fetch="${ROOT_DIR:-}/scripts/lib/profiles/hf_fetch.py" transport="" f
+  # A recipe's `files:` can be glob patterns (*.safetensors, tiktoken/*) for hf to match.
+  # Split them on whitespace WITHOUT pathname expansion (`read -a` does none): an unquoted
+  # ${files} would first expand each pattern against $PWD, and a match there would replace
+  # the pattern hf was meant to get.
+  local -a file_list=()
+  read -r -a file_list <<< "${files}"
+  local fetch_args=("$repo" --local-dir "${dest}" "${rev_args[@]}")
+  for f in "${file_list[@]}"; do fetch_args+=(--include "$f"); done
+  if [[ -f "$fetch" ]] && command -v python3 >/dev/null 2>&1; then
+    transport="$(python3 "$fetch" "${fetch_args[@]}" --preflight 2>/dev/null | sed -n 's/^transport: //p' | head -1)" || transport=""
+  fi
+  if [[ "$transport" == "needs-fallback" ]]; then
+    echo "[model]   ${repo}: a file is over the hub client's 50 GB classic-download limit,"
+    echo "[model]   so this download goes through the resilience ladder (hf_fetch.py)."
+    if python3 "$fetch" "${fetch_args[@]}"; then
+      return 0
+    fi
+    {
+      echo ""
+      echo "ERROR: downloading '${repo}' through the resilience ladder failed (above)."
+      echo "       Re-run the SAME command: the curl rung resumes a partial file."
+    } >&2
+    exit 1
+  fi
+
   # Bounded retry with backoff (club-3090#1305). These transfers are 16-17 GB,
   # so the window for one transient stall is wide — and this ran ONCE, under
   # `set -euo pipefail`, so a single mid-transfer
@@ -915,12 +1016,19 @@ _hf_download_repo() {
     echo "ERROR: HF_DOWNLOAD_RETRY_SLEEP='${backoff}' is not a non-negative integer (seconds)." >&2
     exit 1 ;;
   esac
+  # The files, one argument each (file_list, above): empty -> whole repo; two or more ->
+  # patterns hf matches (every hf CLI reads several names that way); one name -> that
+  # literal file, so a lone PATTERN goes to --include instead (once: huggingface_hub 0.x
+  # keeps only the last of a repeated --include).
+  local -a dl_files=("${file_list[@]}")
+  if (( ${#file_list[@]} == 1 )); then
+    case "${file_list[0]}" in *[\*\?\[]*|*/) dl_files=(--include "${file_list[0]}") ;; esac
+  fi
   local attempt=1 rc=0
   while :; do
     rc=0
-    # files is intentionally word-split: empty -> whole repo; non-empty -> selected files.
     HF_HUB_ENABLE_HF_TRANSFER=1 HF_HUB_DISABLE_XET=1 \
-      "${cli}" download "$repo" ${files} "${rev_args[@]}" --local-dir "${dest}" || rc=$?
+      "${cli}" download "$repo" "${dl_files[@]}" "${rev_args[@]}" --local-dir "${dest}" || rc=$?
     if [[ "${rc}" -eq 0 ]]; then
       return 0
     fi
@@ -952,7 +1060,7 @@ _hf_download_repo() {
   exit 1
 }
 
-# _hf_remote_meta <repo> <revision> <file> -> "<sha256> <size>" on stdout
+# _hf_remote_meta <repo> <revision> <file> -> "<sha256|-> <size|-> <git-sha1|->" on stdout
 #
 # Delegates to scripts/lib/profiles/hf_fetch.py::resolve_head (#855) rather than
 # re-implementing the lookup here. Two reasons that are not style preferences:
@@ -966,10 +1074,12 @@ _hf_download_repo() {
 #      about what "verified" means. They already did, and the weaker surface
 #      was the one printing the reassuring line.
 #
-# Prints "<sha256|-> <size|->" and returns 0 when the hub answered at all;
-# returns non-zero only when the lookup itself failed. A literal "-" in the hash
-# field means the hub published NO sha256 for this file — the caller MUST treat
-# that as UNVERIFIED, never as a pass, however good the size looks.
+# Prints "<sha256|-> <size|-> <git-sha1|->" and returns 0 when the hub answered at
+# all; returns non-zero only when the lookup itself failed. A literal "-" in the
+# hash field means the hub published NO sha256 for this file. A plain (non-LFS) file
+# then carries its git blob SHA-1 in the third field, which the caller checks
+# instead; with both "-" the caller MUST treat the file as UNVERIFIED, never as a
+# pass, however good the size looks.
 _hf_remote_meta() {
   local repo="$1" revision="$2" file="$3"
   command -v python3 >/dev/null 2>&1 || return 1
@@ -980,9 +1090,9 @@ sys.path.insert(0, "${ROOT_DIR}/scripts/lib/profiles")
 import hf_fetch
 m = hf_fetch.resolve_head(sys.argv[1], sys.argv[3], revision=sys.argv[2],
                           token=hf_fetch._token())
-if m.sha256 is None and m.size is None:
+if m.sha256 is None and m.size is None and m.git_sha1 is None:
     raise SystemExit(1)          # the hub told us nothing at all
-print(f"{m.sha256 or '-'} {m.size if m.size is not None else '-'}")
+print(f"{m.sha256 or '-'} {m.size if m.size is not None else '-'} {m.git_sha1 or '-'}")
 PY
 }
 
@@ -1006,7 +1116,7 @@ _verify_downloaded_files() {
   local revision="${4:-main}"
   local fail=0 verified=0 unverified=0 total=0 skipped=0
   local _mk _sz _mt _prev
-  local f meta expected exp_size actual local_size
+  local f meta expected exp_size exp_git actual local_size
 
   echo "[verify]  Checking SHA256 of every ${verify_glob} against the hub's published"
   echo "          x-linked-etag (no-redirect resolve HEAD, rev: ${revision}) ..."
@@ -1014,11 +1124,37 @@ _verify_downloaded_files() {
   for f in ${verify_glob}; do
     [[ -f "$f" ]] || continue
     total=$((total + 1))
-    expected=""; exp_size=""
+    expected=""; exp_size=""; exp_git=""
     if meta="$(_hf_remote_meta "$repo" "$revision" "$f")"; then
-      read -r expected exp_size <<<"$meta"
+      read -r expected exp_size exp_git <<<"$meta"
       [[ "$expected" == "-" ]] && expected=""
       [[ "$exp_size" == "-" ]] && exp_size=""
+      [[ "$exp_git" == "-" ]] && exp_git=""
+    fi
+    if [[ -z "$expected" && -n "$exp_git" ]]; then
+      # A plain (non-LFS) git file: the hub publishes its git blob SHA-1, not a
+      # sha256 — sha1(b"blob <size>\0" + content), what `git hash-object` prints.
+      # Such files are small (the hub keeps anything big in LFS), so this is cheap.
+      local_size="$(stat -c '%s' "$f" 2>/dev/null || echo "?")"
+      if [[ -n "$exp_size" && "$exp_size" != "$local_size" ]]; then
+        printf "  %-50s FAIL  size mismatch  exp=%s  act=%s\n" "$f" "$exp_size" "$local_size"
+        fail=$((fail + 1))
+        continue
+      fi
+      actual="$(python3 -c 'import hashlib, os, sys
+p = sys.argv[1]
+h = hashlib.sha1(b"blob %d\0" % os.path.getsize(p))
+with open(p, "rb") as fh:
+    h.update(fh.read())
+print(h.hexdigest())' "$f" 2>/dev/null || true)"
+      if [[ -n "$actual" && "$actual" == "$exp_git" ]]; then
+        printf "  %-50s OK  (git blob SHA-1: a plain git file, the hub publishes no sha256 for it)\n" "$f"
+        verified=$((verified + 1))
+      else
+        printf "  %-50s FAIL  git blob SHA-1 exp=%.12s  act=%.12s\n" "$f" "$exp_git" "${actual:-?}"
+        fail=$((fail + 1))
+      fi
+      continue
     fi
     if [[ -z "$expected" ]]; then
       # No published hash -> this file CANNOT be verified. Size is the only
@@ -1158,7 +1294,7 @@ if [[ "${WITH_DFLASH_DRAFT:-0}" == "1" ]] && [[ "${SKIP_MODEL:-0}" != "1" ]]; th
       ;;
   esac
   echo ""
-else
+elif [[ "${SETUP_FOR_LAUNCH:-0}" != "1" ]]; then
   echo "[dflash]  Skipping DFlash draft model. Set WITH_DFLASH_DRAFT=1 to fetch it when a matching compose requires it."
 fi
 
@@ -1180,16 +1316,30 @@ fi
 # refactored 2026-05-03 to vendor the two files in-repo, fixing #37.)
 
 
+# Preflight's fetch offer (SETUP_FOR_LAUNCH=1): the launch that called it carries on, so
+# stop before the next steps, which suggest a different slug (#1742).
+if [[ "${SETUP_FOR_LAUNCH:-0}" == "1" ]]; then
+  echo "[setup] ✓ ${WEIGHT_KEY:-${MODEL_NAME}} downloaded; back to the launch."
+  exit 0
+fi
+
 # Per-model "next steps" — different composes / served-model-name / port between
 # models. Derived from the registry (`scripts/lib/registry-emit.sh --json`),
 # replacing the hand-written per-model case whose arms new models silently
 # missed (#914 class).
 #
-# Slug pick (deterministic): the model's curated default slug when it is
-# FUNCTIONAL (status production/caveats — mirror of
-# compose_registry.FUNCTIONAL_STATUSES), else the highest-ranked functional
-# slug, else the highest-ranked slug overall. Non-functional pick ⇒ the launch
-# hint carries --force, exactly like switch.sh's gate.
+# Slug pick (deterministic):
+#   - `setup.sh <slug>`: that slug's own emitted row, any status. Launch
+#     command, container, port, served name, status and compose path all come
+#     from that row. A slug this emit does not contain degrades to the generic
+#     `switch.sh --list` hint — never another engine's default (#1741).
+#   - model-name setup: the model's curated default slug when it is FUNCTIONAL
+#     (status production/caveats — mirror of
+#     compose_registry.FUNCTIONAL_STATUSES), else the highest-ranked functional
+#     slug, else the highest-ranked slug overall.
+# Non-functional pick ⇒ the launch hint carries --force, exactly like
+# switch.sh's gate. That includes an explicitly requested experimental,
+# incubating or deprecated slug.
 #
 # ⚠️ Initialise every SAMPLE_* here regardless of derivation success. If the
 # registry emit fails these must be EMPTY, never wrong — and `set -u` must
@@ -1209,10 +1359,10 @@ _reg_tmp="$(mktemp)"
 # SAMPLE_* block to generic hints (documented above), never a wrong hint.
 bash "${ROOT_DIR}/scripts/lib/registry-emit.sh" --json >"${_reg_tmp}" 2>/dev/null || true
 if [[ -s "${_reg_tmp}" ]]; then
-  eval "$(python3 - "${MODEL_NAME}" "${ROOT_DIR}" "${_reg_tmp}" <<'PY'
+  eval "$(python3 - "${MODEL_NAME}" "${ROOT_DIR}" "${_reg_tmp}" "${SETUP_SLUG}" <<'PY'
 import json, os, re, shlex, sys
 
-model, root, reg_path = sys.argv[1], sys.argv[2], sys.argv[3]
+model, root, reg_path, requested = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(reg_path, encoding="utf-8") as _fh:
     data = json.load(_fh)
 
@@ -1236,16 +1386,24 @@ def q(v):
 
 
 pick = None
-for slug in defaults:
-    c = [v for v in variants if v.get("slug") == slug]
-    if c and c[0].get("status") in FUNCTIONAL:
-        pick = c[0]
-        break
-if pick is None:
-    pool = [v for v in variants if v.get("status") in FUNCTIONAL] or variants
-    if pool:
-        # sorted() is stable: ties keep registry order.
-        pick = sorted(pool, key=lambda v: RANK.get(v.get("status", ""), 0), reverse=True)[0]
+if requested:
+    # setup.sh <slug>: keep that row, any status. A slug this emit does not
+    # contain degrades to generic list guidance — never another engine (#1741).
+    found = [v for v in variants if v.get("slug") == requested]
+    if not found:
+        raise SystemExit(0)
+    pick = found[0]
+else:
+    for slug in defaults:
+        c = [v for v in variants if v.get("slug") == slug]
+        if c and c[0].get("status") in FUNCTIONAL:
+            pick = c[0]
+            break
+    if pick is None:
+        pool = [v for v in variants if v.get("status") in FUNCTIONAL] or variants
+        if pool:
+            # sorted() is stable: ties keep registry order.
+            pick = sorted(pool, key=lambda v: RANK.get(v.get("status", ""), 0), reverse=True)[0]
 if pick is None:
     raise SystemExit(0)
 
@@ -1301,11 +1459,12 @@ rm -f "${_reg_tmp}"
 echo "[setup] ✓ ${SETUP_MODEL_DISPLAY} downloaded."
 echo "[setup] Next: bash scripts/launch.sh"
 echo ""
-# SAMPLE_LAUNCH_HINT is registry-derived (see the derivation above) and always
-# names a real slug — with --force when the slug's status is non-functional.
-# Only a failed registry emit leaves it empty; that fallback points at
-# switch.sh's list rather than printing a models/<model>/vllm/compose path
-# that may not exist (the #914 class).
+# SAMPLE_LAUNCH_HINT is registry-derived (see the derivation above) and names
+# a real slug — with --force when that slug's status is non-functional.
+# A failed or empty registry emit, or an explicit slug the emit does not
+# contain, leaves it empty; that fallback points at switch.sh's list rather
+# than another engine or a models/<model>/vllm/compose path that may not exist
+# (the #914 class, #1741).
 if [[ -n "${SAMPLE_LAUNCH_HINT:-}" ]]; then
   echo "Next — launch it:"
   echo "  ${SAMPLE_LAUNCH_HINT}"

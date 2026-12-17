@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-run-context — a quality report must record the sampling the engine
 # APPLIED and the rig it ran on (club-3090#1396).
 #
@@ -32,10 +33,11 @@
 #        CUDA_VISIBLE_DEVICES indexing INTO them), power cap, PCIe, NVLink.
 #   7.   --engine is required (the engine family is engine-kind.sh's call, #1282);
 #        a log with no dump says so instead of emitting an empty rig.
-#   8.   the wrapper passes both flags; drops --server-defaults without
-#        --sampling-from-server; re-reads nothing on --resume; warns on a
+#   8.   the wrapper passes both flags (server sampling is the default, #1579);
+#        drops --server-defaults under --pack-sampling; re-reads nothing on --resume; warns on a
 #        benchlocal-cli that predates the flags.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -126,6 +128,25 @@ assert_contains "$(cat "$tmp/err")" "neutral defaults apply"
 
 # ---------------------------------------------------------------- 4-5. SGLang
 echo "--- 4. SGLang: model generation_config + chat fallbacks; preferred params NOT in effect ---"
+# QEngine and Project Maya state their request-absent sampler in a start-up line of their own
+printf '%s\n' "QEngine 1.3.4.3 (build 5083e04)" \
+  "sampling defaults (when the request has none): temperature 0.70, top_p 0.80, top_k 40, min_p 0.05" \
+  "sampling defaults (when the request has none): temperature 1.00, top_p 0.95, top_k 20, min_p 0.00" > "$tmp/qe.log"
+got="$(rc --engine qengine --boot-log "$tmp/qe.log" 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 1.0'          # the LAST boot's line (a restarted container)
+assert_contains "$got" '"top_p": 0.95'
+assert_contains "$got" '"top_k": 20'
+assert_contains "$got" '"source": "QEngine start-up line'
+echo "10:45:23 [maya] sampling defaults from the config: temperature=1.0, top_p=1.0" > "$tmp/maya.log"
+got="$(rc --engine strata --boot-log "$tmp/maya.log" 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 1.0'
+assert_contains "$got" '"top_p": 1.0'
+assert_contains "$got" 'Strata / Project Maya start-up line'
+echo "[strata] loading" > "$tmp/strata-none.log"
+out="$(rc --engine strata --boot-log "$tmp/strata-none.log" 2>"$tmp/err")"
+assert_contains "$(jq_py 'd["server_defaults"]' <<<"$out")" "null"
+assert_contains "$(cat "$tmp/err") $(jq_py 'd["notes"]' <<<"$out")" "no sampling-defaults line in the boot log"
+
 out="$(rc --engine sglang --boot-log "$tmp/sglang.log" 2>"$tmp/err")"
 got="$(jq_py 'd["server_defaults"]' <<<"$out")"
 assert_contains "$got" '"temperature": 1.0'      # preferred said 0.7 — inert on chat
@@ -187,11 +208,26 @@ cat > "$bin/docker" <<MOCK
 case "\$1" in
   inspect)
     for a in "\$@"; do case "\$a" in --format*|'{{'*) fmt="\$a" ;; esac; done
+    case "\$2\$3" in
+      *qengine-mock*)
+        if [[ -n "\${fmt:-}" ]]; then
+          case "\$*" in *Config.Image*) echo "ghcr.io/bpx03/qengine:1.3.5.9" ;; *RestartCount*) echo 0 ;; esac
+        else cat "$tmp/qe-inspect.json"; fi
+        exit 0 ;;
+      *id-mock*)
+        # #2084: started by bare image ID under a name with no engine prefix —
+        # both the container name and Config.Image are silent on the engine.
+        if [[ -n "\${fmt:-}" ]]; then
+          case "\$*" in *Config.Image*) echo "sha256:feedfacedeadbeef00112233445566778899aabbccddeeff0011223344556677" ;; *RestartCount*) echo 0 ;; esac
+        else cat "$tmp/id-inspect.json"; fi
+        exit 0 ;;
+    esac
     [[ "\$2" == "vllm-mock" || "\$3" == "vllm-mock" ]] || exit 1
     if [[ -n "\${fmt:-}" ]]; then
       case "\$*" in *Config.Image*) echo "vllm/vllm-openai:v0.30.0" ;; *RestartCount*) echo 0 ;; esac
     else cat "$tmp/inspect.json"; fi ;;
-  logs) cat "$tmp/boot.log" ;;
+  logs)
+    case "\$2" in qengine-mock|id-mock) cat "$tmp/qe-boot.log" ;; *) cat "$tmp/boot.log" ;; esac ;;
   *) exit 1 ;;
 esac
 MOCK
@@ -199,9 +235,15 @@ cat > "$bin/nvidia-smi" <<MOCK
 #!/usr/bin/env bash
 case "\$*" in *nvlink*) cat "$tmp/nvlink-off.txt" ;; *query-gpu*) cat "$tmp/smi.csv" ;; esac
 MOCK
-cat > "$bin/curl" <<'MOCK'
+cat > "$bin/curl" <<MOCK
 #!/usr/bin/env bash
-for a in "$@"; do case "$a" in */v1/models) printf '{"data":[{"id":"mock-model"}]}'; exit 0 ;; esac; done
+for a in "\$@"; do case "\$a" in */v1/models)
+  if [[ -f "$tmp/owned_by" ]]; then
+    printf '{"data":[{"id":"mock-model","owned_by":"%s"}]}' "\$(cat "$tmp/owned_by")"
+  else
+    printf '{"data":[{"id":"mock-model"}]}'
+  fi
+  exit 0 ;; esac; done
 exit 0
 MOCK
 cat > "$bin/benchlocal-cli" <<'MOCK'
@@ -224,8 +266,13 @@ assert_contains "$argv" $'--run-meta\ngpus=2x RTX 3090'
 assert_contains "$argv" $'--server-defaults\n{"temperature":0.7,'
 assert_contains "$out" "[quality-test] rig (vllm): engine=vllm 0.30.0 · tp=4"
 assert_contains "$out" "server defaults resolved from the vllm boot log"
+# Server sampling is the default since #1579: a run with no sampling flag records the defaults too.
 : > "$tmp/argv"; out="$(qrun)"; argv="$(cat "$tmp/argv")"
+assert_contains "$argv" "--sampling-from-server"
+assert_contains "$argv" $'--server-defaults\n{"temperature":0.7,'
+: > "$tmp/argv"; out="$(qrun --pack-sampling)"; argv="$(cat "$tmp/argv")"
 assert_contains "$argv" $'--run-meta\ntp=4'
+assert_not_contains "$argv" "--sampling-from-server"
 assert_not_contains "$argv" "--server-defaults"   # benchlocal-cli refuses it without --sampling-from-server
 : > "$tmp/argv"; out="$(MOCK_OLD_BLC=1 qrun --sampling-from-server)"; argv="$(cat "$tmp/argv")"
 assert_contains "$out" "predates --run-meta/--server-defaults (#1396)"
@@ -236,6 +283,93 @@ echo '{}' > "$tmp/resume.partial.jsonl"
 argv="$(cat "$tmp/argv")"
 [[ -n "$argv" ]] || fail "the --resume leg never reached benchlocal-cli — its assertion would be vacuous"
 assert_not_contains "$argv" "--run-meta"            # the journal already holds the first session's values
+
+# ---------------------------------------------------------------- 9. QEngine per-mode rows (#2030)
+echo "--- 9. QEngine prints one sampling row per reasoning mode: the gate picks the row ---"
+printf '%s\n' "QEngine 1.3.5.9 (build ee98bd10)" \
+  "sampling defaults, thinking (when the request has none): temperature 1.00, top_p 0.95, top_k 20, min_p 0.00, presence_penalty 0.00" \
+  "sampling defaults, non-thinking (when the request has none): temperature 0.70, top_p 0.80, top_k 20, min_p 0.00, presence_penalty 1.50" > "$tmp/qe-modes.log"
+got="$(rc --engine qengine --boot-log "$tmp/qe-modes.log" --thinking on 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 1.0'
+assert_contains "$got" '"presence_penalty": 0.0'
+assert_contains "$got" 'thinking row'
+assert_not_contains "$got" '0.7'
+got="$(rc --engine qengine --boot-log "$tmp/qe-modes.log" --thinking off 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 0.7'
+assert_contains "$got" '"top_p": 0.8'
+assert_contains "$got" '"presence_penalty": 1.5'   # QEngine sets it server-side; vLLM/SGLang cannot
+assert_contains "$got" 'non-thinking row'
+assert_not_contains "$got" '1.00'
+out="$(rc --engine qengine --boot-log "$tmp/qe-modes.log" 2>"$tmp/err")"
+assert_contains "$(jq_py 'd["server_defaults"]' <<<"$out")" "null"    # gate unknown: never a guess
+assert_contains "$(cat "$tmp/err")" "one sampling row per reasoning mode"
+echo "--- 9b. the pre-1.3.5.3 mode-less line still resolves under either gate ---"
+got="$(rc --engine qengine --boot-log "$tmp/qe.log" --thinking on 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 1.0'
+# the single line has no mode, so the source names none (not "thinking row") and doesn't repeat itself
+assert_contains "$got" '"source": "QEngine start-up line (sampling defaults for requests that send none)"'
+got="$(rc --engine qengine --boot-log "$tmp/qe.log" 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"source": "QEngine start-up line (sampling defaults for requests that send none)"'
+echo "--- 9b'. only the OTHER mode's row (a trimmed or hand-made log): nothing claimed, a note, no crash ---"
+printf '%s\n' "sampling defaults, non-thinking (when the request has none): temperature 0.70, top_p 0.80, top_k 20, min_p 0.00, presence_penalty 1.50" > "$tmp/qe-nt-only.log"
+out="$(rc --engine qengine --boot-log "$tmp/qe-nt-only.log" --thinking on 2>"$tmp/err")"; code=$?
+[[ $code -eq 0 ]] || fail "a missing thinking row must not crash run_context.py (rc=$code): $(tail -2 "$tmp/err")"
+assert_contains "$(jq_py 'd["server_defaults"]' <<<"$out")" "null"
+assert_contains "$(cat "$tmp/err")" "no thinking sampling row"
+assert_not_contains "$(cat "$tmp/err")" "Traceback"
+echo "--- 9c. presence_penalty is kept for QEngine only ---"
+printf '%s\n' "[maya] sampling defaults from the config: temperature=1.0, top_p=1.0, presence_penalty=1.5" > "$tmp/maya-pp.log"
+got="$(rc --engine strata --boot-log "$tmp/maya-pp.log" 2>/dev/null | jq_py 'd["server_defaults"]')"
+assert_contains "$got" '"temperature": 1.0'
+assert_not_contains "$got" 'presence_penalty'
+echo "--- 9d. the wrapper hands the leg's gate to run_context (per-mode row recorded) ---"
+printf '[{"Config":{"Image":"ghcr.io/bpx03/qengine:1.3.5.9","Env":["PATH=/usr/bin"]},"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["0","1"]}]}}]' > "$tmp/qe-inspect.json"
+cp "$tmp/qe-modes.log" "$tmp/qe-boot.log"
+: > "$tmp/argv"
+out="$(PATH="${bin}:$PATH" MOCK_ARGV="$tmp/argv" PREFLIGHT_NO_AUTODETECT=1 \
+  URL=http://mock MODEL=mock-model CONTAINER=qengine-mock bash "$WRAPPER" --quick --enable-thinking 2>&1)"
+argv="$(cat "$tmp/argv")"
+[[ -n "$argv" ]] || fail "the qengine leg never reached benchlocal-cli — its assertion would be vacuous"
+assert_contains "$argv" $'--server-defaults\n{"temperature":1.0,'
+assert_not_contains "$argv" '"temperature":0.7'
+: > "$tmp/argv"
+out="$(PATH="${bin}:$PATH" MOCK_ARGV="$tmp/argv" PREFLIGHT_NO_AUTODETECT=1 \
+  URL=http://mock MODEL=mock-model CONTAINER=qengine-mock bash "$WRAPPER" --quick --no-thinking 2>&1)"
+argv="$(cat "$tmp/argv")"
+assert_contains "$argv" $'--server-defaults\n{"temperature":0.7,'
+assert_contains "$argv" '"presence_penalty":1.5'
+
+# ---------------------------------------------------------------- 10. owned_by types what name and image cannot (#2084)
+echo "--- 10. #2084: container silent, image silent — /v1/models owned_by types the run ---"
+printf '[{"Config":{"Image":"sha256:feedfacedeadbeef00112233445566778899aabbccddeeff0011223344556677","Env":["PATH=/usr/bin"]},"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["0","1"]}]}}]' > "$tmp/id-inspect.json"
+# (a) positive: the endpoint declares QEngine; the run must be TYPED, not a guess.
+printf '%s' 'QEngine 1.3.6 (build 444b2e4)' > "$tmp/owned_by"
+: > "$tmp/argv"
+out="$(PATH="${bin}:$PATH" MOCK_ARGV="$tmp/argv" PREFLIGHT_NO_AUTODETECT=1 \
+  URL=http://mock MODEL=mock-model CONTAINER=id-mock bash "$WRAPPER" --quick --enable-thinking 2>&1)"
+argv="$(cat "$tmp/argv")"
+[[ -n "$argv" ]] || fail "the id-mock leg never reached benchlocal-cli — its assertion would be vacuous"
+assert_contains "$out" "[quality-test] rig (qengine):"
+assert_contains "$argv" $'--server-defaults\n{"temperature":1.0,'
+assert_not_contains "$out" "no engine recognised"
+# (b) negative: an owned_by the resolver does not know stays unknown — with the note,
+#     never silence (today a log reads as "looked and found nothing" when nothing was looked for).
+printf '%s' 'MysteryServing 9.9' > "$tmp/owned_by"
+: > "$tmp/argv"
+out="$(PATH="${bin}:$PATH" MOCK_ARGV="$tmp/argv" PREFLIGHT_NO_AUTODETECT=1 \
+  URL=http://mock MODEL=mock-model CONTAINER=id-mock bash "$WRAPPER" --quick --enable-thinking 2>&1)"
+assert_contains "$out" "[run-context] no engine recognised"
+# ...and only the note: the "could not resolve the server's defaults from the boot log" line would
+# say a boot log was read when none was.
+assert_not_contains "$out" "from the boot log"
+assert_not_contains "$out" "rig (qengine)"
+# (c) precedence: a run whose NAME types the engine never consults owned_by —
+#     the same vllm-mock leg as §8 with a qengine owned_by planted to contradict it.
+printf '%s' 'QEngine 1.3.6 (build 444b2e4)' > "$tmp/owned_by"
+: > "$tmp/argv"; out="$(qrun --sampling-from-server)"; argv="$(cat "$tmp/argv")"
+assert_contains "$out" "[quality-test] rig (vllm):"
+assert_contains "$argv" $'--server-defaults\n{"temperature":0.7,'
+rm -f "$tmp/owned_by"
 
 if [[ "$fails" -gt 0 ]]; then
   echo "test-run-context: $fails failure(s)" >&2

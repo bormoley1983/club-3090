@@ -67,53 +67,26 @@ export PYTHONUTF8="${PYTHONUTF8:-1}"
 # / `Ungültige Zahl` — and the launcher aborts at the budget print (#159).
 # Force C numeric parsing for the whole script; LC_CTYPE/encoding is left
 # untouched so UTF-8 UI glyphs (—, ×, ⚠) still render.
-export LC_NUMERIC=C
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SWITCH="${SWITCH:-${ROOT_DIR}/scripts/switch.sh}"
 VERIFY="${VERIFY:-${ROOT_DIR}/scripts/verify-full.sh}"
 LAUNCH_PROFILE="${LAUNCH_PROFILE:-${ROOT_DIR}/scripts/lib/profiles/launch_compat.py}"
 ESTATE_HELPER="${ESTATE_HELPER:-${ROOT_DIR}/scripts/lib/profiles/estate_cli.py}"
-if [[ -z "${MODEL_DIR:-}" && -f "${ROOT_DIR}/.env" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "${ROOT_DIR}/.env"
-  set +a
-fi
-# PR-B: the above only sources .env when MODEL_DIR is unset, so a user with
-# `export MODEL_DIR=…` in their shell would never see their `.env` model-default
-# pins (CLUB3090_DEFAULT_*). Load just those keys here, regardless — with
-# shell-env-wins precedence (matching switch.sh's loader / #425). Values are
-# taken literally (no shell expansion), CRLF-tolerant.
-if [[ -f "${ROOT_DIR}/.env" ]]; then
-  while IFS= read -r _env_line || [[ -n "$_env_line" ]]; do
-    _env_line="${_env_line#"${_env_line%%[![:space:]]*}"}"   # strip leading whitespace
-    _env_line="${_env_line%$'\r'}"                           # strip trailing CR
-    [[ "$_env_line" == "export "* ]] && _env_line="${_env_line#export }"
-    # #632 — pass model-default pins AND user engine-image overrides through to
-    # docker compose.  IK_LLAMA_IMAGE/LLAMACPP_IMAGE were silently dropped here
-    # (only CLUB3090_DEFAULT_* passed), so a .env cu12 pin never reached the
-    # ik-llama/llama.cpp composes.  Shell env still wins (checked below); the
-    # vllm/beellama images get profile-injected later regardless.
-    case "$_env_line" in
-      CLUB3090_DEFAULT_*|VLLM_IMAGE=*|BEELLAMA_IMAGE=*|IK_LLAMA_IMAGE=*|LLAMACPP_IMAGE=*|VLLM_NIGHTLY_SHA=*) ;;
-      *) continue ;;
-    esac
-    _env_key="${_env_line%%=*}"
-    [[ "$_env_key" == "$_env_line" || -z "$_env_key" ]] && continue
-    [[ -n "${!_env_key+x}" ]] && continue                    # already set in env → shell wins
-    _env_val="${_env_line#*=}"
-    _env_val="${_env_val#\"}"; _env_val="${_env_val%\"}"
-    _env_val="${_env_val#\'}"; _env_val="${_env_val%\'}"
-    export "${_env_key}=${_env_val}"
-  done < "${ROOT_DIR}/.env"
-  unset _env_line _env_key _env_val
-fi
-# #632 — surface a user engine-image pin (ik-llama / llama.cpp images are NOT
-# profile-injected, so a .env/shell pin is the only override path; echo it so a
-# wrong-image boot is never silent).  Fires only when actually set.
+# Settings through the ONE loader (club-3090#1466): your club-3090 config
+# (~/.config/club-3090/), then the repo .env as a fallback. ⚠️ Behaviour change: this
+# used to `source` .env, which let it override your shell for every key unless
+# MODEL_DIR was exported (and then read only the pin/image keys). Now the shell wins
+# for every key, exactly as in switch.sh, and values are taken literally.
+# shellcheck source=lib/club-config.sh
+source "${ROOT_DIR}/scripts/lib/club-config.sh"
+club_config_load "${ROOT_DIR}"
+# #632 — surface a user ik-llama image pin (that image is NOT profile-injected, so
+# a .env/shell pin is the only override path; echo it so a wrong-image boot is
+# never silent). Fires only when actually set. LLAMACPP_IMAGE is injected from
+# llama-cpp-local's profile since 2026-10-13, so the pin arm below reports it.
 [[ -n "${IK_LLAMA_IMAGE:-}" ]] && echo "[launch] ik-llama image pinned: ${IK_LLAMA_IMAGE}"
-[[ -n "${LLAMACPP_IMAGE:-}" ]] && echo "[launch] llama.cpp image pinned: ${LLAMACPP_IMAGE}"
 MODEL_DIR="${MODEL_DIR:-${ROOT_DIR}/models-cache}"
 # shellcheck source=preflight.sh
 source "${ROOT_DIR}/scripts/preflight.sh"
@@ -202,6 +175,10 @@ if [[ -n "$DOWN_ESTATE" ]]; then
   "${_estate_down_cmd[@]}"
   exit $?
 fi
+
+# #1466 — settings still in this checkout: say once how to move them (switch.sh says the
+# same; the stamp makes sure only the first of the two prints it).
+club_config_migrate_notice "${ROOT_DIR}" "[launch]"
 
 # --- pre-flight ---
 if [[ $SKIP_PREFLIGHT -eq 0 ]]; then
@@ -438,7 +415,7 @@ choose_model() {
       echo "[launch] ERROR: ${MODEL_NAME} is not installed under ${MODEL_DIR}." >&2
       echo "[launch]        Run: bash scripts/setup.sh ${MODEL_NAME}" >&2
       echo "[launch]        Already have weights elsewhere? Point MODEL_DIR at them, e.g.:" >&2
-      echo "[launch]          echo 'MODEL_DIR=/path/to/your/models' >> .env   # launch.sh, switch.sh + docker compose all read it" >&2
+      echo "[launch]          bash scripts/settings.sh set MODEL_DIR=/path/to/your/models   # saved in ~/.config/club-3090/; every launcher reads it" >&2
       exit 1
     fi
     return
@@ -447,7 +424,7 @@ choose_model() {
     echo "[launch] ERROR: no supported model weights found under ${MODEL_DIR}." >&2
     echo "[launch]        Run: bash scripts/setup.sh" >&2
     echo "[launch]        Already have weights elsewhere? Point MODEL_DIR at them, e.g.:" >&2
-    echo "[launch]          echo 'MODEL_DIR=/path/to/your/models' >> .env   # launch.sh, switch.sh + docker compose all read it" >&2
+    echo "[launch]          bash scripts/settings.sh set MODEL_DIR=/path/to/your/models   # saved in ~/.config/club-3090/; every launcher reads it" >&2
     exit 1
   fi
   if [[ "${#MODEL_ORDER[@]}" -eq 1 ]]; then
@@ -1194,9 +1171,11 @@ validate_selected_variant() {
 # switch.sh, which exports again into the inherited env) -- and that is safe:
 # resolve-variant-pin OMITS any key whose env var is already set (the user-env
 # rule at launch_compat.py:217/311/355/401/506), so pass 2 receives an empty or
-# image-only result and re-exports nothing. Pass 1's values stand, and the
-# per-key "keeping your value" branches below stay silent instead of reporting
-# the launcher's own first-pass export as a user override. Guarded by the
+# image-only result and re-exports nothing. The image key is the exception: the
+# resolver always emits it, and pass 2 finds pass 1's export equal to the pin and
+# re-exports it silently (#1632). Pass 1's values stand, and the per-key
+# "keeping your value" branches below stay silent instead of reporting the
+# launcher's own first-pass export as a user override. Guarded by the
 # double-invocation section of test-launch-compat.sh -- if the resolver ever
 # stops suppressing, that test reds before a user sees a doubled message.
 export_variant_engine_pin() {
@@ -1223,19 +1202,34 @@ export_variant_engine_pin() {
   while IFS='=' read -r key value; do
     [[ -n "$key" ]] || continue
     case "$key" in
-      VLLM_NIGHTLY_SHA) export VLLM_NIGHTLY_SHA="$value" ;;
-      VLLM_IMAGE) export VLLM_IMAGE="$value" ;;
-      BEELLAMA_IMAGE) export BEELLAMA_IMAGE="$value" ;;
-      # #1365: the remaining engines' image pins. resolve_engine_pin used to RAISE
-      # for these, so the launchers gated the whole call behind a vllm/beellama
-      # prefix test and 73 of 138 slugs got no hardware injection at all. Now that
-      # it returns the engine profile's own image_env, each var needs an arm here
-      # or the `*)` below turns it into exit 2. Caught by the #1363 matrix guard.
-      EXLLAMAV3_IMAGE) export EXLLAMAV3_IMAGE="$value" ;;
-      SGLANG_IMAGE) export SGLANG_IMAGE="$value" ;;
-      LLAMACPP_CLUB3090_IMAGE) export LLAMACPP_CLUB3090_IMAGE="$value" ;;
-      LLAMACPP_PRISM_IMAGE) export LLAMACPP_PRISM_IMAGE="$value" ;;
-      LLAMACPP_PRISM_MTP_IMAGE) export LLAMACPP_PRISM_MTP_IMAGE="$value" ;;
+      # The engine's image pin, one arm for every engine's image var. #1365: the
+      # non-vLLM ones used to RAISE in resolve_engine_pin, so the launchers gated the
+      # whole call behind a vllm/beellama prefix test and 73 of 138 slugs got no
+      # hardware injection at all; each var needs a name here or the `*)` below
+      # turns it into exit 2. Caught by the #1363 matrix guard.
+      # #1632: a value YOU exported in the shell wins for this launch (AGENTS.md
+      # precedence: the shell first; docs/UPSTREAM.md documents VLLM_IMAGE as the
+      # full-image override). This arm used to re-export the pin over it silently.
+      # A SAVED value (club3090.env, secrets.env, repo .env) does not win: one var
+      # serves several engines (nine vLLM engine profiles declare VLLM_IMAGE), so
+      # a saved image would repoint all of them and outlive every pin bump. The loader
+      # records the keys it exported in CLUB3090_CONFIG_SOURCE; any other value
+      # is the shell's. Empty counts as unset, so the pin applies.
+      # Lines go to STDOUT: check_variant dry-runs this function with stdout
+      # discarded, so a stderr line would print twice.
+      VLLM_NIGHTLY_SHA|VLLM_IMAGE|BEELLAMA_IMAGE|EXLLAMAV3_IMAGE|SGLANG_IMAGE|LLAMACPP_IMAGE|LLAMACPP_CLUB3090_IMAGE|LLAMACPP_PRISM_IMAGE|BUCKO_IMAGE|STRATA_IMAGE|STRATA_MAYA_IMAGE|QENGINE_IMAGE)
+        if [[ -z "${!key:-}" || "${!key}" == "$value" ]]; then
+          export "${key}=${value}"
+        elif [[ "$(declare -p CLUB3090_CONFIG_SOURCE 2>/dev/null)" == "declare -A"* \
+              && -n "${CLUB3090_CONFIG_SOURCE[$key]+x}" ]]; then
+          echo "[launch] ${key}: ignoring the saved value from ${CLUB3090_CONFIG_SOURCE[$key]}, which would repoint every engine that reads ${key}; using the engine profile's pin ${value}. For a one-off image, export ${key} in the shell."
+          export "${key}=${value}"
+        else
+          # Kept, and NOT announced here: launch.sh always hands the slug to
+          # switch.sh, which sees this value as a shell value too and announces it
+          # once. Announcing in both would print the override twice.
+          :
+        fi ;;
       # #246 arch-aware env (pilot slugs; hardware-profile balanced default)
       # KV_CACHE_DTYPE) — arm REMOVED 2026-09-21 (#1371) along with the #246
       # Phase 1 injector that emitted it. Nothing resolves it any more, so an arm
@@ -1275,7 +1269,7 @@ export_variant_engine_pin() {
           echo "[launch] GPU_MEMORY_UTILIZATION: keeping your value ${GPU_MEMORY_UTILIZATION} (hardware profile suggested ${value})" >&2
         else
           export GPU_MEMORY_UTILIZATION="$value"
-          echo "[launch] memory-fraction floor: GPU_MEMORY_UTILIZATION=${value} (unified-memory card can't safely give the default — #246 Phase 2)"
+          echo "[launch] memory-fraction floor: GPU_MEMORY_UTILIZATION=${value} (a unified-memory card in the GPU set shares its memory with the OS — #246 Phase 2; set GPU_MEMORY_UTILIZATION to override)"
         fi ;;
       MEM_FRACTION)
         # SGLang's spelling of the memory-fraction floor (#1365). Same one-way
@@ -1476,7 +1470,18 @@ if [[ -n "$PP_VALUE" ]]; then
   export PP="$PP_VALUE"
 fi
 export_variant_engine_pin "$VARIANT"
-"$SWITCH" "$VARIANT"
+# #1465: hand switch.sh the launch knobs as YOUR shell set them. club_config_load (top
+# of this script) exported every saved setting; a catalogued launch knob inherited that
+# way would reach switch.sh looking exported in the shell, and the shell beats the
+# slug's own saved value (shell > this slug > model pin > global). So the knobs the
+# loader exported are dropped from switch.sh's environment; switch.sh loads the same
+# files again and resolves them in the right order. A knob you exported yourself is
+# not in CLUB3090_CONFIG_SOURCE, so it still arrives, and still wins.
+_launch_knob_unsets=()
+while IFS= read -r _k; do
+  if [[ -n "$_k" && -n "${CLUB3090_CONFIG_SOURCE[$_k]+x}" ]]; then _launch_knob_unsets+=(-u "$_k"); fi
+done < <(python3 "${ROOT_DIR}/scripts/lib/launch_settings.py" knob-names)
+env "${_launch_knob_unsets[@]}" "$SWITCH" "$VARIANT"
 
 ENDPOINT_PORT="${PORT:-${LAUNCH_DEFAULT_PORT[$VARIANT]:-8020}}"
 ENDPOINT_URL="http://localhost:${ENDPOINT_PORT}"

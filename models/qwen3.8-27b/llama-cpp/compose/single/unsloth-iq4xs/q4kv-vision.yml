@@ -1,13 +1,14 @@
 # ===========================================================================
 # Profile (at-a-glance):
-#   Model:     Qwen3.8-27B (Unsloth Dynamic UD-IQ4_XS GGUF, 14.3 GB) + mmproj-F16
-#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-mainline.yml install.spec)
+#   Model:     Qwen3.8-27B (Unsloth Dynamic UD-IQ4_XS GGUF, UD 3.1 of 2026-11-11, 14.35 GB) + mmproj-F16
+#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-local.yml install.spec)
 #   Topology:  Single 3090 (TP=1)
 #   Drafter:   MTP n=2 built-in (--spec-type draft-mtp; the head is EMBEDDED in this GGUF)
 #              Toggle: SPEC_N=<n> sets depth; SPEC_N=0 (or SPEC=off) disables
 #   KV:        q4_0 K + q4_0 V  ⚠️ SUB-Q8 — trades KV precision for the full 262K (see "KV choice")
 #   Vision:    YES — mmproj-F16 (928 MB) mounted; multimodal input enabled
-#   Template:  native (GGUF-embedded) via --jinja
+#   Template:  the GGUF's own, vendored with two effort clamps (minimal -> low, max -> xhigh)
+#              via --jinja --chat-template-file (patches/qwen38-gguf-reasoning-effort-template)
 #   Max ctx:   262144 (full n_ctx_train) — reached by halving the KV with q4_0.
 #              ⚠️ The q4@262K + projector COMBINATION is boot-verified for fit on
 #              this rig (see MEASURED below); NOT depth-validated (no NIAH/soak/8pk).
@@ -78,7 +79,7 @@
 # WHY q4_0 REACHES 262K WHERE q8_0 CANNOT (KV BUDGET — 16 GROWING layers, not 64):
 #   per_token_bytes = 16 x 4 x 256 x 2 x bpe = 32,768 x bpe
 #     q8_0 -> 34,816 B/token -> 262,144 ctx = 8.50 GiB  (does NOT fit on 24 GB
-#              alongside 13.27 GiB weights + rs-cache + compute — the q8 sibling
+#              alongside 13.37 GiB weights + rs-cache + compute — the q8 sibling
 #              MEASURED 262144 FAILING on the rs-cache buffer)
 #     q4_0 -> 18,432 B/token -> 262,144 ctx = 4.50 GiB  (HALF the cache; the 4 GiB
 #              freed is exactly what lets the rs-cache + compute buffers fit)
@@ -137,7 +138,7 @@
 #   INSTRUCT         one-knob opt-out    (unset by default; INSTRUCT=1 restores the card's
 #                                        INSTRUCT row AND --reasoning off, together)
 #   TEMP/TOP_P/TOP_K/MIN_P               (defaults: card THINKING row — 1.0 / 0.95 / 20 / 0.0)
-#   PORT             host port           (default: 8090)
+#   PORT             host port           (default: 8022)
 #   CUDA_VISIBLE_DEVICES  which GPU      (default: 0 — leaves GPU 1 free)
 #   LLAMACPP_IMAGE   engine image        (default: the llama-cpp-local pin)
 #
@@ -151,13 +152,16 @@
 
 services:
   llama-cpp-qwen38-27b-single:
-    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:52192a23c7b258044463aebba78826cdff39a7393b713edc313324b343a7b836}
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:e401af28fa80f68225d6190cec7e7d4c2743bb14cbfa0ec201a36abf12a4a620}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-qwen38-27b-single}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
     ports:
-      - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8090}}:8080"
+      - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8022}}:8080"
     volumes:
       - "${MODEL_DIR:-../../../../../../models-cache}:/models:ro"
+      # The GGUF's own chat template plus two effort clamps (minimal -> low, max -> xhigh);
+      # without it those efforts return HTTP 500. See patches/qwen38-gguf-reasoning-effort-template/.
+      - ../../../patches/qwen38-gguf-reasoning-effort-template/chat_template.jinja:/etc/qwen38-gguf-chat-template.jinja:ro
     environment:
       # Drafter toggle - docker forwards only what is declared here.
       - SPEC_N=${SPEC_N:-}
@@ -173,6 +177,7 @@ services:
       # Omitting them boots clean, logs the THINKING row, and ignores INSTRUCT=1.
       # Bare form on purpose: `- VAR=${VAR:-}` sets the var EMPTY-but-present.
       - INSTRUCT
+      - ENABLE_THINKING
       - THINKING
       - REASONING
       # Reasoning knobs read by the entrypoint above. Bare form on purpose:
@@ -185,9 +190,11 @@ services:
       - TEMPERATURE
       - TOP_P
       - PRESENCE_PENALTY
-      # Default reasoning effort = low; ACTIVE on every request since the 2026-09-01
-      # thinking flip. INERT only under INSTRUCT=1 (which passes enable_thinking:false).
-      # (See the q8_0 sibling header for the full `high`->xhigh template trap on this engine.)
+      # Default reasoning effort = medium (it was low until 2026-09-19, see below); ACTIVE on
+      # every request since the 2026-09-01 thinking flip. INERT only under INSTRUCT=1 (which
+      # passes enable_thinking:false).
+      # (See the q8_0 sibling header for the full `high`->xhigh template trap on this engine,
+      # and for the `minimal`/`max` clamps the vendored template adds.)
       # ⚠️⚠️ `medium`, NOT `low`. Upstream's card: low "is not supported and when
       # selected the model will behave close to xhigh" — so a `low` default buys
       # FULL xhigh reasoning cost while the config claims the cheapest tier.
@@ -210,8 +217,10 @@ services:
     #   issue #1027, where instruct scored 120/150 pass@1, worst of four modes tested).
     #   INSTRUCT=1 flips reasoning AND the whole sampler back together (last-wins on
     #   repeated flags — see the q8_0 sibling header for the full rationale and the
-    #   deprecated-behaviour re-test trigger on pin bumps). THINKING=1 is now a back-compat
-    #   no-op. bench.sh sends its own fixed canonical sampler regardless.
+    #   deprecated-behaviour re-test trigger on pin bumps). ENABLE_THINKING=false (the club's
+    #   standard switch) flips the same way; THINKING=1 changes nothing on its own (thinking is
+    #   the default) except winning over ENABLE_THINKING=false. bench.sh sends its own fixed
+    #   canonical sampler regardless.
     # ⭐ THIS IS THE ONLY ENGINE OF THE THREE THAT DELIVERS THE WHOLE CARD ROW.
     # llama-server seeds every request from the CLI sampler params — server-task.cpp
     # params_from_json_cmpl(): `defaults.sampling = params_base.sampling`, then each
@@ -257,6 +266,25 @@ services:
         # emits each flag exactly once, so the deprecation cannot bite.
         # INSTRUCT wins when both INSTRUCT and THINKING are set, matching the old
         # last-wins order (the INSTRUCT line came second).
+        # ENABLE_THINKING (club-3090's standard switch: true | false) picks the same row: false
+        # selects the INSTRUCT row, true keeps the THINKING row. INSTRUCT / THINKING / REASONING
+        # are this compose's own names and win when set; a boot note says so when they disagree.
+        case "$${ENABLE_THINKING:-}" in
+          ""|true|false) ;;
+          *) echo "[thinking] ENABLE_THINKING='$${ENABLE_THINKING}' must be true or false." >&2; exit 1 ;;
+        esac
+        if [ "$${ENABLE_THINKING:-}" = false ] && [ -z "$${INSTRUCT:-}" ]; then
+          if [ -n "$${THINKING:-}" ]; then
+            echo "[thinking] THINKING=$${THINKING} wins over ENABLE_THINKING=false (this compose's own name)" >&2
+          else
+            INSTRUCT=1
+          fi
+        elif [ "$${ENABLE_THINKING:-}" = true ] && [ -n "$${INSTRUCT:-}" ]; then
+          echo "[thinking] INSTRUCT=$${INSTRUCT} wins over ENABLE_THINKING=true (this compose's own name)" >&2
+        fi
+        if [ -n "$${ENABLE_THINKING:-}" ] && [ -n "$${REASONING:-}" ]; then
+          echo "[thinking] REASONING=$${REASONING} sets --reasoning itself (this compose's own name); ENABLE_THINKING=$${ENABLE_THINKING} picks the sampler row" >&2
+        fi
         if [ -n "$${INSTRUCT:-}" ]; then
           _r="$${REASONING:-off}"; _t="$${TEMP:-$${TEMPERATURE:-0.7}}"
           _p="$${TOP_P:-0.80}";    _pp="$${PRESENCE_PENALTY:-1.5}"
@@ -268,14 +296,21 @@ services:
         fi
         ROW=(--reasoning "$$_r" --temp "$$_t" --top-p "$$_p" --presence-penalty "$$_pp")
         # -- Reasoning knobs: all six --reasoning-* flags reachable ------------
-        # Defaults PRESERVE today's behaviour. budget -1 is llama.cpp's own default
-        # (unrestricted), and preserve is emitted ONLY when explicitly set, so unset
-        # keeps the chat template's default instead of silently overriding it.
-        # ⚠️ The budget MESSAGE is inert while budget is -1. It exists so that if a
-        # budget IS set, exhaustion is VISIBLE: upstream's default is empty, which
-        # makes a truncated trace indistinguishable from a short answer. That
-        # misattribution (blaming the model for a budget) has bitten this stack.
-        ROW+=(--reasoning-budget "$${REASONING_BUDGET:--1}")
+        # ⭐ BUDGET 32768 by default (2026-10-10; was -1 = unrestricted, so a runaway
+        # trace had no guard). It is the SERVER DEFAULT, NOT A CEILING: a request's own
+        # `reasoning_budget_tokens` (or `thinking_budget_tokens`) wins in either
+        # direction. Measured on this engine's build 11429 with REASONING_BUDGET=64:
+        # no field -> 70 reasoning tokens + the marker; 512 -> 490 (raised past the
+        # default, finished naturally); 16 -> 22 + the marker. 32768 matches the prism
+        # sibling's measured default (its `medium` traces reach ~19K tokens on one
+        # prompt, so 16384 would truncate nondeterministically). Set
+        # REASONING_BUDGET=-1 to restore unrestricted. preserve is emitted ONLY when
+        # explicitly set, so unset keeps the chat template's default.
+        # ⚠️ The budget MESSAGE makes exhaustion VISIBLE: upstream's default is empty,
+        # which makes a truncated trace indistinguishable from a short answer. That
+        # misattribution (blaming the model for a budget) has bitten this stack, so
+        # budget and message ship together.
+        ROW+=(--reasoning-budget "$${REASONING_BUDGET:-32768}")
         ROW+=(--reasoning-budget-message "$${REASONING_BUDGET_MESSAGE:-[reasoning budget exhausted]}")
         case "$${REASONING_PRESERVE:-}" in
           1|on|true|yes)   ROW+=(--reasoning-preserve) ;;
@@ -283,7 +318,7 @@ services:
           "")              : ;;
           *) echo "[reasoning] REASONING_PRESERVE='$${REASONING_PRESERVE}' must be on/off/true/false/yes/no, or unset for the template default" >&2; exit 1 ;;
         esac
-        echo "[reasoning] budget=$${REASONING_BUDGET:--1} preserve=$${REASONING_PRESERVE:-<template default>}" >&2
+        echo "[reasoning] budget=$${REASONING_BUDGET:-32768} preserve=$${REASONING_PRESERVE:-<template default>}" >&2
         # -- Drafter toggle: SPEC_N=<n> depth; SPEC_N=0 (or SPEC=off) disables ----
         # Disabling REMOVES the drafter flags (n-max=0 leaves the draft context
         # allocated). A non-numeric SPEC_N is a hard error, never a silent off.
@@ -326,6 +361,7 @@ services:
       --spec-type draft-mtp
       --spec-draft-n-max ${SPEC_N:-${MTP_DRAFT_N_MAX:-2}}
       --jinja
+      --chat-template-file /etc/qwen38-gguf-chat-template.jinja
       --reasoning-format ${REASONING_FORMAT:-deepseek}
       --top-k ${TOP_K:-20}
       --min-p ${MIN_P:-0.0}

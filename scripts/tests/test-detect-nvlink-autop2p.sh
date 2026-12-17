@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # detect_nvlink.sh `auto` mode must auto-enable PCIe P2P when nvidia-smi reports
 # P2P=OK between all pairs (a patched consumer-GPU driver on a P2P-capable layout),
 # and MUST stay off when P2P is unavailable (stock driver → CNS, or cards on
@@ -6,6 +7,7 @@
 #
 # nvidia-smi is mocked (no real GPUs); FAKE_GPUS / FAKE_LINK / FAKE_P2P drive it.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # ⚠️ Pin the knob, like NVLINK_MODE. Nothing else scrubs it, so an operator with
 # DISABLE_CUSTOM_ALL_REDUCE exported in their shell — which our own boot warning

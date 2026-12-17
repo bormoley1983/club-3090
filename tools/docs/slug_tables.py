@@ -3,6 +3,7 @@
 
     python3 tools/docs/slug_tables.py          # rewrite the generated blocks in place
     python3 tools/docs/slug_tables.py --check  # exit 1 (with a diff) if any block is stale
+    python3 tools/docs/slug_tables.py --pages  # the pages it manages, one repo-relative path per line
 
 Each card page carries one or more marked blocks:
 
@@ -52,6 +53,14 @@ ANNOUNCEMENTS: list[tuple[str, list[int]]] = [
     # ThinkingCap-Qwen3.8-27B (bottlecapai fine-tune): every Qwen3.8 tier, both engines (#1418).
     ("sgl/thinkingcap38-27b-*", [1418]),
     ("vllm/thinkingcap38-27b-*", [1418]),
+    # Six engines announced together (#1700): Strata, Project Maya, bucko-vllm, HyperQwen,
+    # ExLlamaV3 and PrismML's llama.cpp.
+    ("strata/*", [1700]),
+    ("strata-maya/*", [1700]),
+    ("bucko-vllm/*", [1700]),
+    ("vllm-hyperqwen/*", [1700]),
+    ("exllamav3/*", [1700]),
+    ("llama-cpp-prism/*", [1700]),
     # CPU expert offload / the moe-cache engine
     ("llamacpp-club3090/glm53-flash-*", [1117]),
     ("llamacpp-club3090/qwen38-flash-next-*", [1117]),
@@ -95,6 +104,7 @@ STATUS_ORDER = ["production", "caveats", "preview", "experimental", "incubating"
 PAGES = {
     "single": ROOT / "docs" / "SINGLE_CARD.md",
     "dual": ROOT / "docs" / "DUAL_CARD.md",
+    "multi3": ROOT / "docs" / "MULTI_CARD.md",
     "multi4": ROOT / "docs" / "MULTI_CARD.md",
     "multi8": ROOT / "docs" / "MULTI_CARD.md",
 }
@@ -190,6 +200,10 @@ def rebuild(text: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    if "--pages" in argv:
+        for path in sorted(set(PAGES.values())):
+            print(path.relative_to(ROOT).as_posix())
+        return 0
     check = "--check" in argv
     stale = 0
     for path in sorted(set(PAGES.values())):

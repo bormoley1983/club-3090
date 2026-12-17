@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-compose-spec-n-default-parity.sh — the drafter entrypoint and the drafter flag
 # must default to the SAME depth.
 #
@@ -15,6 +16,7 @@
 # So this guard checks default parity on every compose with the toggle, and exercises
 # the DELIVERY PATH (rendered entrypoint + argv) with a NEGATIVE CONTROL.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
@@ -56,7 +58,9 @@ done <<<"$static_out"
 # Render the compose, then run its real entrypoint with the real argv; only the final
 # `exec /app/llama-server` is swapped for a printer.
 SAMPLE=models/qwen3.8-27b/llama-cpp/compose/single/unsloth-iq4xs/q4kv-vision.yml
-if command -v docker >/dev/null 2>&1 && [[ -f "$SAMPLE" ]]; then
+# `docker compose version`, not `command -v docker`: a host (or a test sandbox) can have the docker
+# CLI without its compose plugin, and that is "no instrument", not a failed render (#2293).
+if docker compose version >/dev/null 2>&1 && [[ -f "$SAMPLE" ]]; then
   run() {  # $@ = VAR=value overrides; prints "<banner>|<argv…>"
     env -u SPEC_N -u SPEC -u MTP_DRAFT_N_MAX MODEL_DIR="${MODEL_DIR:-/tmp}" "$@" \
       docker compose -f "$SAMPLE" config --format json 2>/dev/null | python3 -c '
@@ -81,7 +85,7 @@ print((banner[0] if banner else "<no banner>") + "|" + p.stdout)'
   expect "MTP_DRAFT_N_MAX=0"   "$(run MTP_DRAFT_N_MAX=0)" "drafter OFF"           ""                     "--spec-type"
   expect "SPEC_N=3"            "$(run SPEC_N=3)"          "drafter ON (SPEC_N=3)" "--spec-draft-n-max 3" ""
 else
-  echo "NOTE: docker unavailable — static check only; the delivery-path leg did NOT run." >&2
+  echo "NOTE: docker compose unavailable — static check only; the delivery-path leg did NOT run." >&2
 fi
 
 if [[ $fails -gt 0 ]]; then

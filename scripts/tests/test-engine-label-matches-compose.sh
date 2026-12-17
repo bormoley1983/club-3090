@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Drift-guard: a registry entry's `engine` label must name the engine the
 # compose ACTUALLY runs.
 #
@@ -15,11 +16,11 @@
 #   (1) SKIP deprecated entries. Retired engines legitimately keep stale pins as
 #       history (7 beellama slugs + 1 deprecated vLLM one drift this way today);
 #       failing on them would make the gate permanently red for no benefit.
-#   (2) SKIP engines whose profile declares NO `install.spec`. That is by design
-#       for ik-llama and llama-cpp-local — registry-emit.sh: "no docker-image
-#       install.spec (ik / llama.cpp pin per-compose or roll by policy)". There
-#       is nothing to compare against, and treating absence as a mismatch would
-#       red every one of those entries.
+#   (2) SKIP engines whose profile declares NO `install.spec`: there is nothing
+#       to compare against. (Until 2026-10-12 this also skipped every
+#       llama-cpp-local slug, which does declare one: the lookup goes by filename
+#       and the profile was named llama-cpp-mainline.yml. Renamed to
+#       llama-cpp-local.yml, its 12 live slugs are checked now.)
 #   (3) Otherwise the compose's first `image:` default must EQUAL the profile
 #       spec.
 #
@@ -31,6 +32,7 @@
 #     default, so a mismatch means the compose's own default is misleading to a
 #     human reading it — real, but a different bug.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -60,6 +62,14 @@ IMG = re.compile(r"^\s*image:\s*[\"']?(?:\$\{[A-Z_0-9]+:-)?([^\s}\"']+)\}?", re.
 # Statuses that are historical rather than live. A retired engine keeping a
 # stale pin is a record, not a defect.
 SKIP_STATUS = {"deprecated"}
+
+# Live slugs whose label is known to be wrong. SHRINK ONLY: the fix is an engine
+# profile for what they run, not a longer list, and an entry that matches again
+# (or no longer exists) fails until it's removed.
+# Emptied 2026-10-12: the two ik-llama/ornith slugs it held were deprecated
+# (ik_llama.cpp is out of the catalog), and deprecated entries are skipped.
+KNOWN_MISLABELLED: dict[str, str] = {}
+known_seen = set()
 
 failures = []
 checked = skipped_status = skipped_nospec = 0
@@ -114,6 +124,10 @@ for slug, entry in sorted(get_registry().items()):
     checked += 1
     if compose_img == spec:
         continue
+    if slug in KNOWN_MISLABELLED:
+        known_seen.add(slug)
+        print(f"NOTE: {slug}: label {engine!r} is known to be wrong — {KNOWN_MISLABELLED[slug]}")
+        continue
 
     if engine.startswith("vllm"):
         why = (
@@ -130,6 +144,10 @@ for slug, entry in sorted(get_registry().items()):
         f"{slug}: engine label {engine!r} declares {spec!r} but the compose pins "
         f"{compose_img!r} — {why}",
     )
+
+for slug in sorted(set(KNOWN_MISLABELLED) - known_seen):
+    check(False, f"{slug} is in KNOWN_MISLABELLED but no longer mismatches (or is gone): "
+                 f"remove it from the list")
 
 print(
     f"\nchecked {checked} entries "

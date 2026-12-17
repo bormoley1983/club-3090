@@ -75,7 +75,10 @@ results/*
 # Never committed: it holds per-machine settings, session scratch, and local
 # worktree bookkeeping that is meaningless — and occasionally sensitive — to
 # anyone else. Listed explicitly because `git add -A` would otherwise sweep it in.
-.claude/
+# The one exception is .claude/settings.json, the repo's shared Claude Code hooks
+# (scripts/lib/claude-hook-repo-guard.py); settings.local.json stays yours.
+.claude/*
+!.claude/settings.json
 
 # Editor/tooling backups — a .bak of a compose was committed once (GLM iq4xs,
 # 31441136) and then drifted 289 lines from the live file while looking authoritative.
@@ -89,6 +92,9 @@ results/*
 # every checkout would conflict on a file nobody edited.
 services/litellm/config.runtime.yaml
 services/litellm/config.runtime.yaml.tmp
+# this rig's own gateway routes + their keys (see services/litellm/config.local.yaml.example)
+services/litellm/config.local.yaml
+services/litellm/local.env
 
 # gpu-mode upgrade: support-service volume backups (e.g. Qdrant before a storage migration)
 backups/

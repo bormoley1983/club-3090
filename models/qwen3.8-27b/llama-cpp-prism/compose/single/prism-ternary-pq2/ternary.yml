@@ -1,34 +1,32 @@
 # ===========================================================================
 # Profile (at-a-glance):
-#   Model:     Qwen3.8-27B — prism-ml "Bonsai 2 27B", TERNARY g128 PQ2_0
-#              (7.21 GB, 2.13 bpw). Weights are {-1, 0, +1} with one FP16 scale
+#   Model:     Qwen3.8-27B — prism-ml "Ternary-Bonsai-2.5-27B" (2026-11-24), TERNARY
+#              g128 PQ2_0 (7.25 GB, 2.13 bpw; Bonsai 2 27B until 2026-11-24).
+#              Weights are {-1, 0, +1} with one FP16 scale
 #              per 128, stored in a blockwise Hadamard-rotated basis folded in
 #              offline. Architecture UNCHANGED from Qwen3.8-27B; the GGUF
 #              declares `general.architecture = qwen35`, 64 blocks, 851 tensors.
-#   Engine:    llama.cpp PrismML ternary fork, release prism-b10735-842b188 (was b10685-7dffb15 until 2026-09-24)
+#   Engine:    llama.cpp PrismML ternary fork, release prism-b12303-ba8becb (since 2026-12-06; b12232 from 2026-11-27, b12178 from 2026-11-24, b12128 from 2026-10-31, b10831 from 2026-10-30, b10828 from 2026-10-29, b10826 from 2026-10-28, b10822 from 2026-10-25, b10819 earlier that day, b10787 from 2026-10-20, b10776 from 2026-10-14, b10770 from 2026-10-10, b10754 from 2026-10-06)
 #              (upstream's own linux-cuda-12.8 binary; we patch nothing)
 #   Topology:  Single 3090 — the whole 27B fits one card with room to spare.
 #              No offload, no expert cache, no split tuning.
-#   Drafter:   NONE, AND NONE IS POSSIBLE FROM THIS FILE. Verified in the GGUF:
-#              `qwen35.block_count = 64`, blk indices 0..63, and ZERO nextn/mtp
-#              tensors. ⚠️⚠️ The unsloth GGUFs of this SAME model DO carry a
-#              built-in MTP head at `blk.64.nextn.*` — prism-ml's ternary
-#              conversion dropped it. So "Qwen3.8-27B has MTP" is true of the
-#              model and FALSE of this artifact; every throughput number here is
-#              UN-DRAFTED. An external draft model is the only remaining option
-#              (upstream points at Bonsai-demo); untried.
+#   Drafter:   NONE IN THIS FILE. Verified in the 2.5 GGUF: `qwen35.block_count = 64`,
+#              blk indices 0..63, and ZERO nextn/mtp tensors. PrismML's 2.5 `-mtp`
+#              variant carries its own head: that is the …-ternary-mtp sibling.
+#              Every throughput number here is UN-DRAFTED.
 #   KV:        q8_0 (KV_TYPE). ⭐ MEASURED at 262144: q8_0 uses 17,108 MiB vs
 #              f16's 23,806 — 6.5 GB saved for a 0.2% decode difference (45.71
 #              vs 45.80 tok/s, i.e. noise). q8_0 is this stack's serving floor.
+#              (Measured on Bonsai 2; 2.5 has the same architecture and KV layout.)
 #   Vision:    ✅ available — separate mmproj (Q8_0, 0.63 GB), loaded only for
 #              image input so text-only serving never pays for it.
-#              ⛔ DOWNLOADED BUT NEVER LOADED — vision is UNVALIDATED here.
+#              ✅ verify-full vision 4/4 on ground truth (2026-10-15 on b10776; 2026-10-20 on b10787; 2026-11-24 on b12178 with 2.5).
 #   Max ctx:   262144 — the model's FULL declared context, MEASURED on ONE card.
 #              The whole ladder boots: 32768/65536/98304/131072/196608/262144.
 #   Genesis:   N/A — llama.cpp engine
 #   Status:    🐣 Incubating
 #   Best for:  a 27B-class reasoning model on ONE 24 GB card, at ~1/2.4 the
-#              footprint of the UD-Q4_K_XL sibling (7.2 GB vs 17.6 GB).
+#              footprint of the UD-Q4_K_XL sibling (7.25 GB vs 17.6 GB).
 #   Caveats:
 #     • ⚠️⚠️ STOCK llama.cpp CANNOT RUN THIS FILE, AND FAILS SILENTLY.
 #       Upstream's card: stock "rejects PQ2_0 and PTQ1_0 as unknown types,
@@ -38,13 +36,12 @@
 #       tensors of type 142 — mainline's enum ends at TQ2_0 = 35.
 #       ⛔ NEVER repoint this slug at llama-cpp-local, llamacpp-club3090
 #       or ik-llama. The output would look plausible and be wrong.
-#     • ⚠️⚠️ QUALITY IS UNVERIFIED, AND THE VENDOR'S NUMBER DOESN'T
-#       DESCRIBE THIS FILE. The card claims 84.78 thinking avg (98.2% of
-#       FP16, vs 72.59 for IQ2_XXS) — but measured "with EvalScope +
-#       vLLM on NVIDIA H100", and these packs need the PrismML llama.cpp
-#       fork, not vLLM. So that figure was not demonstrably taken on this
-#       GGUF. No 8-pack has been run here either.
-#     • ⭐⭐ FULL 262144 CONTEXT ON A SINGLE 3090, AND IT IS ~FREE.
+#     • ⚠️⚠️ QUALITY IS UNVERIFIED HERE. PrismML's 2.5 card claims tool
+#       calling level with FP16 (77.2 vs 77.7 over five benchmarks) and big
+#       agentic gains over Bonsai 2 (AppWorld 51.2 -> 90.5, SWE-bench
+#       Verified 60.8 -> 75.6), in thinking mode at xhigh. Those are
+#       PrismML's numbers; no 8-pack has been run on 2.5 here.
+#     • ⭐⭐ FULL 262144 CONTEXT ON A SINGLE 3090, AND IT IS ~FREE (measured on Bonsai 2).
 #       Decode is FLAT across the whole range — 46.15/46.58 tok/s at
 #       32768 vs 45.66/45.28 at 262144, a ~2% difference across an 8x
 #       context increase. Everything is GPU-resident, so unlike the
@@ -59,18 +56,21 @@
 #       therefore defaults to `medium`, NOT to the `low` its sibling
 #       qwen3.8-27b composes use — copying that default here would buy
 #       full xhigh reasoning cost while the config claimed otherwise.
-#     • ⚠️ PACK CHOICE IS UNDETERMINED ON THIS RIG. Upstream also ships
-#       PTQ1_0 (1.75 bpw, 5.95 GB) and the two INVERT by architecture:
-#       PQ2_0 wins decode on H100/A100/Blackwell, PTQ1_0 on Ada and L4.
-#       The 3090 is Ampere-with-GDDR6X and is in neither row. Only PQ2_0
-#       was downloaded; a PTQ1_0 A/B is the obvious next measurement.
+#       ⚠️ On 2.5 (2026-11-24, temperature 0, three reasoning prompts) unset
+#       ran exactly as medium, and low and xhigh both ran 20-60% FEWER
+#       tokens than medium; enable_thinking=false gave no reasoning. So
+#       medium is not the cheap setting on 2.5 by that probe; not changed.
+#     • ⚠️ PACK CHOICE IS UNDETERMINED ON THIS RIG. For 2.5 PrismML names
+#       PTQ1_0 (1.75 bpw, 5.99 GB) the pick on NVIDIA: the faster decode on
+#       every NVIDIA GPU it measured. The 3090 is not among them, and only
+#       PQ2_0 was downloaded; a PTQ1_0 A/B is the obvious next measurement.
 #     • ⚠️ ATTRIBUTION: the ternary kernels, the quantization method and
 #       both packings are prism-ml's work (Apache 2.0). This slug
 #       packages their release binary; it does not originate any of it.
 #       github.com/PrismML-Eng/Bonsai-demo is upstream's stated "source
 #       of truth for running these models" — consult it before tuning.
 # ---------------------------------------------------------------------------
-# Measured 2026-09-18, first boot, in the shipped image:
+# Measured 2026-09-18 on Bonsai 2, first boot, in the shipped image:
 #   loads as `ftype: PQ2_0 - 2.13 bpw (group 128)`; thinking mode works;
 #   71.1 tok/s decode / 350.9 tok/s prompt (llama-cli, 4096 ctx, -ngl 99).
 #   ⚠️ llama-cli's own counter on ONE generation — NOT bench.sh, NOT citable
@@ -82,7 +82,7 @@ services:
     # Digest-pinned, not tag-pinned: tags move, digests do not (#940 precedent).
     # The engine profile (engines/llama-cpp-prism.yml) is authoritative.
     # Image = upstream's linux-cuda-12.8 release tarball + libgomp1, nothing else.
-    image: ${LLAMACPP_PRISM_IMAGE:-ghcr.io/noonghunna/llamacpp-prism@sha256:20c43cb73ad3075cb689770682a7cde3c9dc0df2d16ba585986de9d69ddaec62}
+    image: ${LLAMACPP_PRISM_IMAGE:-ghcr.io/noonghunna/llamacpp-prism@sha256:f52d28619c033334812740944c855e30d940403db276685b5838a9109478ccff}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-prism-qwen38-27b-ternary}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
     # Reap orphaned children — a wedged server otherwise becomes a <defunct>
@@ -108,6 +108,7 @@ services:
       # THINKING knob here would be a no-op that looks like a control. The
       # sibling qwen3.8-27b compose keeps one only as documented back-compat.
       - INSTRUCT
+      - ENABLE_THINKING
       - REASONING
       # Reasoning knobs read by the entrypoint. Bare form on purpose: `- VAR=${VAR:-}`
       # sets them EMPTY-but-present, and an empty budget lands as `--reasoning-budget ''`.
@@ -125,7 +126,19 @@ services:
       # silently buy the most expensive reasoning mode while claiming the cheapest.
       # This is the same class of trap as GLM's reasoning_effort coercion.
       - LLAMA_ARG_CHAT_TEMPLATE_KWARGS=${LLAMA_ARG_CHAT_TEMPLATE_KWARGS:-{"reasoning_effort":"${REASONING_EFFORT:-medium}"}}
-      # Single card by default — the model is 7.21 GB and splitting it across two
+      # ⚠️ Bonsai 2.5's chat template (byte-identical to Bonsai 2's) accepts reasoning_effort
+      # xhigh / medium / low only and RAISES on
+      # anything else: "high" (what Cline, Kilo Code and Open WebUI send by default) or "max" was an
+      # HTTP 500 for every request, and REASONING_EFFORT=high above did it to every request that names
+      # no effort of its own. The server (PrismML #321) replaces any other value, from a request or
+      # from the line above, with the fallback before the template sees it: xhigh, as our other
+      # Qwen3.8 engines run high / max. ⚠️ `none` does NOT turn thinking off on this server: a
+      # top-level `reasoning_effort: "none"` renders exactly the xhigh prompt (measured 2026-10-20),
+      # and a "none" inside chat_template_kwargs is replaced by the fallback. Turn thinking off per
+      # request with chat_template_kwargs {"enable_thinking": false}.
+      - LLAMA_ARG_REASONING_EFFORT_ALLOW=${LLAMA_ARG_REASONING_EFFORT_ALLOW:-xhigh,medium,low}
+      - LLAMA_ARG_REASONING_EFFORT_FALLBACK=${LLAMA_ARG_REASONING_EFFORT_FALLBACK:-xhigh}
+      # Single card by default — the model is 7.25 GB and splitting it across two
       # cards buys nothing but cross-PCIe traffic.
       - CUDA_VISIBLE_DEVICES=${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0}}
     deploy:
@@ -133,7 +146,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${ESTATE_GPUS:-0}']
+              device_ids: ['${ESTATE_GPUS:-${CUDA_VISIBLE_DEVICES:-0}}']
               capabilities: [gpu]
     # ⚠️ The image ENTRYPOINT is ["/app/llama-server"]; this wrapper replaces it and
     # execs the same binary. It exists to resolve the sampler ROW in one place.
@@ -155,22 +168,40 @@ services:
         # ⚠️ INSTRUCT wins if both INSTRUCT and THINKING are set (matches the sibling).
         # ⚠️ Every flag is emitted EXACTLY ONCE. Appending a second copy and relying on
         # llama.cpp's last-wins is DEPRECATED upstream and warns.
+        # ENABLE_THINKING (club-3090's standard switch: true | false) picks the same row: false
+        # selects the INSTRUCT row, true keeps the THINKING row. INSTRUCT / REASONING are this
+        # compose's own names and win when set; a boot note says so when they disagree. (No
+        # THINKING override: THINKING isn't declared here, see environment:, so it never arrives.)
+        case "$${ENABLE_THINKING:-}" in
+          ""|true|false) ;;
+          *) echo "[thinking] ENABLE_THINKING='$${ENABLE_THINKING}' must be true or false." >&2; exit 1 ;;
+        esac
+        if [ "$${ENABLE_THINKING:-}" = false ] && [ -z "$${INSTRUCT:-}" ]; then
+          INSTRUCT=1
+        elif [ "$${ENABLE_THINKING:-}" = true ] && [ -n "$${INSTRUCT:-}" ]; then
+          echo "[thinking] INSTRUCT=$${INSTRUCT} wins over ENABLE_THINKING=true (this compose's own name)" >&2
+        fi
+        if [ -n "$${ENABLE_THINKING:-}" ] && [ -n "$${REASONING:-}" ]; then
+          echo "[thinking] REASONING=$${REASONING} sets --reasoning itself (this compose's own name); ENABLE_THINKING=$${ENABLE_THINKING} picks the sampler row" >&2
+        fi
         if [ -n "$${INSTRUCT:-}" ]; then
           _r="$${REASONING:-off}"; _t="$${TEMP:-$${TEMPERATURE:-0.7}}"
           _p="$${TOP_P:-0.80}";    _pp="$${PRESENCE_PENALTY:-1.5}"; _mp="$${MIN_P:-0.0}"
           echo "[sampler] INSTRUCT row: reasoning=$$_r temp=$$_t top_p=$$_p min_p=$$_mp presence=$$_pp" >&2
         else
           _r="$${REASONING:-on}";  _t="$${TEMP:-$${TEMPERATURE:-1.0}}"
-          # min_p 0.05 on the THINKING row: the Bonsai 2 card and PrismML's own start_llama_server.sh both
-          # pass it ("scored at least as well as 0.0 and followed instructions more reliably"). The base
-          # Qwen3.8-27B card says 0.0, which is why the vLLM/SGLang composes keep 0.0. MIN_P= still wins.
-          _p="$${TOP_P:-0.95}";    _pp="$${PRESENCE_PENALTY:-0.0}"; _mp="$${MIN_P:-0.05}"
+          # min_p 0.0 on the THINKING row: Bonsai 2.5's card and PrismML's Bonsai-demo start script both
+          # pass 0 for 2.5 (the card: "llama.cpp applies min_p=0.05 by default, so pass --min-p 0").
+          # Bonsai 2 ran 0.05 (its card and the same script), which this row passed until 2026-11-24;
+          # the 2.5 GGUF's own general.sampling.min_p still says 0.05. MIN_P= still wins.
+          _p="$${TOP_P:-0.95}";    _pp="$${PRESENCE_PENALTY:-0.0}"; _mp="$${MIN_P:-0.0}"
           echo "[sampler] THINKING row (default): reasoning=$$_r temp=$$_t top_p=$$_p min_p=$$_mp presence=$$_pp" >&2
         fi
         ROW=(--reasoning "$$_r" --temp "$$_t" --top-p "$$_p" --presence-penalty "$$_pp"
              --top-k "$${TOP_K:-20}" --min-p "$$_mp")
         # -- Reasoning knobs: all six --reasoning-* flags reachable ------------------
-        # ⭐ BUDGET 16384 — raised from 8192 (maintainer, 2026-09-19). Method: boots of
+        # ⭐ BUDGET: 32768 today (below). History: 8192 → 16384 (maintainer, 2026-09-19)
+        # → 32768 (2026-10-10). The 16384 evidence, kept for its method — boots of
         # this compose differing ONLY in REASONING_BUDGET; lengths from the server's own
         # /tokenize (the cap is in TOKENS, and math tokenizes nothing like prose);
         # truncation detected by the exhaustion MARKER, never inferred from length;
@@ -217,6 +248,12 @@ services:
         # ⚠️ Does NOT guarantee no truncation at xhigh: a user report in #1027 cites a
         # 170k-token trace on this model. The budget MESSAGE below is what keeps any such
         # truncation visible rather than silent — ship them together, always.
+        # ⭐ 32768 is the SERVER DEFAULT, NOT A CEILING (measured 2026-10-10 on
+        # prism-b10770 with REASONING_BUDGET=64): a request's own
+        # `reasoning_budget_tokens` (or `thinking_budget_tokens`) wins in either
+        # direction — no field -> 68 reasoning tokens + the marker; 512 -> 446
+        # (raised past the default); 16 -> 21 + the marker. So xhigh work can ask for
+        # more per request, and the default only bounds requests that set nothing.
         ROW+=(--reasoning-budget "$${REASONING_BUDGET:-32768}")
         ROW+=(--reasoning-budget-message "$${REASONING_BUDGET_MESSAGE:-[reasoning budget exhausted]}")
         case "$${REASONING_PRESERVE:-}" in
@@ -230,7 +267,7 @@ services:
       - --
     command:
       - '-m'
-      - '/models/qwen3.8-27b-gguf/prism-ternary/Ternary-Bonsai-2-27B-PQ2_0.gguf'
+      - '/models/qwen3.8-27b-gguf/prism-ternary-2.5/Ternary-Bonsai-2.5-27B-PQ2_0.gguf'
       - '--host'
       - '0.0.0.0'
       - '--port'
@@ -289,9 +326,9 @@ services:
       # Vision. The projector is a SEPARATE artifact here (not embedded), and
       # upstream keeps it off the hot path: it is loaded only when an image
       # arrives, so text-only serving costs nothing for it.
-      # ⛔ NEVER LOADED ON THIS RIG — vision is entirely unvalidated.
+      # ✅ Validated: verify-full's vision check passes 4/4 on ground truth (2026-10-15).
       - '--mmproj'
-      - '${MMPROJ:-/models/qwen3.8-27b-gguf/prism-ternary/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf}'
+      - '${MMPROJ:-/models/qwen3.8-27b-gguf/prism-ternary-2.5/Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf}'
       - '-mmdev'
       - '${MMPROJ_DEVICE:-none}'
       # (sampler flags are emitted by the entrypoint wrapper above, exactly once)

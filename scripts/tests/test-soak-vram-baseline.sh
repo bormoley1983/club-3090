@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # test-soak-vram-baseline — the warm-VRAM-baseline anchoring contract (#829).
 #
 # soak-test.sh used to capture its baseline unconditionally at the END of
@@ -18,6 +19,7 @@
 #      never a number — and the verdict is not PASS
 #   4. an all-clean run is byte-identical to the pre-fix behaviour
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -143,7 +145,17 @@ mkdir -p "${BASE_TREE}/scripts/lib"
 # `cat: .../summary.md: No such file or directory` that named neither the cause
 # nor the fix. The have_base guard below did not catch it because it only tests
 # whether `git show` succeeded — which it did, for the two files it knew about.
-for f in soak-test.sh soak-helper.py lib/club-containers.sh; do
+# #1883 made soak-test.sh source lib/engine-auth.sh (and through it engine-kind.sh, listen-scope.sh)
+# and soak-helper.py import lib/engine_http.py. A per-file list missed them and both soak gates went
+# red on master, so the whole of origin/master's scripts/lib comes along now (git archive).
+if ! git archive origin/master scripts/lib 2>/dev/null | tar -x -C "${BASE_TREE}" 2>/dev/null; then
+  echo "SKIP: origin/master:scripts/lib not available — cannot run the byte-identity leg" >&2
+  BASE_TREE=""
+fi
+# preflight.sh too: the base soak-test.sh sources it when present (its thinking-control
+# detection), so without it the base run took a path the new run did not.
+for f in soak-test.sh soak-helper.py preflight.sh; do
+  [[ -n "$BASE_TREE" ]] || break   # lib/ already missing: nothing to write into
   if ! git show "origin/master:scripts/${f}" > "${BASE_TREE}/scripts/${f}" 2>/dev/null; then
     echo "SKIP: origin/master:scripts/${f} not available — cannot run the byte-identity leg" >&2
     BASE_TREE=""
@@ -164,7 +176,9 @@ if [[ -n "$BASE_TREE" ]]; then
     echo "FAIL: base tree INCOMPLETE — origin/master's soak-test.sh sources scripts/${dep}," >&2
     echo "      which this gate does not extract. Add it to the extraction list above." >&2
     exit 1
-  done < <(command grep -oE 'pwd\)/[A-Za-z0-9_./-]+' "${BASE_TREE}/scripts/soak-test.sh" 2>/dev/null | sed 's|pwd)/||')
+  done < <({ command grep -oE 'pwd\)/[A-Za-z0-9_./-]+' "${BASE_TREE}/scripts/soak-test.sh" 2>/dev/null | sed 's|pwd)/||'
+             command grep -oE '\$\{(REPO_ROOT|ROOT_DIR)\}/scripts/[A-Za-z0-9_./-]+' "${BASE_TREE}/scripts/soak-test.sh" 2>/dev/null \
+               | sed -E 's#^\$\{(REPO_ROOT|ROOT_DIR)\}/scripts/##'; } | sort -u)
 fi
 
 soak_stub_start "${PLAN_DIR}/all-clean"

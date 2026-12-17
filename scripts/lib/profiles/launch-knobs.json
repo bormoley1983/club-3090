@@ -1,0 +1,4322 @@
+{
+ "schema_version": 1,
+ "_about": "Launch-knob catalogue (#1465 phase 3a). DESCRIBES the launch settings a user may persist; it changes no launch behaviour. Which slugs read each knob is NOT declared here: scripts/lib/profiles/launch_knobs.py derives it from the compose text and registry-emit.sh --json exposes it per slug as `knobs`. Schema and how to add a knob: launch-knobs.md next to this file. Guard: scripts/tests/test-launch-knobs.sh.",
+ "knobs": {
+  "KV_OFFLOAD_GB": {
+   "status": "first-batch",
+   "description": "Host-RAM KV-cache tier below the GPU pool, in GiB total across all GPUs.",
+   "type": "size_gb",
+   "unit": "GiB",
+   "unset": "off: no host-RAM tier (the default on every compose that reads it)",
+   "engines": [
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ]
+     },
+     "enforced": "boot",
+     "above": 0,
+     "default": "",
+     "every_consumer_contains": [
+      "*[!0-9.]*|.*|*.|*.*.*)"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint KV-offload block: `case \"$$KV_OFFLOAD_GB\" in *[!0-9.]*|.*|*.|*.*.*) exit 1`, i.e. digits with at most one inner dot; then --kv-offloading-size <GiB> --kv-offloading-backend native (RAM only), or a TieringOffloadingSpec with cpu_bytes_to_use = GiB * 2^30 when KV_OFFLOAD_DISK=1"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*OFFLOAD_ARGS=\\(\\)\\s*$",
+       "to": "echo \"\\[kv-offload\\] \\$\\$KV_OFFLOAD_GB GiB host RAM \\(OffloadingConnector",
+       "to_plus": 1,
+       "accept": [
+        "64",
+        "0.5",
+        "128"
+       ],
+       "reject": [
+        "64G",
+        "1.2.3",
+        "-5",
+        ".5",
+        "5."
+       ],
+       "stricter": [
+        "0"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ]
+     },
+     "enforced": "boot",
+     "min": 1.862645149230957,
+     "default": "",
+     "every_consumer_contains": [
+      "*[!0-9.]*|.*|*.|*.*.*)",
+      "* (1 << 30) / 1e9 / 2))"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "command KV-offload block: the same number check as vLLM, then --hicache-size int(GiB * 2^30 / 1e9 / 2) GB PER GPU and exit 1 when that is under 1 (so the total must be >= 2e9 / 2^30 = 1.8626 GiB on these 2-GPU composes); adds --enable-hierarchical-cache --mamba-max-states-per-path 1"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*OFFLOAD_ARGS=\\(\\)\\s*$",
+       "to": "echo \"\\[kv-offload\\] \\$\\$KV_OFFLOAD_GB GiB host RAM \\(HiCache",
+       "to_plus": 1,
+       "accept": [
+        "64",
+        "2",
+        "1.9"
+       ],
+       "reject": [
+        "1",
+        "1.8",
+        "0",
+        "64G",
+        "1.2.3",
+        "-5"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "PYTORCH_CUDA_ALLOC_CONF",
+     "effect": "vLLM: dropped whenever the tier is on, because vLLM rejects a KV connector with expandable_segments:True",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint unsets PYTORCH_CUDA_ALLOC_CONF inside the KV_OFFLOAD_GB branch"
+     }
+    },
+    {
+     "knob": "RADIX_EVICTION_POLICY",
+     "effect": "SGLang: defaults to slru while the tier is on; an explicit value wins",
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "adds --radix-eviction-policy slru only when RADIX_EVICTION_POLICY is empty"
+     }
+    },
+    {
+     "knob": "KV_OFFLOAD_DIR",
+     "effect": "host directory mounted at /kv-offload for the disk tier (default: <data dir>/kv-offload, i.e. ~/.local/share/club-3090/kv-offload or CLUB3090_DATA_DIR, from the launchers; the repo's gitignored kv-offload/ from a raw docker compose up)",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "volumes: ${KV_OFFLOAD_DIR:-${CLUB3090_DATA_DIR:-../../../../../..}/kv-offload}:/kv-offload"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "Only the dual MTP composes read it. On the vLLM DFlash tiers the same connector stores every block and never serves one back (write-only, dual-superfast measured 0 hits), so it is deliberately not wired there; SGLang DFlash2 and multi-N composes are not probed.",
+     "source": {
+      "file": "scripts/tests/test-kv-offload-knob.sh",
+      "what": "header rationale, and the arm that fails any other compose carrying OFFLOAD_ARGS"
+     }
+    },
+    {
+     "text": "Pinned at boot: vLLM reserves the whole tier even when idle, and SGLang's host use runs above the setting (64 -> 74 GiB measured). Size it above the GPU KV pool; a smaller tier only mirrors what the GPU already holds.",
+     "source": {
+      "file": "docs/engines/SGLANG.md",
+      "what": "HiCache trap table; the vLLM sizing note is in the vLLM compose's KV-offload comment"
+     }
+    },
+    {
+     "text": "switch.sh refuses a value the host can't hold before the running slug is torn down: tier x 1.0 (vLLM) or x 74/64 (SGLang) + 28 GiB must fit in MemTotal, and on vLLM the tier must also fit in the host /dev/shm, which holds it (ipc: host; by default half of RAM, so 64 does not fit a 128 GB host). A global value applies to every reader, so on a small-RAM rig it makes every such launch refuse; a per-slug value or a shell export overrides it.",
+     "source": {
+      "file": "scripts/lib/launch_settings.py",
+      "what": "ram_error() and shm_error() (#1503), called by the resolver's check (switch.sh check_variant) and by switch.sh --set"
+     }
+    }
+   ]
+  },
+  "KV_OFFLOAD_DISK": {
+   "status": "first-batch",
+   "description": "Adds a disk tier below the host-RAM KV tier, at /kv-offload (KV_OFFLOAD_DIR on the host).",
+   "type": "bool",
+   "unset": "0: no disk tier",
+   "engines": [
+    "qengine",
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "sglang",
+       "vllm"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "0",
+      "1"
+     ],
+     "spelling": {
+      "on": "1",
+      "off": "0"
+     },
+     "default": "0",
+     "every_consumer_contains": [
+      "case \"$${KV_OFFLOAD_DISK:-0}\" in",
+      "[ \"$${KV_OFFLOAD_DISK:-0}\" = \"1\" ] && [ -z \"$${KV_OFFLOAD_GB:-}\" ]"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "`case \"$${KV_OFFLOAD_DISK:-0}\" in 0|1) ;; *) exit 1`, then exit 1 when it is 1 and KV_OFFLOAD_GB is empty; the SGLang dual MTP composes carry the same two lines"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*OFFLOAD_ARGS=\\(\\)\\s*$",
+       "to": "echo \"\\[kv-offload\\] \\$\\$KV_OFFLOAD_GB GiB host RAM \\(OffloadingConnector",
+       "to_plus": 1,
+       "accept": [
+        {
+         "KV_OFFLOAD_DISK": "0"
+        },
+        {
+         "KV_OFFLOAD_DISK": "1",
+         "KV_OFFLOAD_GB": "64"
+        },
+        {
+         "KV_OFFLOAD_DISK": "0",
+         "KV_OFFLOAD_GB": "64"
+        }
+       ],
+       "reject": [
+        {
+         "KV_OFFLOAD_DISK": "1"
+        },
+        {
+         "KV_OFFLOAD_DISK": "yes",
+         "KV_OFFLOAD_GB": "64"
+        },
+        {
+         "KV_OFFLOAD_DISK": "true",
+         "KV_OFFLOAD_GB": "64"
+        },
+        {
+         "KV_OFFLOAD_DISK": "2",
+         "KV_OFFLOAD_GB": "64"
+        }
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*OFFLOAD_ARGS=\\(\\)\\s*$",
+       "to": "echo \"\\[kv-offload\\] \\$\\$KV_OFFLOAD_GB GiB host RAM \\(HiCache",
+       "to_plus": 1,
+       "accept": [
+        {
+         "KV_OFFLOAD_DISK": "0"
+        },
+        {
+         "KV_OFFLOAD_DISK": "1",
+         "KV_OFFLOAD_GB": "64"
+        }
+       ],
+       "reject": [
+        {
+         "KV_OFFLOAD_DISK": "1"
+        },
+        {
+         "KV_OFFLOAD_DISK": "on",
+         "KV_OFFLOAD_GB": "64"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "0",
+      "1"
+     ],
+     "spelling": {
+      "on": "1",
+      "off": "0"
+     },
+     "default": "0",
+     "every_consumer_contains": [
+      "case \"$${KV_OFFLOAD_DISK:-0}\" in",
+      "_disk_args+=(--disk-cache /kv-offload/qengine-"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "`case \"$${KV_OFFLOAD_DISK:-0}\" in 0|1) ;; *) exit 1`; 1 adds `--disk-cache /kv-offload/qengine-<model>` (qengine-qwen3.8-27b, and qengine-qwen3.8-flash-next from QEngine 1.3.5.3). QEngine's host-RAM archive (QE_KV_ARCHIVE_GB / FLASH_KV_ARCHIVE_GB) is on by default, so the disk tier needs no KV_OFFLOAD_GB"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_disk_args=\\(\\)\\s*$",
+       "to": "^\\s*_args\\+=\\( \"\\$\\$\\{_disk_args\\[@\\]\\}\" \\)\\s*$",
+       "accept": [
+        {
+         "KV_OFFLOAD_DISK": "0"
+        },
+        {
+         "KV_OFFLOAD_DISK": "1"
+        }
+       ],
+       "reject": [
+        {
+         "KV_OFFLOAD_DISK": "yes"
+        },
+        {
+         "KV_OFFLOAD_DISK": "true"
+        },
+        {
+         "KV_OFFLOAD_DISK": "2"
+        }
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml",
+       "from": "^\\s*_disk_args=\\(\\)\\s*$",
+       "to": "^\\s*_args\\+=\\( \"\\$\\$\\{_disk_args\\[@\\]\\}\" \\)\\s*$",
+       "accept": [
+        {
+         "KV_OFFLOAD_DISK": "0"
+        },
+        {
+         "KV_OFFLOAD_DISK": "1"
+        }
+       ],
+       "reject": [
+        {
+         "KV_OFFLOAD_DISK": "yes"
+        },
+        {
+         "KV_OFFLOAD_DISK": "true"
+        },
+        {
+         "KV_OFFLOAD_DISK": "2"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "requires": [
+    {
+     "when": {
+      "equals": "1"
+     },
+     "knob": "KV_OFFLOAD_GB",
+     "then": "set",
+     "match": {
+      "engine": [
+       "sglang",
+       "vllm"
+      ]
+     },
+     "why": "every disk read stages through the RAM tier",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "\"[kv-offload] KV_OFFLOAD_DISK=1 needs KV_OFFLOAD_GB\" then exit 1 (same on the SGLang dual MTP composes)"
+     }
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "KV_OFFLOAD_DIR",
+     "effect": "the host directory behind /kv-offload (default <data dir>/kv-offload, on your home filesystem unless CLUB3090_DATA_DIR says otherwise); files there are written by root in the container",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "volumes line and the KV_OFFLOAD_DISK comment in the entrypoint"
+     }
+    },
+    {
+     "knob": "KV_OFFLOAD_DISK_GB",
+     "effect": "SGLang only: optional cap; there is no cap otherwise",
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE is exported only when KV_OFFLOAD_DISK_GB is set"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "Uncapped by default, by maintainer decision (discussion #1419): never invent a default cap. vLLM's fs tier grows until the disk is full; SGLang's is capped only by KV_OFFLOAD_DISK_GB and always keeps 20 GiB free.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "\"the fs tier has NO size cap - it grows until the disk is full\"; the SGLang compose exports SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE=20Gi"
+     }
+    },
+    {
+     "text": "SGLang writes about one file per token per GPU (a 40K session is ~89K files) and switches storage prefetch to wait_complete, because the default timeout silently re-prefilled every disk hit on a large directory.",
+     "source": {
+      "file": "docs/engines/SGLANG.md",
+      "what": "Disk tier paragraph (2026-09-25 measurements)"
+     }
+    },
+    {
+     "text": "On QEngine it turns on QEngine's own disk cache: a second tier under its host-RAM archive that survives restarts (the 27B, and Flash-Next from 1.3.5.3, an upstream-experimental build). A conversation is saved after 120 s idle, at shutdown, and whenever it leaves VRAM (Flash-Next: at most once a minute, and only from 2,048 tokens), and a returning one is copied back instead of recomputed. A new conversation with the same system prompt reads the part up to that prompt's end. Reuse is at checkpoints, not at any shared prefix. On 1.3.4.3 a conversation that came from the 27B's cache was saved with its own end only; 1.3.5 keeps the checkpoint (bpx03/QEngine#14).",
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "KV_OFFLOAD_DISK comment in the knob list"
+     }
+    }
+   ]
+  },
+  "KV_OFFLOAD_DISK_GB": {
+   "status": "first-batch",
+   "description": "Caps the disk KV tier (SGLang, QEngine), in whole GiB total across both GPUs.",
+   "type": "int",
+   "unit": "GiB",
+   "unset": "SGLang: no cap (the disk tier grows until only 20 GiB of the volume is free); QEngine: its own default, 200 GiB",
+   "engines": [
+    "qengine",
+    "sglang"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ]
+     },
+     "enforced": "boot",
+     "min": 1,
+     "default": "",
+     "every_consumer_contains": [
+      "case \"$$KV_OFFLOAD_DISK_GB\" in",
+      "[ \"$${KV_OFFLOAD_DISK:-0}\" = \"1\" ] || {",
+      "KV_OFFLOAD_DISK_GB * 1024 / 2 ))Mi"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "`case \"$$KV_OFFLOAD_DISK_GB\" in *[!0-9]*|0) exit 1`; exit 1 unless KV_OFFLOAD_DISK=1; SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = GiB * 1024 / 2 Mi per GPU"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*OFFLOAD_ARGS=\\(\\)\\s*$",
+       "to": "echo \"\\[kv-offload\\] \\$\\$KV_OFFLOAD_GB GiB host RAM \\(HiCache",
+       "to_plus": 1,
+       "env": {
+        "KV_OFFLOAD_GB": "64",
+        "KV_OFFLOAD_DISK": "1"
+       },
+       "accept": [
+        "3",
+        "100"
+       ],
+       "reject": [
+        "0",
+        "2.5",
+        "3G",
+        "-1",
+        {
+         "KV_OFFLOAD_DISK_GB": "3",
+         "KV_OFFLOAD_DISK": "0"
+        }
+       ],
+       "stricter": [
+        "00"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ]
+     },
+     "enforced": "boot",
+     "min": 1,
+     "default": "",
+     "every_consumer_contains": [
+      "case \"$$KV_OFFLOAD_DISK_GB\" in",
+      "[ \"$${KV_OFFLOAD_DISK:-0}\" = \"1\" ] || {",
+      "--disk-cache-gb \"$$KV_OFFLOAD_DISK_GB\""
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "`case \"$$KV_OFFLOAD_DISK_GB\" in *[!0-9]*|0) exit 1`; exit 1 unless KV_OFFLOAD_DISK=1; then `--disk-cache-gb <GiB>`, which QEngine reads as GiB (x 2^30) in total"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_disk_args=\\(\\)\\s*$",
+       "to": "^\\s*_args\\+=\\( \"\\$\\$\\{_disk_args\\[@\\]\\}\" \\)\\s*$",
+       "env": {
+        "KV_OFFLOAD_DISK": "1"
+       },
+       "accept": [
+        "3",
+        "100"
+       ],
+       "reject": [
+        "0",
+        "2.5",
+        "3G",
+        "-1",
+        {
+         "KV_OFFLOAD_DISK_GB": "3",
+         "KV_OFFLOAD_DISK": "0"
+        }
+       ],
+       "stricter": [
+        "00"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml",
+       "from": "^\\s*_disk_args=\\(\\)\\s*$",
+       "to": "^\\s*_args\\+=\\( \"\\$\\$\\{_disk_args\\[@\\]\\}\" \\)\\s*$",
+       "env": {
+        "KV_OFFLOAD_DISK": "1"
+       },
+       "accept": [
+        "3",
+        "100"
+       ],
+       "reject": [
+        "0",
+        "2.5",
+        "3G",
+        "-1",
+        {
+         "KV_OFFLOAD_DISK_GB": "3",
+         "KV_OFFLOAD_DISK": "0"
+        }
+       ],
+       "stricter": [
+        "00"
+       ]
+      }
+     ]
+    }
+   ],
+   "requires": [
+    {
+     "when": "set",
+     "knob": "KV_OFFLOAD_DISK",
+     "then": {
+      "equals": "1"
+     },
+     "why": "it caps the disk tier, which is off unless KV_OFFLOAD_DISK=1",
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "\"KV_OFFLOAD_DISK_GB is set but KV_OFFLOAD_DISK is not 1\" then exit 1"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "vLLM has no equivalent: its fs tier cannot be capped, so no vLLM compose reads this knob.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "KV_OFFLOAD_DISK comment: the fs tier has NO size cap"
+     }
+    },
+    {
+     "text": "Split evenly per GPU and enforced per model directory; measured 1.43 GiB per GPU under a 1.5 GiB-per-GPU cap after 3 sessions, LRU eviction.",
+     "source": {
+      "file": "docs/engines/SGLANG.md",
+      "what": "Disk tier paragraph"
+     }
+    },
+    {
+     "text": "On QEngine it is `--disk-cache-gb`: oldest files are removed first to stay under it. The 27B keeps no free-space margin of its own, so the cap is the only limit there; Flash-Next also keeps 1 GB of the disk free.",
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "KV_OFFLOAD_DISK_GB comment in the knob list"
+     }
+    }
+   ]
+  },
+  "CONTEXT": {
+   "status": "candidate",
+   "description": "The engine's context capacity (--max-context; Strata: setup's --context): the KV/state ceiling every request shares.",
+   "type": "int",
+   "unset": "the launcher's default for the slug's compose: 131072 (Strata's Flash-Next and the GLM-5.3-Flash Maya composes), 262144 (Strata's Inkling-2-Mini), 65536 (DeepSeek-V4.1-Flash), 204800 (MiniMax-M3.1-Flash)",
+   "engines": [
+    "strata"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): CONTEXT must be a whole number >= 4096 or the boot exits 2; setup owns the value itself (it sizes the KV and expert cache from it) and re-runs when it changes"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "inkling-2-mini"
+      ],
+      "compose_contains": "strata-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (the same check for every family); for Inkling-2-Mini, Strata's setup passes it to strata-inkling as --max-context, and engine 0.1.66+ maps the KV past what VRAM holds into host RAM"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/inkling-2-mini/strata/compose/single/strata-sq20/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "262144"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ],
+      "compose_contains": "strata-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (the same check for every family); for Qwen4-35B-A3B, Strata's setup writes it into the run config as --max-ctx (the .strata build on strata-q4-lite) or --max-context (the GGUF build on the Strata engine)"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen4-35b-a3b/strata/compose/single/strata-balanced/mtp.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate",
+        "qwen4-35b-a3b"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "262144"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "glm-5.3-flash"
+      ]
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/glm-5.3-flash/strata-maya/compose/dual/maya-m/base.yml",
+       "program": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "deepseek-v4.1-flash-1017"
+      ]
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/ud-iq3-s/base.yml",
+       "program": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "minimax-m3.1-flash"
+      ]
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/minimax-m3.1-flash/strata-maya/compose/dual/maya-s/dspark.yml",
+       "program": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072",
+        "204800"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "hy4-flash"
+      ]
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/hy4-flash/strata-maya/compose/dual/maya-l/mtp.yml",
+       "program": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072",
+        "204800"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "inkling-2-mini"
+      ],
+      "compose_contains": "ik2-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/inkling-2-mini/strata-maya/launcher/ik2_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/inkling-2-mini/strata-maya/compose/single/unsloth-ud-q4kxl/dspark.yml",
+       "program": "models/inkling-2-mini/strata-maya/launcher/ik2_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072",
+        "262144"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ],
+      "compose_contains": "q4-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "min": 4096,
+     "source": {
+      "file": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+      "what": "context(): CONTEXT must be a whole number >= 4096 or the boot exits 2 (settings() calls it, so a bad value stops before the SHA-256 check); the prepare script writes it into the run config's engine args as --max-context"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen4-35b-a3b/strata-maya/compose/single/unsloth-ud-q4kxl/mtp.yml",
+       "program": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "4096",
+        "65536",
+        "131072",
+        "262144"
+       ],
+       "reject": [
+        "0",
+        "4095",
+        "-1",
+        "x",
+        "64K"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "ROPE_SCALING",
+     "effect": "Strata: past the model's trained 262144 setup resolves yarn from CONTEXT unless ROPE_SCALING / ROPE_SCALE say otherwise",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): the rope pair derives its factor from CONTEXT (ctx / 262144, min 1) exactly as setup does"
+     }
+    }
+   ]
+  },
+  "ENABLE_THINKING": {
+   "status": "first-batch",
+   "description": "Server-default thinking mode for requests that don't set their own.",
+   "type": "bool",
+   "unset": "the compose default: true on the Qwen3.8 family and Nemotron, false on vllm/thinkingcap-dual-w4a8; Strata: thinking on (the template's default); QEngine: true (--think 1); Project Maya: thinking on (effort max on GLM-5.3-Flash, high on DeepSeek-V4.1-Flash; auto on MiniMax-M3.1-Flash, where the model decides); llama.cpp: the compose's own default row (thinking on Qwen3.8-27B, MiMo and Qwen3.6-35B-A3B; instruct on Qwen3.8-Flash-Next and Gemma-4-12B)",
+   "engines": [
+    "llamacpp",
+    "qengine",
+    "sglang",
+    "strata",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "nemotron-3-puzzle-75b",
+       "qwen3.8-flash-next",
+       "nanbeige4.3-33b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "true",
+     "every_consumer_contains": [
+      "\"enable_thinking\": ${ENABLE_THINKING:-true}"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-chat-template-kwargs '{\"enable_thinking\": ${ENABLE_THINKING:-true}, ...}': the value is spliced into the JSON as a bare literal, so only true|false make valid JSON (issue #1465 gotcha 6: `on` stops vLLM from starting); the entrypoint picks the thinking sampler row only on the exact string true"
+     },
+     "checks": [
+      {
+       "kind": "json_line",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "line": "\"enable_thinking\": \\$\\{ENABLE_THINKING",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "off"
+       ],
+       "stricter": [
+        "1",
+        "0"
+       ]
+      },
+      {
+       "kind": "json_line",
+       "compose": "models/nemotron-3-puzzle-75b/vllm/compose/dual/w4a16/turbo.yml",
+       "line": "\"enable_thinking\": \\$\\{ENABLE_THINKING",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True"
+       ],
+       "stricter": [
+        "1"
+       ]
+      },
+      {
+       "kind": "json_line",
+       "compose": "models/nanbeige4.3-33b/vllm/compose/dual/autoround-int4/fp8.yml",
+       "line": "\"enable_thinking\": \\$\\{ENABLE_THINKING",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True"
+       ],
+       "stricter": [
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "thinkingcap-27b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "false",
+     "source": {
+      "file": "models/thinkingcap-27b/vllm/compose/dual/w4a16/w4a8.yml",
+      "what": "--default-chat-template-kwargs '{\"enable_thinking\": ${ENABLE_THINKING:-false}}' (JSON splice, default off)"
+     },
+     "checks": [
+      {
+       "kind": "json_line",
+       "compose": "models/thinkingcap-27b/vllm/compose/dual/w4a16/w4a8.yml",
+       "line": "\"enable_thinking\": \\$\\{ENABLE_THINKING",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True"
+       ],
+       "stricter": [
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "nanbeige4.3-33b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "true",
+     "every_consumer_contains": [
+      "\\\"enable_thinking\\\": $$_think"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "_think=\"${ENABLE_THINKING:-true}\" is spliced bare into the JSON of --default-chat-template-kwargs, so a non-JSON value makes that argument invalid JSON (how SGLang then reacts is not measured here); the sampler row is the thinking one only on the exact string true"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_think=\"\\$\\{ENABLE_THINKING",
+       "to": "^\\s*--preferred-sampling-params",
+       "emit": "${SAMPLER[1]}",
+       "json": true,
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True"
+       ],
+       "stricter": [
+        "1",
+        "0"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "false -> \"reasoning_effort\": \"none\" in Strata's run config (thinking off for requests that don't ask for it); true leaves the template's default; anything else exits 2 before setup"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "glm-5.3-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+      "what": "false -> \"reasoning_effort\": \"none\" in maya.json (Maya's server closes the thinking block; wins over REASONING_EFFORT with a note); true leaves the effort; anything else stops the boot"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/glm-5.3-flash/strata-maya/compose/dual/maya-s/base.yml",
+       "program": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "deepseek-v4.1-flash-1017"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+      "what": "false -> \"reasoning_effort\": \"none\" in maya-ds4.json (DeepSeek's template answers in chat mode; wins over REASONING_EFFORT with a note); true leaves the effort; anything else stops the boot"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/ista-iq2-xxs/dspark.yml",
+       "program": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-27b/llama-cpp/compose/single/unsloth-iq4xs/q4kv-vision.yml",
+      "what": "the entrypoint maps it onto the compose's own row switch: false selects the INSTRUCT row (as INSTRUCT=1: --reasoning off and the instruct sampler), true keeps the THINKING row (the default); any other value stops the boot. INSTRUCT / REASONING win when set, and THINKING too where the compose declares it (not the two prism composes), with a boot note"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/llama-cpp/compose/single/unsloth-iq4xs/q4kv-vision.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "1"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/llama-cpp-prism/compose/single/prism-ternary-pq2/ternary.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/llamacpp-club3090/compose/dual/unsloth-ud-q4kxl/moecache.yml",
+      "what": "the entrypoint maps it onto the compose's own row switch: true selects the thinking row (as THINKING=1: --reasoning on and the thinking sampler), false keeps the instruct row (the default); any other value stops the boot. THINKING / REASONING win when set, with a boot note"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/llamacpp-club3090/compose/dual/unsloth-ud-q4kxl/moecache.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "mimo-v2.6-9b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/mimo-v2.6-9b/llama-cpp/compose/single/bartowski-q8/full-vision.yml",
+      "what": "the entrypoint maps it onto the compose's own row switch: false selects the INSTRUCT row, true keeps the THINKING row (the default); any other value stops the boot. INSTRUCT / THINKING / REASONING win when set, with a boot note"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/mimo-v2.6-9b/llama-cpp/compose/single/bartowski-q8/full-vision.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "gemma-4-12b"
+      ]
+     },
+     "enforced": "unverified",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "false",
+     "source": {
+      "file": "models/gemma-4-12b/llama-cpp/compose/single/unsloth-q8kxl/base.yml",
+      "what": "--reasoning ${REASONING:-${ENABLE_THINKING:-false}} on the command line, with no shell to check it. llama-server reads --reasoning as a bool (on / off / true / false / 1 / 0 / enabled / disabled, or auto: common/arg.cpp is_truthy / is_falsey at b11669) and refuses anything else at boot (measured 2026-10-17 on all three pinned llama.cpp images); REASONING, the compose's own name, wins when set"
+     },
+     "checks": [
+      {
+       "kind": "passthrough",
+       "compose": "models/gemma-4-12b/llama-cpp/compose/single/unsloth-q8kxl/base.yml",
+       "line": "--reasoning \\$\\{REASONING:-\\$\\{ENABLE_THINKING:-false\\}\\}",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "qwen3.6-35b-a3b"
+      ]
+     },
+     "enforced": "unverified",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "true",
+     "source": {
+      "file": "models/qwen3.6-35b-a3b/llama-cpp/compose/dual/morikomorizz-q6kp/mtp.yml",
+      "what": "--reasoning ${REASONING:-${ENABLE_THINKING:-true}} on the command line, with no shell to check it. llama-server reads --reasoning as a bool (on / off / true / false / 1 / 0 / enabled / disabled, or auto: common/arg.cpp is_truthy / is_falsey at b11669) and refuses anything else at boot (measured 2026-10-17 on all three pinned llama.cpp images); REASONING, the compose's own name, wins when set"
+     },
+     "checks": [
+      {
+       "kind": "passthrough",
+       "compose": "models/qwen3.6-35b-a3b/llama-cpp/compose/dual/morikomorizz-q6kp/mtp.yml",
+       "line": "--reasoning \\$\\{REASONING:-\\$\\{ENABLE_THINKING:-true\\}\\}",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "minimax-m3.1-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+      "what": "false -> \"reasoning_effort\": \"none\" in maya-mm3.json (thinking off; wins over REASONING_EFFORT with a note); true leaves the effort; anything else stops the boot"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/minimax-m3.1-flash/strata-maya/compose/dual/maya-s/dspark.yml",
+       "program": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "hy4-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+      "what": "false -> \"reasoning_effort\": \"none\" in maya-hy4.json (thinking off; wins over REASONING_EFFORT with a note); true leaves the effort; anything else stops the boot"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/hy4-flash/strata-maya/compose/dual/maya-l/mtp.yml",
+       "program": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ],
+      "compose_contains": "q4-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+      "what": "false -> \"reasoning_effort\": \"off\" in maya-qwen4.json (Qwen4's thinking-off level; wins over REASONING_EFFORT with a note); true leaves the effort; anything else stops the boot"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen4-35b-a3b/strata-maya/compose/single/unsloth-ud-q4kxl/mtp.yml",
+       "program": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "off",
+        "no",
+        "1",
+        "TRUE"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next",
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "true",
+     "every_consumer_contains": [
+      "_think=\"$${ENABLE_THINKING:-true}\""
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "`case \"$$_think\" in true) _args+=(--think 1) ;; false) _args+=(--think 0) ;; *) exit 1`, passed through QE_EXTRA_ARGS to QEngine's server/app.py, whose --think is the enable_thinking default for requests that set none (a request's chat_template_kwargs or Anthropic thinking.type wins); the Flash-Next compose carries the same lines; so do the Qwen4-35B-A3B composes (QEngine 1.7.0 on)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_think=\"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*echo \"\\[thinking\\] default enable_thinking=",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True",
+        "1",
+        "yes",
+        "off"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml",
+       "from": "^\\s*_think=\"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*echo \"\\[thinking\\] default enable_thinking=",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True",
+        "1",
+        "yes",
+        "off"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/single/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*_think=\"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*echo \"\\[thinking\\] default enable_thinking=",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True",
+        "1",
+        "yes",
+        "off"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/dual/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*_think=\"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*echo \"\\[thinking\\] default enable_thinking=",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True",
+        "1",
+        "yes",
+        "off"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen4-35b-a3b/llama-cpp/compose/dual/unsloth-ud-q4km/base.yml",
+      "what": "the entrypoint maps it onto the compose's own row switch: false selects the INSTRUCT row (the instruct sampler, NO --reasoning flag), true keeps the THINKING row — the DEFAULT on this model (its GGUF carries general.sampling.* = the thinking row and its default effort is high), unlike the Flash-Next slugs, which ship instruct; any other value stops the boot. INSTRUCT / THINKING are the compose's own names and win when set, with a boot note. ⚠️ ENABLE_THINKING=false selects only the SAMPLER row: thinking on/off itself is per-request (chat_template_kwargs), because a server-side reasoning switch paired with a per-request effort makes this template raise."
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/llama-cpp/compose/dual/unsloth-ud-q4km/base.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "yes",
+        "True",
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "true",
+      "false"
+     ],
+     "spelling": {
+      "on": "true",
+      "off": "false"
+     },
+     "default": "true",
+     "every_consumer_contains": [
+      "case \"$${ENABLE_THINKING:-true}\" in"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "`case \"$${ENABLE_THINKING:-true}\" in true) ... false) ... *) exit 1`: true sends REASONING_EFFORT as the default effort and the model card's thinking sampler row, false sends reasoning_effort off and the instruct row (--override-generation-config); a request's own reasoning_effort / chat_template_kwargs win."
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*case \"\\$\\$\\{ENABLE_THINKING",
+       "to": "^\\s*esac\\s*$",
+       "accept": [
+        "true",
+        "false"
+       ],
+       "reject": [
+        "on",
+        "True",
+        "1",
+        "yes",
+        "off"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "Qwen3.8 family (vLLM and SGLang): false makes the effort default inert, because the chat template reads reasoning_effort only when thinking is on",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+      "what": "the effort branch sits inside {%- if enable_thinking is undefined or enable_thinking is true %}"
+     }
+    },
+    {
+     "knob": "TEMP",
+     "effect": "Qwen3.8 family: selects the model-card sampler row (thinking 1.0/0.95/0.0 vs instruct 0.7/0.80/1.5 for temp/top_p/presence); an explicit TEMP, TOP_P or PRESENCE_PENALTY still wins",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "\"Sampler follows the reasoning mode\" block in the entrypoint"
+     }
+    },
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "Strata: false writes reasoning_effort none into its config, and wins over a REASONING_EFFORT that is also set (a line says so at boot)",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): ENABLE_THINKING=false sets reasoning_effort to none, with a note when REASONING_EFFORT named a level"
+     }
+    },
+    {
+     "knob": "INSTRUCT / THINKING / REASONING",
+     "effect": "llama.cpp composes: these are the compose's own names for the same switch and win when set (a saved REASONING=on beats ENABLE_THINKING=false); the entrypoint prints a note when they disagree",
+     "source": {
+      "file": "models/qwen3.8-27b/llama-cpp/compose/single/unsloth-iq4xs/q4kv-vision.yml",
+      "what": "the [thinking] notes before the row selection"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "SGLang with false: thinking goes off but the engine keeps serving the thinking sampler row from generation_config.json; clients must send temperature/top_p/presence_penalty to get the instruct row.",
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "the [sampler] warning printed on the instruct branch"
+     }
+    },
+    {
+     "text": "The per-model thinking pin (CLUB3090_THINKING_<MODEL> = on|off) is a resolver layer between the slug's own value and the global one: on -> true, off -> false. It reaches only the slugs of that model whose compose reads ENABLE_THINKING; on the others (the llama.cpp Qwen3.8 composes use REASONING=on|off instead) switch.sh warns that it has no effect.",
+     "source": {
+      "file": "scripts/lib/launch_settings.py",
+      "what": "PIN_VALUES and the `model pin` layer in resolve()"
+     }
+    }
+   ]
+  },
+  "REASONING_EFFORT": {
+   "status": "first-batch",
+   "description": "Server-default reasoning effort for requests that don't send their own.",
+   "type": "enum",
+   "unset": "the compose default: low (Qwen3.8 vLLM/SGLang/QEngine, Inkling-Small), medium (Qwen3.8 llama.cpp), max (GLM-5.3-Flash); Strata: the template's own default (xhigh); Project Maya: max for GLM-5.3-Flash (the launcher's default, as the other GLM-5.3-Flash slugs), high for DeepSeek-V4.1-Flash (Maya's own), auto for MiniMax-M3.1-Flash (Maya's own: its adaptive thinking)",
+   "engines": [
+    "llamacpp",
+    "qengine",
+    "sglang",
+    "strata",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ],
+      "compose_contains": "qwen38-reasoning-effort-template/chat_template.jinja"
+     },
+     "enforced": "request",
+     "values": [
+      "low",
+      "medium",
+      "xhigh",
+      "high",
+      "minimal",
+      "max"
+     ],
+     "aliases": {
+      "high": "xhigh",
+      "max": "xhigh",
+      "minimal": "low"
+     },
+     "default": "low",
+     "every_consumer_contains": [
+      "\"reasoning_effort\": \"${REASONING_EFFORT:-low}\""
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "spliced unvalidated into --default-chat-template-kwargs as \"reasoning_effort\": \"${REASONING_EFFORT:-low}\"; the mounted patched template maps high/max -> xhigh and minimal -> low and raises on anything else at render, so a bad default boots fine and then fails every request that sends no effort of its own (HTTP 400)"
+     },
+     "evidence": [
+      {
+       "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+       "contains": "{%- if resolved_reasoning_effort == 'high' %}"
+      },
+      {
+       "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+       "contains": "{%- if resolved_reasoning_effort == 'minimal' %}"
+      },
+      {
+       "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+       "contains": "{%- elif resolved_reasoning_effort == 'max' %}"
+      },
+      {
+       "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+       "contains": "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+      }
+     ],
+     "checks": [
+      {
+       "kind": "json_line",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "line": "\"reasoning_effort\": \"\\$\\{REASONING_EFFORT",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh",
+        "high",
+        "minimal",
+        "max"
+       ],
+       "reject": [
+        "none",
+        "HIGH",
+        "extreme"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "low",
+      "medium",
+      "xhigh"
+     ],
+     "default": "low",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in low|medium|xhigh) : ;;"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "`case \"$$_reff\" in low|medium|xhigh) : ;; *) exit 1`; passed as default_reasoning_effort, not reasoning_effort, because SGLang <= 0.5.20 lets a default reasoning_effort override the request's (sglang#38104). Stricter than vLLM: high/minimal/max are refused at boot although the same template would map them"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_reff=\"\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh"
+       ],
+       "reject": [
+        "high",
+        "max",
+        "minimal",
+        "none",
+        "LOW"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b"
+      ],
+      "compose_contains": "ghcr.io/syv-ai/hyperqwen"
+     },
+     "enforced": "boot",
+     "values": [
+      "low",
+      "medium",
+      "xhigh"
+     ],
+     "default": "low",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in low|medium|xhigh) : ;;"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm-hyperqwen/compose/single/hyperqwen-w4a16/dflash2.yml",
+      "what": "`case \"$$_reff\" in low|medium|xhigh) : ;; *) exit 1`, then passed as --default-chat-template-kwargs {\"reasoning_effort\": ...} through HyperQwen's EXTRA_ARGS. HyperQwen serves its own hardened copy of the checkpoint's template (default xhigh; it maps minimal -> low and high/max -> xhigh). Stricter than the template, as the SGLang slugs are: the boot takes only the three efforts it acts on"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm-hyperqwen/compose/single/hyperqwen-w4a16/dflash2.yml",
+       "from": "^\\s*_reff=\"\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh"
+       ],
+       "reject": [
+        "high",
+        "max",
+        "minimal",
+        "none",
+        "LOW"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "inkling-2-mini"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in none|minimal|low|medium|high|xhigh|max) : ;;"
+     ],
+     "source": {
+      "file": "models/inkling-2-mini/vllm-inkling/compose/dual/nvfp4-mxfp8/dspark.yml",
+      "what": "`case \"$$_reff\" in none|minimal|low|medium|high|xhigh|max) : ;; *) exit 1`, then passed as --default-chat-template-kwargs {\"reasoning_effort\": ...}, which a request's own effort overrides. The checkpoint's template maps these names to its float dial (none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9 = its own default, xhigh and max 0.99) and raises on any other name, so the boot takes exactly the names the template does; none is a legal name, not off"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/inkling-2-mini/vllm-inkling/compose/dual/nvfp4-mxfp8/dspark.yml",
+       "from": "^\\s*_reff=\"\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "none",
+        "minimal",
+        "high",
+        "max"
+       ],
+       "reject": [
+        "off",
+        "HIGH",
+        "0.5",
+        "extreme"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/inkling-2-mini/vllm-inkling/compose/single/nvfp4-mxfp8/fp8.yml",
+       "from": "^\\s*_reff=\"\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "xhigh"
+       ],
+       "reject": [
+        "off",
+        "0.5"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "qwen3.8-27b"
+      ]
+     },
+     "enforced": "unverified",
+     "values": [
+      "low",
+      "medium",
+      "xhigh",
+      "high"
+     ],
+     "aliases": {
+      "high": "xhigh"
+     },
+     "default": "medium",
+     "every_consumer_contains": [
+      "{\"reasoning_effort\":\"${REASONING_EFFORT:-medium}\"}"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/llama-cpp/compose/dual/unsloth-q8kxl/q8kv.yml",
+      "what": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=${LLAMA_ARG_CHAT_TEMPLATE_KWARGS:-{\"reasoning_effort\":\"${REASONING_EFFORT:-medium}\"}}, unvalidated; per the compose header the GGUF's embedded template silently turns high into xhigh (the slowest level). Whether it raises on other values is not recorded in the repo"
+     },
+     "checks": [
+      {
+       "kind": "json_line",
+       "compose": "models/qwen3.8-27b/llama-cpp/compose/dual/unsloth-q8kxl/q8kv.yml",
+       "line": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=\\$\\{LLAMA_ARG_CHAT_TEMPLATE_KWARGS",
+       "strip_prefix": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh",
+        "high"
+       ],
+       "reject": [
+        "none",
+        "max",
+        "minimal"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "glm-5.3-flash"
+      ]
+     },
+     "enforced": "none",
+     "values": [
+      "max",
+      "high",
+      "low"
+     ],
+     "default": "max",
+     "every_consumer_contains": [
+      "'${REASONING_EFFORT:-max}'"
+     ],
+     "source": {
+      "file": "models/glm-5.3-flash/llamacpp-club3090/compose/dual/unsloth-ud-iq3xxs/moecache.yml",
+      "what": "--reasoning-effort '${REASONING_EFFORT:-max}', unvalidated; the comment above it lists the family's values as max (vendor default) | high | low and records that `none` is silently ignored"
+     },
+     "checks": [
+      {
+       "kind": "passthrough",
+       "compose": "models/glm-5.3-flash/llamacpp-club3090/compose/dual/unsloth-ud-iq3xxs/moecache.yml",
+       "line": "\\$\\{REASONING_EFFORT:-max\\}",
+       "accept": [
+        "max",
+        "high",
+        "low"
+       ],
+       "reject": [
+        "none",
+        "medium",
+        "xhigh"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "llamacpp"
+      ],
+      "model": [
+       "inkling-small"
+      ]
+     },
+     "enforced": "unverified",
+     "values": [
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "low",
+     "every_consumer_contains": [
+      "'{\"reasoning_effort\":\"${REASONING_EFFORT:-low}\"}'"
+     ],
+     "source": {
+      "file": "models/inkling-small/llamacpp-club3090/compose/dual/unsloth-ud-iq4xs/moecache.yml",
+      "what": "--chat-template-kwargs '{\"reasoning_effort\":\"${REASONING_EFFORT:-low}\"}', unvalidated; the header lists none/minimal/low/medium/high/xhigh/max and the model ignores enable_thinking entirely"
+     },
+     "checks": [
+      {
+       "kind": "json_line",
+       "compose": "models/inkling-small/llamacpp-club3090/compose/dual/unsloth-ud-iq4xs/moecache.yml",
+       "line": "\"reasoning_effort\":\"\\$\\{REASONING_EFFORT",
+       "accept": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "off",
+        "0.5",
+        "extreme"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "aliases": {
+      "xhigh": "high",
+      "max": "high"
+     },
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "written into Strata's run config as \"reasoning_effort\" (Strata takes none | low | medium | high, high being the template's xhigh: serve/server.py clean_shared_defaults, v0.1.45); xhigh and max, our other engines' names for that level, are mapped to high; anything else exits 2 before setup, so the boot stops"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "minimal",
+        "LOW",
+        "extreme"
+       ]
+      },
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/sc117-swift15-abliterated-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "low",
+        "high"
+       ],
+       "reject": [
+        "minimal"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "glm-5.3-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "aliases": {
+      "medium": "high",
+      "xhigh": "max"
+     },
+     "default": "",
+     "source": {
+      "file": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+      "what": "written into maya.json as \"reasoning_effort\" at every boot (max when unset); GLM-5.x has four levels, Off / Low / High / Max, and Maya's frontend.py EFFORT maps medium to High and xhigh to Max, so those two are written as high / max; anything else stops maya_prepare.py before the SHA-256 check"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/glm-5.3-flash/strata-maya/compose/dual/maya-s/base.yml",
+       "program": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "minimal",
+        "LOW",
+        "extreme"
+       ]
+      },
+      {
+       "kind": "program",
+       "compose": "models/glm-5.3-flash/strata-maya/compose/single/maya-l/base.yml",
+       "program": "models/glm-5.3-flash/strata-maya/launcher/maya_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "low",
+        "max"
+       ],
+       "reject": [
+        "minimal"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "deepseek-v4.1-flash-1017"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "aliases": {
+      "medium": "high",
+      "xhigh": "max"
+     },
+     "default": "",
+     "source": {
+      "file": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+      "what": "written into maya-ds4.json as \"reasoning_effort\" at every boot (high when unset, Maya's own default for DeepSeek); Maya's frontend.py EFFORT maps medium to high and xhigh to max, and DeepSeek's template turns low / high / max into its 1-100 Reasoning Effort budget; anything else stops ds4_prepare.py before the SHA-256 check"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/deepseek-v4.1-flash-1017/strata-maya/compose/dual/ista-iq2-xxs/dspark.yml",
+       "program": "models/deepseek-v4.1-flash-1017/strata-maya/launcher/ds4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "minimal",
+        "HIGH",
+        "75"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "minimax-m3.1-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "auto",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "",
+     "source": {
+      "file": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+      "what": "written into maya-mm3.json as \"reasoning_effort\" at every boot (auto when unset, Maya's own for MiniMax: its adaptive thinking); MiniMax-M3.1's five levels reach its template as they are (frontend.py EFFORT_NAMES: medium and xhigh are its own, not folded into high / max as for GLM), none turns thinking off; anything else stops mm3_prepare.py before the SHA-256 check"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/minimax-m3.1-flash/strata-maya/compose/dual/maya-s/dspark.yml",
+       "program": "models/minimax-m3.1-flash/strata-maya/launcher/mm3_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "auto",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "minimal",
+        "HIGH",
+        "75"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "hy4-flash"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "",
+     "source": {
+      "file": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+      "what": "settings(): REASONING_EFFORT must be one of none, low, medium, high, xhigh, max or the boot exits 2; Hy4-Flash thinks at high or not at all, so every level but none is written as high (the server's own fold) with a note in the boot log"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/hy4-flash/strata-maya/compose/dual/maya-l/mtp.yml",
+       "program": "models/hy4-flash/strata-maya/launcher/hy4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "auto",
+        "minimal",
+        "HIGH",
+        "75"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "inkling-2-mini"
+      ],
+      "compose_contains": "ik2-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "",
+     "source": {
+      "file": "models/inkling-2-mini/strata-maya/launcher/ik2_settings.py",
+      "what": "settings(): REASONING_EFFORT must be one of the template's effort_map names (none, minimal, low, medium, high, xhigh, max) or the boot exits 2; unset, the config's reasoning_effort is high (Maya's own default for Inkling-2-Mini)"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/inkling-2-mini/strata-maya/compose/single/unsloth-ud-q4kxl/dspark.yml",
+       "program": "models/inkling-2-mini/strata-maya/launcher/ik2_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "auto",
+        "HIGH",
+        "0.5",
+        "off"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ],
+      "compose_contains": "q4-entrypoint.sh"
+     },
+     "enforced": "boot",
+     "values": [
+      "off",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "",
+     "source": {
+      "file": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+      "what": "settings(): REASONING_EFFORT must be one of Maya's Qwen4 levels (off, none, minimal, low, medium, high, xhigh, max; off/none/minimal turn thinking off, medium reads as high, xhigh as max) or the boot exits 2; unset, the config's reasoning_effort is high (the model's own default, Maya's setup's)"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen4-35b-a3b/strata-maya/compose/single/unsloth-ud-q4kxl/mtp.yml",
+       "program": "models/qwen4-35b-a3b/strata-maya/launcher/q4_settings.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "off",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "auto",
+        "HIGH",
+        "0.5",
+        "think"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "low",
+      "medium",
+      "xhigh"
+     ],
+     "default": "low",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in low|medium|xhigh) : ;;",
+      "grep -qF QE_REASONING_EFFORT /app/server/app.py",
+      "export QE_REASONING_EFFORT=\"$$_reff\""
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "`case \"$$_reff\" in low|medium|xhigh) : ;; *) exit 1`; the entrypoint exports the value as QE_REASONING_EFFORT, QEngine's own default effort for requests that send none (from 1.3.1; exit 1 when the image's server/app.py doesn't read it, so an older image can't quietly serve its template's xhigh). Stricter than the template on purpose, as on HyperQwen: the boot takes the three efforts it acts on. A request's own effort goes to QEngine's template, which maps high -> xhigh and anything else outside the three (minimal, max) -> medium; the Flash-Next compose carries the same lines"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_reff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh"
+       ],
+       "reject": [
+        "high",
+        "max",
+        "minimal",
+        "none",
+        "LOW"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml",
+       "from": "^\\s*_reff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "medium",
+        "xhigh"
+       ],
+       "reject": [
+        "high",
+        "max",
+        "minimal",
+        "none",
+        "LOW"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "inkling-2-mini"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "default": "high",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in none|minimal|low|medium|high|xhigh|max) : ;;",
+      "grep -qF QE_REASONING_EFFORT /app/server/app.py",
+      "export QE_REASONING_EFFORT=\"$$_reff\""
+     ],
+     "source": {
+      "file": "models/inkling-2-mini/qengine/compose/single/nvfp4-mxfp8/dspark.yml",
+      "what": "`case \"$$_reff\" in none|minimal|low|medium|high|xhigh|max) : ;; *) exit 1`, the checkpoint template's effort names; the entrypoint exports the value as QE_REASONING_EFFORT, QEngine's default effort for requests that send none (exit 1 when the image's server/app.py doesn't read it). MEASURED read on Inkling 2026-11-27 (QEngine 1.6.2): with QE_REASONING_EFFORT=low a request without an effort reasoned exactly as one sending low (1,004 chars, 467 tokens), with high exactly as high. Unset = high, the template's own 0.9; a request's own effort wins, and the template refuses any other name (HTTP 400)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/inkling-2-mini/qengine/compose/single/nvfp4-mxfp8/dspark.yml",
+       "from": "^\\s*_reff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "reject": [
+        "auto",
+        "HIGH",
+        "0.5",
+        "x"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "low",
+      "high",
+      "xhigh"
+     ],
+     "default": "high",
+     "every_consumer_contains": [
+      "case \"$$_reff\" in low|high|xhigh) : ;;",
+      "export QE_REASONING_EFFORT=\"$$_reff\""
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/qengine/compose/single/qengine-int4-denseint8/mtp.yml",
+      "what": "`case \"$$_reff\" in low|high|xhigh) : ;; *) exit 1`, the Qwen4 template's efforts (off is thinking off: ENABLE_THINKING=false); the entrypoint exports the value as QE_REASONING_EFFORT, QEngine's default effort for requests that send none, read on this model too (wire-probed 2026-12-05: with it set to low an unset request reasoned exactly as low); unset = high, the model card's default; the dual compose carries the same lines"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/single/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*_reff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "high",
+        "xhigh"
+       ],
+       "reject": [
+        "medium",
+        "none",
+        "off",
+        "HIGH",
+        "x"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/dual/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*_reff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_reff\" in",
+       "accept": [
+        "low",
+        "high",
+        "xhigh"
+       ],
+       "reject": [
+        "medium",
+        "none",
+        "off",
+        "HIGH",
+        "x"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "low",
+      "high",
+      "xhigh"
+     ],
+     "default": "high",
+     "every_consumer_contains": [
+      "case \"$$_eff\" in xhigh|high|low) : ;;"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "with ENABLE_THINKING=true (the default), `case \"$$_eff\" in xhigh|high|low) : ;; *) exit 1`, then passed as --default-chat-template-kwargs {\"reasoning_effort\": ...}, which a request's own effort overrides; the image's Qwen4 renderer takes xhigh | high | low | off, and off is ENABLE_THINKING=false here (the renderer rejects a contradictory enable_thinking + effort pair). Ignored with ENABLE_THINKING=false."
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eff=\"\\$\\$\\{REASONING_EFFORT",
+       "to": "^\\s*case \"\\$\\$_eff\" in xhigh",
+       "accept": [
+        "low",
+        "high",
+        "xhigh"
+       ],
+       "reject": [
+        "medium",
+        "none",
+        "off",
+        "HIGH",
+        "x"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "ENABLE_THINKING",
+     "effect": "Qwen3.8 family on vLLM and SGLang: inert when ENABLE_THINKING=false",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+      "what": "the effort branch is inside the enable_thinking check"
+     }
+    },
+    {
+     "knob": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS",
+     "effect": "llama.cpp Qwen3.8: REASONING_EFFORT is only the default of this variable, so setting LLAMA_ARG_CHAT_TEMPLATE_KWARGS makes it ignored",
+     "source": {
+      "file": "models/qwen3.8-27b/llama-cpp/compose/dual/unsloth-q8kxl/q8kv.yml",
+      "what": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=${LLAMA_ARG_CHAT_TEMPLATE_KWARGS:-{...${REASONING_EFFORT:-medium}...}}"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "Only the fallback for clients that send no effort: a request's own reasoning_effort wins on every engine here.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "\"It is a PER-REQUEST OpenAI control, so this is only the fallback for callers that send nothing\""
+     }
+    },
+    {
+     "text": "The levels are not a scale on Qwen3.8: low injects a brevity instruction, medium injects nothing (the un-nudged baseline), xhigh injects a careful-thinking one. The instruction sits at the top of the system prompt, so changing the default changes every prompt's prefix and the prefix cache starts over.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template/chat_template.jinja",
+      "what": "reasoning_instructions for xhigh/low, rendered first in the system block"
+     }
+    },
+    {
+     "text": "On GLM-5.3-Flash it is effectively a two-position switch: low = thinking off (0 reasoning chars measured), max = on; high measured next to low, not between.",
+     "source": {
+      "file": "models/glm-5.3-flash/llamacpp-club3090/compose/dual/unsloth-ud-iq3xxs/moecache.yml",
+      "what": "measurements in the thinking/reasoning policy comment"
+     }
+    },
+    {
+     "text": "Inkling-Small also documents a float 0.0-0.99; it is left out of the domain because the compose splices the value into a JSON string (\"0.5\"), and whether the template accepts that string form is not recorded.",
+     "source": {
+      "file": "models/inkling-small/llamacpp-club3090/compose/dual/unsloth-ud-iq4xs/moecache.yml",
+      "what": "header: reads reasoning_effort (none/minimal/low/medium/high/xhigh/max, or a float 0.0-0.99)"
+     }
+    },
+    {
+     "text": "Qwen3.8 / ThinkingCap vLLM composes also pass it to effort_budget.py shell-env as the default effort, which picks the reasoning-budget floor: with budgets on, an effort that has no budget (none, extreme, …) refuses the boot there, while HIGH (any case) folds to xhigh, boots, and then fails per request at the template.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the _eb= shell-env line"
+     }
+    }
+   ]
+  },
+  "SPEC_N": {
+   "status": "candidate",
+   "description": "Speculative-decoding depth for the slug's drafter; 0 turns the drafter off.",
+   "type": "int",
+   "unset": "the compose's own depth (per slug; 1 to 8 today, or inferred from the drafter on the SGLang DFlash2 composes)",
+   "engines": [
+    "exllamav3",
+    "llamacpp",
+    "qengine",
+    "sglang",
+    "strata",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "exllamav3",
+       "llamacpp",
+       "sglang",
+       "vllm"
+      ]
+     },
+     "enforced": "boot",
+     "min": 0,
+     "every_consumer_contains": [
+      "*[!0-9]*"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "`case \"$$_spec_n\" in \"\"|*[!0-9]*) exit 1` (\"a typo can never masquerade as a silent drafter off\"); every compose that reads SPEC_N carries the same *[!0-9]* check and a 0 = off branch"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_spec_n=\"\\$\\$\\{SPEC_N",
+       "to": "^\\s*esac\\s*$",
+       "accept": [
+        "0",
+        "3"
+       ],
+       "reject": [
+        "-1",
+        "3x",
+        "on",
+        "2.5"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_n=\"\\$\\{SPEC_N",
+       "to": "^\\s*case \"\\$\\$_n\" in",
+       "accept": [
+        "0",
+        "3"
+       ],
+       "reject": [
+        "-1",
+        "3x",
+        "on"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/dflash2.yml",
+       "from": "^\\s*_n=\"\\$\\{SPEC_N",
+       "to": "^\\s*case \"\\$\\$_n\" in",
+       "accept": [
+        "0",
+        "8"
+       ],
+       "reject": [
+        "-1",
+        "8x"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/glm-5.3-flash/llamacpp-club3090/compose/dual/unsloth-ud-iq3xxs/moecache.yml",
+       "from": "^\\s*_spec_n=\"\\$\\$\\{SPEC_N",
+       "to": "^\\s*esac\\s*$",
+       "accept": [
+        "0",
+        "3"
+       ],
+       "reject": [
+        "-1",
+        "on"
+       ]
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/exllamav3/compose/dual/exl3-3.05bpw/cpumoe.yml",
+       "from": "^\\s*_spec_n=\"\\$\\$\\{SPEC_N",
+       "to": "^\\s*esac\\s*$",
+       "accept": [
+        "0",
+        "4"
+       ],
+       "reject": [
+        "-1",
+        "four"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "min": 1,
+     "max": 8,
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "replaces the value after --spec in Strata's run-config args (the MTP drafter's verify window; setup writes 4, --suffix-draft can grow it to 8: `strata --help`, v0.1.45); 0 or more than 8 exits 2 before setup"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "1",
+        "4",
+        "8"
+       ],
+       "reject": [
+        "0",
+        "9",
+        "x"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next",
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "min": 0,
+     "default": "",
+     "every_consumer_contains": [
+      "_args+=(--mtp-k \"$$SPEC_N\")"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "`case \"$$SPEC_N\" in *[!0-9]*) exit 1`, then --mtp-k <n> through QE_EXTRA_ARGS: QEngine's server/app.py --mtp-k, the most MTP drafts a step (the engine adapts below it; unset = the model's default, 7 on the 27B, 3 on Flash-Next and 2 on Qwen4-35B-A3B, server/model_profile.py); 0 = no MTP (server/qe_capi.h: `k: max MTP drafts per step (0 = no MTP; the server passes --mtp-k)`); the Flash-Next compose carries the same lines; so do the Qwen4-35B-A3B composes (QEngine 1.7.0 on)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*if \\[ -n \"\\$\\$\\{SPEC_N:-\\}\" \\]; then",
+       "to": "^\\s*fi\\s*$",
+       "accept": [
+        "0",
+        "3",
+        "7"
+       ],
+       "reject": [
+        "x",
+        "-1",
+        "2.5",
+        "3x"
+       ],
+       "to_plus": 1
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-flash-next/qengine/compose/dual/qengine-int4/mtp.yml",
+       "from": "^\\s*if \\[ -n \"\\$\\$\\{SPEC_N:-\\}\" \\]; then",
+       "to": "^\\s*fi\\s*$",
+       "accept": [
+        "0",
+        "3",
+        "7"
+       ],
+       "reject": [
+        "x",
+        "-1",
+        "2.5",
+        "3x"
+       ],
+       "to_plus": 1
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/single/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*if \\[ -n \"\\$\\$\\{SPEC_N:-\\}\" \\]; then",
+       "to": "^\\s*fi\\s*$",
+       "accept": [
+        "0",
+        "3",
+        "7"
+       ],
+       "reject": [
+        "x",
+        "-1",
+        "2.5",
+        "3x"
+       ],
+       "to_plus": 1
+      },
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/qengine/compose/dual/qengine-int4-denseint8/mtp.yml",
+       "from": "^\\s*if \\[ -n \"\\$\\$\\{SPEC_N:-\\}\" \\]; then",
+       "to": "^\\s*fi\\s*$",
+       "accept": [
+        "0",
+        "3",
+        "7"
+       ],
+       "reject": [
+        "x",
+        "-1",
+        "2.5",
+        "3x"
+       ],
+       "to_plus": 1
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "SPEC",
+     "effect": "SPEC=off|OFF|Off|false|no|0 forces the drafter off whatever SPEC_N says (back-compat alias)",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "case \"$${SPEC:-}\" in off|OFF|Off|false|no|0) _spec_n=0"
+     }
+    },
+    {
+     "knob": "MEM_FRACTION",
+     "effect": "SGLang MTP composes: SPEC_N=0 lowers the default mem-fraction-static from 0.95 to 0.90 (room for CUDA graphs without the drafter)",
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "the SPEC_N=0 branch exports MEM_FRACTION=0.90 when it is unset"
+     }
+    },
+    {
+     "knob": "MTP_DRAFT_N_MAX",
+     "effect": "older per-compose depth names (MTP_DRAFT_N_MAX, DRAFT_N_MAX, MTP_N_MAX, SPEC_N_MAX, NUM_SPEC_TOKENS) are the fallback when SPEC_N is unset on some llama.cpp, beellama and vLLM composes",
+     "source": {
+      "file": "models/qwen3.6-27b/llama-cpp/compose/single/unsloth-q4km/mtp-vision.yml",
+      "what": "_spec_n=\"$${SPEC_N:-$${MTP_DRAFT_N_MAX:-2}}\" (and siblings)"
+     }
+    },
+    {
+     "knob": "SPEC",
+     "effect": "Strata reads SPEC_N only: its MTP drafter can't be turned off from here (no 0), and SPEC is not read",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): SPEC_N must be 1..8"
+     }
+    },
+    {
+     "knob": "MTP_DEPTH",
+     "effect": "bucko-vllm: its own name for the MTP depth; wins over SPEC_N when set",
+     "source": {
+      "file": "models/qwen3.8-flash-next/bucko-vllm/compose/dual/albucino-autoround-int4-fp8ple/base.yml",
+      "what": "MTP_DEPTH: \"${MTP_DEPTH:-${SPEC_N:-3}}\""
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "The number means different things per slug: MTP depth, DFlash/DFlash2 draft width or block size, the ngram-mod length, or exllamav3's draft ceiling. Defaults are tuned per slug, so a global value other than 0 overrides every slug's tuning at once.",
+     "source": {
+      "file": "models/qwen3.8-flash-next/exllamav3/compose/dual/exl3-3.05bpw/cpumoe.yml",
+      "what": "\"SPEC_N=<n> sets the draft ceiling\"; the other meanings are in the vLLM DFlash2, SGLang DFlash2 and qwen3.8-flash-next llama.cpp composes"
+     }
+    },
+    {
+     "text": "Measured on vllm/qwen38-27b-dual-max: with the MTP drafter on, prefix reuse snaps to the attention-block boundary (zero below about two blocks, ~3.2K tokens there); with SPEC_N=0 it reuses at 16-token granularity. Turning the drafter off trades decode speed for that.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "the --prefix-match-unit comment (club-3090#1246)"
+     }
+    },
+    {
+     "text": "bucko-vllm: SPEC_N sets MTP_DEPTH (bucko's own name, which wins when set). bucko always runs its MTP drafter, so SPEC_N=0 refuses at boot instead of turning drafting off: vLLM needs num_speculative_tokens > 0. Use 1-3.",
+     "source": {
+      "file": "models/qwen3.8-flash-next/bucko-vllm/compose/dual/albucino-autoround-int4-fp8ple/base.yml",
+      "what": "MTP_DEPTH: \"${MTP_DEPTH:-${SPEC_N:-3}}\" and the entrypoint's MTP depth 0 refusal"
+     }
+    },
+    {
+     "text": "QEngine: SPEC_N is the most MTP drafts a step, not a fixed depth (the engine picks the depth from the measured acceptance below it). SPEC_N=0 turns MTP off, but QEngine's lookup drafts from the token history stay on (QE_LOOKUP=0 on the 27B, FLASH_LOOKUP=0 on Flash-Next).",
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "the [spec] block of the entrypoint and the SPEC_N line of the header's knob list"
+     }
+    }
+   ]
+  },
+  "ROPE_SCALING": {
+   "status": "candidate",
+   "description": "RoPE extension past the model's trained length, as Strata's engine flag --rope-scaling, written into the run config at every boot.",
+   "type": "enum",
+   "unset": "setup's own resolution: no scaling at or under the trained 262144, auto yarn (factor ctx/262144) past it",
+   "engines": [
+    "strata"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "none",
+      "linear",
+      "yarn"
+     ],
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): ROPE_SCALING must be none/linear/yarn (the engine's --rope-scaling choices) or the boot exits 2; none with CONTEXT past the trained 262144 is refused there too (setup refuses no scaling past the trained length)"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "accept": [
+        "none",
+        "linear",
+        "yarn"
+       ],
+       "reject": [
+        "longrope",
+        "yarn2",
+        "0",
+        "x"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "CONTEXT",
+     "effect": "Strata: CONTEXT past the trained 262144 refuses none; linear/yarn with no ROPE_SCALE derive the factor from CONTEXT (ctx/262144, min 1) exactly as setup does; removing the setting deletes ours and leaves setup's own resolution standing at the next boot",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): the none-past-trained refusal and the TRAINED_CTX derivation; strip_managed(): a rope flag only in args_written is setup's own resolution and stays"
+     }
+    }
+   ]
+  },
+  "ROPE_SCALE": {
+   "status": "candidate",
+   "description": "The RoPE extension factor for linear/yarn scaling, as Strata's engine flag --rope-scale, written into the run config at every boot.",
+   "type": "size_gb",
+   "unit": "x the trained length",
+   "unset": "under linear/yarn: derived from CONTEXT (ctx/262144, min 1) past the trained length; the model file's factor otherwise, and this GGUF ships none (1 = no extension)",
+   "engines": [
+    "strata"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "strata"
+      ],
+      "model": [
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "pattern": "[0-9]+(?:\\.[0-9]+)?",
+     "min": 1,
+     "default": "",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): ROPE_SCALE must be a number >= 1 (as_float, \">= 1 (the extension factor: 2 -> 524288 positions)\") or the boot exits 2; it goes into the engine args as --rope-scale, which Strata applies only under linear/yarn scaling"
+     },
+     "checks": [
+      {
+       "kind": "program",
+       "compose": "models/qwen3.8-flash-next/strata/compose/dual/ista-iq3s/base.yml",
+       "program": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+       "args": [
+        "validate"
+       ],
+       "env": {
+        "ROPE_SCALING": "yarn"
+       },
+       "accept": [
+        "1",
+        "2",
+        "1.5",
+        "4"
+       ],
+       "reject": [
+        "0",
+        "0.5",
+        "-1",
+        "x",
+        "2x"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "ROPE_SCALING",
+     "effect": "Strata: the factor applies only under linear/yarn scaling; set alone it does nothing (a note says so at boot)",
+     "source": {
+      "file": "models/qwen3.8-flash-next/strata/launcher/strata_config.py",
+      "what": "settings(): the ROPE_SCALE-without-ROPE_SCALING note"
+     }
+    }
+   ]
+  },
+  "THINKING_BUDGET_LOW": {
+   "status": "first-batch",
+   "description": "Reasoning-token budget for requests at effort low (and minimal) (Qwen3.8 / ThinkingCap vLLM, SGLang and QEngine composes; the Qwen4-35B-A3B vLLM compose).",
+   "type": "int",
+   "unit": "tokens",
+   "unset": "the compose default, 4096 (maintainer-set 2026-10-09)",
+   "engines": [
+    "qengine",
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "4096",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"${REASONING_EFFORT:-low}\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "4096",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine sglang"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine sglang --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch sglang-effort-thinking-budget reads per request plus SGLANG_MAX_THINK_TOKENS, SGLang's own floor under strict thinking"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "4096",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine qengine"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine qengine --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports QE_THINKING_BUDGET=low:N,medium:N,xhigh:N, QEngine's own budget per effort (1.3.4.3 on; THINKING_BUDGETS=off unsets it, a QE_THINKING_BUDGET set by hand is kept)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "8192",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"$${REASONING_EFFORT:-high}\" --low 8192 --medium 16384 --high 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "picks the floor: the budget of the compose's default effort is what requests with no effort get, and what the endpoints without the hook (Responses API, completions, /v1/chat/completions/batch) get",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the shell-env line; the floor is exported as CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET"
+     }
+    },
+    {
+     "knob": "THINKING_BUDGETS",
+     "effect": "THINKING_BUDGETS=off ignores every THINKING_BUDGET_* (no map, no floor)",
+     "source": {
+      "file": "scripts/lib/effort_budget.py",
+      "what": "build_map returns None when the off knob is set"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "A request's own budget always wins (thinking_token_budget; /v1/messages thinking.budget_tokens). thinking_token_budget=-1 cannot opt out: vLLM folds it to None before any hook sees it, so it gets the map/floor; send a large explicit budget instead.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-effort-budget/README.md",
+      "what": "Known limitation: -1"
+     }
+    },
+    {
+     "text": "With budgets on, every request carries one, thinking-off ones included (inert there: the prompt holds a closed think block). The decode cost of running the budget kernels on every step is unmeasured.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/README.md",
+      "what": "'A budget on a thinking-OFF request is inert' and 'Costs and exposure'"
+     }
+    }
+   ]
+  },
+  "THINKING_BUDGET_MEDIUM": {
+   "status": "first-batch",
+   "description": "Reasoning-token budget for requests at effort medium (Qwen3.8 / ThinkingCap vLLM, SGLang and QEngine composes; the Qwen4-35B-A3B vLLM compose).",
+   "type": "int",
+   "unit": "tokens",
+   "unset": "the compose default, 16384 (maintainer-set 2026-10-09)",
+   "engines": [
+    "qengine",
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "16384",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"${REASONING_EFFORT:-low}\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/thinkingcap-qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "16384",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine sglang"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine sglang --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch sglang-effort-thinking-budget reads per request plus SGLANG_MAX_THINK_TOKENS, SGLang's own floor under strict thinking"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/thinkingcap-qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "16384",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine qengine"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine qengine --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports QE_THINKING_BUDGET=low:N,medium:N,xhigh:N, QEngine's own budget per effort (1.3.4.3 on; THINKING_BUDGETS=off unsets it, a QE_THINKING_BUDGET set by hand is kept)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "16384",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"$${REASONING_EFFORT:-high}\" --low 8192 --medium 16384 --high 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "picks the floor: the budget of the compose's default effort is what requests with no effort get, and what the endpoints without the hook (Responses API, completions, /v1/chat/completions/batch) get",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the shell-env line; the floor is exported as CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET"
+     }
+    },
+    {
+     "knob": "THINKING_BUDGETS",
+     "effect": "THINKING_BUDGETS=off ignores every THINKING_BUDGET_* (no map, no floor)",
+     "source": {
+      "file": "scripts/lib/effort_budget.py",
+      "what": "build_map returns None when the off knob is set"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "A request's own budget always wins (thinking_token_budget; /v1/messages thinking.budget_tokens). thinking_token_budget=-1 cannot opt out: vLLM folds it to None before any hook sees it, so it gets the map/floor; send a large explicit budget instead.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-effort-budget/README.md",
+      "what": "Known limitation: -1"
+     }
+    },
+    {
+     "text": "With budgets on, every request carries one, thinking-off ones included (inert there: the prompt holds a closed think block). The decode cost of running the budget kernels on every step is unmeasured.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/README.md",
+      "what": "'A budget on a thinking-OFF request is inert' and 'Costs and exposure'"
+     }
+    }
+   ]
+  },
+  "THINKING_BUDGET_HIGH": {
+   "status": "first-batch",
+   "description": "Reasoning-token budget for requests at effort high (and medium, which the server folds into high) on the Qwen4-35B-A3B vLLM compose, whose template has high as an effort of its own. Elsewhere high takes xhigh's budget.",
+   "type": "int",
+   "unit": "tokens",
+   "unset": "the compose default, 16384 (2026-12-08)",
+   "engines": [
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "16384",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"$${REASONING_EFFORT:-high}\" --low 8192 --medium 16384 --high 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "picks the floor: the budget of the compose's default effort is what requests with no effort get, and what the endpoints without the hook (Responses API, completions, /v1/chat/completions/batch) get",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the shell-env line; the floor is exported as CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET"
+     }
+    },
+    {
+     "knob": "THINKING_BUDGETS",
+     "effect": "THINKING_BUDGETS=off ignores every THINKING_BUDGET_* (no map, no floor)",
+     "source": {
+      "file": "scripts/lib/effort_budget.py",
+      "what": "build_map returns None when the off knob is set"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "A request's own budget always wins (thinking_token_budget; /v1/messages thinking.budget_tokens). thinking_token_budget=-1 cannot opt out: vLLM folds it to None before any hook sees it, so it gets the map/floor; send a large explicit budget instead.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-effort-budget/README.md",
+      "what": "Known limitation: -1"
+     }
+    },
+    {
+     "text": "With budgets on, every request carries one, thinking-off ones included (inert there: the prompt holds a closed think block). The decode cost of running the budget kernels on every step is unmeasured.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/README.md",
+      "what": "'A budget on a thinking-OFF request is inert' and 'Costs and exposure'"
+     }
+    }
+   ]
+  },
+  "THINKING_BUDGET_XHIGH": {
+   "status": "first-batch",
+   "description": "Reasoning-token budget for requests at effort xhigh (and high, max) (Qwen3.8 / ThinkingCap vLLM, SGLang and QEngine composes; the Qwen4-35B-A3B vLLM compose).",
+   "type": "int",
+   "unit": "tokens",
+   "unset": "the compose default, 32768 (maintainer-set 2026-10-09)",
+   "engines": [
+    "qengine",
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "32768",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"${REASONING_EFFORT:-low}\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "32768",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine sglang"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine sglang --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch sglang-effort-thinking-budget reads per request plus SGLANG_MAX_THINK_TOKENS, SGLang's own floor under strict thinking"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "default": "32768",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine qengine"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine qengine --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports QE_THINKING_BUDGET=low:N,medium:N,xhigh:N, QEngine's own budget per effort (1.3.4.3 on; THINKING_BUDGETS=off unsets it, a QE_THINKING_BUDGET set by hand is kept)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "default": "32768",
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"$${REASONING_EFFORT:-high}\" --low 8192 --medium 16384 --high 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads the knob from the environment (empty = unset, so the --low/--medium/--xhigh default applies), exits 1 on a non-integer or negative value (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "0",
+        "1024",
+        "65536"
+       ],
+       "reject": [
+        "-1",
+        "abc",
+        "1.5",
+        "4k"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "picks the floor: the budget of the compose's default effort is what requests with no effort get, and what the endpoints without the hook (Responses API, completions, /v1/chat/completions/batch) get",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the shell-env line; the floor is exported as CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET"
+     }
+    },
+    {
+     "knob": "THINKING_BUDGETS",
+     "effect": "THINKING_BUDGETS=off ignores every THINKING_BUDGET_* (no map, no floor)",
+     "source": {
+      "file": "scripts/lib/effort_budget.py",
+      "what": "build_map returns None when the off knob is set"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "A request's own budget always wins (thinking_token_budget; /v1/messages thinking.budget_tokens). thinking_token_budget=-1 cannot opt out: vLLM folds it to None before any hook sees it, so it gets the map/floor; send a large explicit budget instead.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-effort-budget/README.md",
+      "what": "Known limitation: -1"
+     }
+    },
+    {
+     "text": "With budgets on, every request carries one, thinking-off ones included (inert there: the prompt holds a closed think block). The decode cost of running the budget kernels on every step is unmeasured.",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/patches/vllm-default-thinking-budget/README.md",
+      "what": "'A budget on a thinking-OFF request is inert' and 'Costs and exposure'"
+     }
+    }
+   ]
+  },
+  "THINKING_BUDGETS": {
+   "status": "first-batch",
+   "description": "Turns the reasoning budget chosen by effort off (off) on the Qwen3.8 / ThinkingCap vLLM, SGLang and QEngine composes and the Qwen4-35B-A3B vLLM compose.",
+   "type": "enum",
+   "unset": "on: the map from THINKING_BUDGET_* and the compose defaults (4096 / 16384 / 32768, maintainer-set 2026-10-09)",
+   "engines": [
+    "qengine",
+    "sglang",
+    "vllm"
+   ],
+   "variants": [
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "off",
+      "on"
+     ],
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"${REASONING_EFFORT:-low}\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads THINKING_BUDGETS (off/0/false/no/none/disabled = off, on/1/true/yes = on, any case; empty = on), exits 1 on anything else (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/thinkingcap-qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "off",
+        "on"
+       ],
+       "reject": [
+        "maybe",
+        "enabled",
+        "of"
+       ],
+       "stricter": [
+        "0",
+        "false",
+        "OFF",
+        "1"
+       ]
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "sglang"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "thinkingcap-qwen3.8-27b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "off",
+      "on"
+     ],
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine sglang"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine sglang --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads THINKING_BUDGETS (off/0/false/no/none/disabled = off, on/1/true/yes = on, any case; empty = on), exits 1 on anything else (boot refused), and exports the JSON map patch sglang-effort-thinking-budget reads per request plus SGLANG_MAX_THINK_TOKENS, SGLang's own floor under strict thinking"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/thinkingcap-qwen3.8-27b/sglang/compose/dual/autoround-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "off",
+        "on"
+       ],
+       "reject": [
+        "maybe",
+        "enabled",
+        "of"
+       ],
+       "stricter": [
+        "0",
+        "false",
+        "OFF",
+        "1"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "qengine"
+      ],
+      "model": [
+       "qwen3.8-27b",
+       "qwen3.8-flash-next"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "off",
+      "on"
+     ],
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine qengine"
+     ],
+     "source": {
+      "file": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine qengine --default-effort \"$$_reff\" --low 4096 --medium 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads THINKING_BUDGETS (off/0/false/no/none/disabled = off, on/1/true/yes = on, any case; empty = on), exits 1 on anything else (boot refused), and exports QE_THINKING_BUDGET=low:N,medium:N,xhigh:N, QEngine's own budget per effort (1.3.4.3 on; THINKING_BUDGETS=off unsets it, a QE_THINKING_BUDGET set by hand is kept)"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen3.8-27b/qengine/compose/dual/redhat-int4/mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "off",
+        "on"
+       ],
+       "reject": [
+        "maybe",
+        "enabled",
+        "of"
+       ],
+       "stricter": [
+        "0",
+        "false",
+        "OFF",
+        "1"
+       ],
+       "env": {
+        "_reff": "low"
+       }
+      }
+     ]
+    },
+    {
+     "match": {
+      "engine": [
+       "vllm"
+      ],
+      "model": [
+       "qwen4-35b-a3b"
+      ]
+     },
+     "enforced": "boot",
+     "values": [
+      "off",
+      "on"
+     ],
+     "every_consumer_contains": [
+      "python3 /etc/club3090/effort_budget.py shell-env --engine vllm"
+     ],
+     "source": {
+      "file": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+      "what": "entrypoint: `_eb=\"$$(python3 /etc/club3090/effort_budget.py shell-env --engine vllm --default-effort \"$${REASONING_EFFORT:-high}\" --low 8192 --medium 16384 --high 16384 --xhigh 32768)\" || exit 1; eval \"$$_eb\"`. shell-env reads THINKING_BUDGETS (off/0/false/no/none/disabled = off, on/1/true/yes = on, any case; empty = on), exits 1 on anything else (boot refused), and exports the JSON map patch vllm-effort-budget reads per request plus the floor patch vllm-default-thinking-budget applies"
+     },
+     "checks": [
+      {
+       "kind": "shell",
+       "compose": "models/qwen4-35b-a3b/vllm-qwen4/compose/single/autoround-int4-fp8ple/humming-w8-mtp.yml",
+       "from": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "to": "^\\s*_eb=\"\\$\\$\\(python3 /etc/club3090/effort_budget\\.py shell-env",
+       "mounts": {
+        "/etc/club3090/effort_budget.py": "scripts/lib/effort_budget.py"
+       },
+       "accept": [
+        "off",
+        "on"
+       ],
+       "reject": [
+        "maybe",
+        "enabled",
+        "of"
+       ],
+       "stricter": [
+        "0",
+        "false",
+        "OFF",
+        "1"
+       ]
+      }
+     ]
+    }
+   ],
+   "interacts": [
+    {
+     "knob": "REASONING_EFFORT",
+     "effect": "picks the floor: the budget of the compose's default effort is what requests with no effort get, and what the endpoints without the hook (Responses API, completions, /v1/chat/completions/batch) get",
+     "source": {
+      "file": "models/qwen3.8-27b/vllm/compose/dual/autoround-int4/mtp.yml",
+      "what": "--default-effort \"${REASONING_EFFORT:-low}\" on the shell-env line; the floor is exported as CLUB3090_DEFAULT_THINKING_TOKEN_BUDGET"
+     }
+    }
+   ],
+   "caveats": [
+    {
+     "text": "off is stock vLLM: no map and no floor, so a client that sends no budget reasons unbounded. On SGLang, off drops the map and the floor too, but strict thinking stays on, so explicit per-request budgets still apply.",
+     "source": {
+      "file": "scripts/lib/effort_budget.py",
+      "what": "shell-env prints `unset` for the map and the floor when off"
+     }
+    }
+   ]
+  }
+ }
+}

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 #
 # Guard for preflight.sh's in-container model-path extractor (club-3090#1306).
 #
@@ -16,6 +17,7 @@
 # This asserts on the real composes rather than a fixture: a fixture would have
 # to reproduce the escaping to be meaningful, and then it tests the fixture.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 FAIL=0
@@ -30,7 +32,8 @@ EXTRACT() { command grep -hv '^[[:space:]]*#' "$@" 2>/dev/null \
 
 # --- 1. the live regex in preflight.sh must exclude backslash ---------------
 if command grep -c 'cache/huggingface/\[\^' "${ROOT}/scripts/preflight.sh" >/dev/null 2>&1 \
-   && command grep 'cache/huggingface/\[\^' "${ROOT}/scripts/preflight.sh" | command grep -q '\\\\'; then
+   && { _extractor="$(command grep 'cache/huggingface/\[\^' "${ROOT}/scripts/preflight.sh")" \
+        && command grep -q '\\\\' <<<"$_extractor"; }; then
   ok "preflight.sh's extractor excludes backslash"
 else
   bad "preflight extractor excludes backslash" "a backslash inside the character class" "not excluded"

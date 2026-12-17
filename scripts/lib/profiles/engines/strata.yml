@@ -1,0 +1,143 @@
+schema_version: 1
+id: strata
+display_name: Strata (upstream's official image)
+type: strata
+stability: experimental
+min_sm: 7.5
+lineage:
+  relation: "new"
+  base: null
+  base_version: null
+  source: "https://github.com/Niko1221/Strata"
+  source_ref: "3f72fa282604d2405e00a73c928c5076bc0c0df0"
+  chain: []
+  delta: "Independent C++/CUDA engine for Qwen3.8-Flash-Next (and, on engines bundled in the same image, Inkling-2-Mini on strata-inkling and Qwen4-35B-A3B on the strata-q4-lite component) with its own Python server and Terminal; uses ggml's CPU backend and llama.cpp's mtmd/gguf-py as libraries. Pinned to the image upstream publishes (ghcr.io/niko1221/strata:<release>-cuda13, from 0.2.1 on), built from its signed engine packages"
+image_env: STRATA_IMAGE
+install:
+  method: docker_image
+  # Upstream's own image `<release>-cuda13` (RTX 20-50, driver >= 580), built by their docker-images
+  # workflow from the signed engine packages; the engine version is its com.strata.engine label.
+  # scripts/strata-pin-bump.sh writes the two pin- lines (the first earlier pin is the rollback).
+  # pin-current: 0.2.29 · upstream 3f72fa28 · engine 0.1.73 · pinned 2026-12-09 · booted strata/qwen4-35b-a3b-balanced-single (bench.sh, then verify-full)
+  # pin-earlier: 0.2.28 `f39099f5…` (upstream e654c315, engine 0.1.73, 2026-12-06); 0.2.27 `b6dd088e…` (upstream 117c554a, engine 0.1.73, 2026-12-05); 0.2.24 `153358bd…` (upstream 70ac2f24, engine 0.1.72, 2026-12-04); 0.2.23 `547f0781…` (upstream 4560d037, engine 0.1.69, 2026-11-28); 0.2.22 `bd66d4d3…` (upstream b28ca95e, engine 0.1.69, 2026-11-27); 0.2.21 `992c38a2…` (upstream d46f5f26, engine 0.1.67, 2026-11-24); 0.2.19 `5cf423c2…` (upstream c6f6427d, engine 0.1.65, 2026-11-23); 0.2.17 `51d39e3f…` (upstream 12d491da, engine 0.1.63, 2026-11-20); 0.2.13 `b6e18765…` (upstream d2f09647, engine 0.1.59, 2026-11-09); 0.2.12 `c3a85342…` (upstream 146df3c4, engine 0.1.58, 2026-11-07); 0.2.11 `871e1e79…` (upstream c3b3f503, engine 0.1.57, 2026-11-05); 0.2.9 `83e37db8…` (upstream c62d5e3a, engine 0.1.55, 2026-10-31); 0.2.8 `27f04a74…` (upstream 870aedd9, engine 0.1.54, 2026-10-30); 0.2.7 `db96cd9b…` (upstream 5e8a4cca, engine 0.1.52, 2026-10-27); 0.2.3 `d39ca9fc…` (upstream 5c8dd322, engine 0.1.48, 2026-10-23); 0.2.2 `17e96f76…` (upstream 011c9e60, engine 0.1.47, 2026-10-22); 0.2.1 `a0398afb…` (upstream 90767252, engine 0.1.46, #1764, 2026-10-20); club-3090's own builds of upstream's Dockerfile (strata-club3090): v0.1.45 `75deea40…` (2026-10-17), v0.1.44.1 `fb97d83b…` (2026-10-14), v0.1.43.1 `7f8643c8…` (2026-10-13, the one that also carried sm_90)
+  spec: ghcr.io/niko1221/strata@sha256:a6a07436053436eda13ee8b6905b149ba6e466eb68a8a3180ee4f3238198cb8e
+supported_model_families:
+  - qwen4exp              # Qwen3.8-Flash-Next family (the Strata engine itself)
+  - inkling2-loop-moe     # Inkling-2-Mini, on Strata's strata-inkling engine (shipped in the image since 0.2.19)
+  - qwen4-moe             # Qwen4-35B-A3B (0.2.26+): Strata's own .strata builds on its one-card strata-q4-lite engine,
+                          # Unsloth's GGUFs on the Strata engine at the q4_lite geometry (layer split over the cards)
+supported_weight_formats:
+  - gguf                  # ISTA-DASLab GSQ-RCO i-quants (+ Unsloth UD-Q4_K_XL, experimental)
+  - strata                # Strata's own .strata builds (Inkling-2-Mini SQ-20)
+supported_kv_formats:
+  - q8_0                  # nearest catalog token for Strata's int8 KV (--kv int8), MEASURED 2026-10-06
+  - fp16                  # strata-inkling's own default KV with host KV offload (kv_fmt 0), MEASURED 2026-11-23
+  - fp8_e4m3              # strata-inkling --kv fp8 (kv_fmt 1; the engine's fp8_e4m3), the Inkling slug's default, MEASURED 2026-11-28
+supported_drafters: []    # MTP is Strata's built-in draft layer (--spec), not a club drafter
+# #1951 — what this engine changes about effort. The Flash-Next Strata
+# composes leave REASONING_EFFORT unset ON PURPOSE (#1951 decision 2026-11-06:
+# these routes stay at the template's xhigh), so default_when_unset is
+# load-bearing for the render. The wire off switch is PROBED (2026-11-15,
+# qwen3.8-flash-next-iq3s-dual :8018): a request's reasoning_effort none
+# answers with no thinking block, so off_switch/supports_none are declared.
+effort:
+  off_switch: "none"
+  supports_none: true
+  by_model:
+    qwen3.8-flash-next:
+      default_when_unset: xhigh
+      supports_none: true
+      maps: {high: xhigh, max: xhigh}
+      evidence: >-
+        docs/engines/STRATA.md "Reasoning and sampling defaults": with no
+        settings, a request that names no effort runs at the checkpoint
+        template's `reasoning_effort|default('xhigh')`, and `high` also maps to
+        `xhigh`. This fold table is NOT the one the same model gets on
+        vllm-stable, which also folds minimal->low. The request path's accepted
+        set is the pinned image's own `EFFORT` table
+        (`terminal/serve/frontend.py`: none/off/minimal/disabled/false -> off,
+        low, medium, high -> xhigh, xhigh, max -> xhigh, maximum -> xhigh);
+        `effort_kwargs` raises only for a name outside that table, and its 400
+        text "use none, low, medium or high" lists FEWER names than the server
+        accepts. The one check that does refuse `xhigh` is
+        `clean_shared_defaults` (`server.py` ~9220), which validates the saved
+        defaults of `POST /settings`, not a request. CORRECTION 2026-11-17
+        (review of #2091): the 2026-11-15 reading that `xhigh`/`max` 400 as
+        request names — and with it `refuses: [xhigh]` and the claim that a
+        client echoing the unset default back gets a 400 — is superseded.
+        Re-measured 2026-11-17 on this rig's qwen3.8-flash-next-iq3s-dual
+        (:8018, the same slug and pinned image 0.2.13, b6e18765): `none`,
+        `low`, `medium`, `high`, `xhigh`, `max` and `maximum` all answer 200
+        with real reasoning content; only a name outside the table (`extreme`)
+        400s. And `POST /settings` with `xhigh` or `max` 400s with exactly
+        "reasoning_effort: none, low, medium or high" — the only 400 that
+        rejects those two names. The pair's none claim stands from the
+        2026-11-15 probe: reasoning_effort none -> 0 chars of
+        reasoning_content (low -> 214).
+    inkling-2-mini:
+      default_when_unset: low
+      supports_none: true
+      evidence: >-
+        From 0.2.21 (engine 0.1.67) Strata's Inkling dialect
+        (terminal/serve/inkling_dialect.py) hands the request's effort to the
+        template: EFFORT_LEVEL none 0.0, minimal 0.1, low 0.2, medium 0.7, high
+        0.9, xhigh and max 0.99. A request that names none gets DEFAULT_EFFORT,
+        the server's STRATA_INKLING_EFFORT or else "low" (our launcher doesn't
+        set it). reasoning_effort none and enable_thinking false are level 0,
+        with enable_thinking false in the template, so thinking is off. A name
+        outside its EFFORT table raises ("unknown reasoning effort"). Measured
+        2026-11-24 on strata/inkling-2-mini-sq20-single (0.2.21's image), an
+        IPv4-validator prompt at temperature 0, reasoning_content chars
+        (completion tokens): none 0 (129), minimal 929 (427), low 1,274 (563),
+        medium 1,548 (602), high 2,510 (924), xhigh 2,883 (1,074); unset gave
+        exactly low's 1,274 (563). Top-level reasoning_effort and
+        chat_template_kwargs gave the same. HISTORY: in 0.2.19 and 0.2.20 the
+        dialect overwrote every request's effort with "none" (normalize_effort()
+        returned "none"); measured 2026-11-23 on 0.2.20's image, verify-full's
+        thinking check got no reasoning on either question.
+    qwen4-35b-a3b:
+      default_when_unset: high
+      supports_none: true
+      maps: {medium: high, max: xhigh}
+      evidence: >-
+        Strata's Qwen4 dialect (terminal/serve/qwen4_dialect.py in 0.2.28's
+        image) hands the request's effort to the template on its own words:
+        none / off / minimal / disabled / false -> thinking off
+        (enable_thinking false), low -> low, medium -> high, high -> high,
+        xhigh / max / maximum -> xhigh; any other name raises ("unknown
+        reasoning effort ... use off, low, high or xhigh"). A request that
+        names none runs at the run config's `effort`, which setup writes as
+        "high" (qwen4_family.DEFAULT_EFFORT, the template's own default); our
+        launcher writes no effort for this model. Wire-probed 2026-12-06 on
+        strata/qwen4-35b-a3b-balanced-single (0.2.28, strata-q4-lite
+        0.1.75.1), an IPv4-validator prompt at temperature 0, reasoning chars
+        (completion tokens): unset 1,381 (660) = high = medium; none, off,
+        minimal and chat_template_kwargs.enable_thinking false 0 (261); low
+        276 (272), the same as a chat_template_kwargs reasoning_effort low;
+        xhigh 1,617 (709) = max; "extreme" 400. The same probe on
+        strata/qwen4-35b-a3b-ud-q4kxl-dual (the GGUF build on the Strata
+        engine, the same server dialect), the same day: unset 1,111 (541) =
+        high = medium; none, off, minimal and enable_thinking false 0 (271);
+        low 84 (178); xhigh 1,297 (698) = max; "extreme" 400.
+  evidence: >-
+    Engine-wide (off_switch / supports_none): measured 2026-11-15 on
+    qwen3.8-flash-next-iq3s-dual (:8018) — reasoning_effort none -> 0 chars of
+    reasoning_content (low -> 214). Measured on that one pair; it is the
+    server's request handling, not a template property. The 400 wording is
+    under-inclusive of the accepted set — see the pair's evidence and its
+    2026-11-17 correction.
+
+notes: >
+  Strata (github.com/Niko1221/Strata, MIT): its own C++/CUDA engine for Qwen3.8-Flash-Next (the image also
+  bundles its strata-inkling engine for Inkling-2-Mini and its strata-q4-lite component for Qwen4-35B-A3B) plus a
+  Python server and a Terminal (`strata launch`), not a llama.cpp fork; it uses ggml's CPU backend
+  and llama.cpp's mtmd / gguf-py as libraries. From 0.2.1 upstream publishes a Docker image per
+  release (ghcr.io/niko1221/strata:<release>-<flavor>; cuda13 for RTX 20-50 with driver >= 580),
+  which these slugs pin by digest; club-3090's launcher (models/qwen3.8-flash-next/strata/launcher/)
+  writes the launch settings into setup's run config and then runs the image's own entrypoint. The
+  server needs an API key for everything but GET /health; the composes set one (club-3090's
+  default unless STRATA_API_KEY is set) and our tooling sends it (scripts/lib/engine-auth.sh).
+  x86-64 with AVX2 only (no DGX Spark). Serves on 8080 and answers /props like llama-server; its
+  runtime numbers come from GET /metrics (scripts/lib/strata_metrics.py), as its per-request lines
+  go to a file inside the container (/data/state/strata/launch/<preset>.engine.log). Engine kind
+  `strata` (#1672).

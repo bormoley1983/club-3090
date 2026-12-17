@@ -16,11 +16,14 @@
 #   URL=http://localhost:8030 bash scripts/health.sh
 #
 # Env:
-#   URL          API base. Default: registry-derived for qwen3.6-27b (curated
-#                DEFAULTS walk; currently :8020)
+#   URL          API base. Default: the running inference container's port, found
+#                the way verify.sh / bench.sh find it (preflight_autodetect_endpoint:
+#                any container publishing an engine port); with nothing running, the
+#                registry-derived port of qwen3.6-27b's default slug (currently :8020).
 #   CONTAINER    Target a specific named container instead of auto-matching.
-#                Default: unset → auto-match any recognized engine-prefix
-#                container (vllm-/llama-cpp-/ik-llama-/sglang-/beellama-).
+#                Default: the container autodetect found, else auto-match any
+#                recognized engine-prefix container (vllm-/llama-cpp-/ik-llama-/
+#                sglang-/beellama-). PREFLIGHT_NO_AUTODETECT=1 skips the autodetect.
 #   LOG_LINES    How many log lines to scan for AL/errors. Default: 200
 #   WATCH_INTERVAL seconds between refreshes for --watch. Default: 5
 
@@ -34,10 +37,22 @@ set -uo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-# Default endpoint follows the registry's curated DEFAULTS walk for qwen3.6-27b
-# instead of a hand-maintained :8020/:8010 literal that drifts from the catalog.
+# The running container + its port, exactly as verify.sh finds them (URL= and
+# CONTAINER= still win). Without this, health.sh probed qwen3.6-27b's default port
+# and reported "API not reachable" while another slug was serving on its own port.
+if [[ -f "${ROOT_DIR}/scripts/preflight.sh" ]]; then
+  # shellcheck source=preflight.sh
+  source "${ROOT_DIR}/scripts/preflight.sh"
+  preflight_autodetect_endpoint
+fi
+# With nothing running, the default endpoint follows the registry's curated
+# DEFAULTS walk for qwen3.6-27b instead of a hand-maintained :8020/:8010 literal
+# that drifts from the catalog.
 # The trailing literal is only a last resort when the registry can't be consulted.
 _DEFAULT_ENDPOINT_PORT=""
 if [[ -f "${ROOT_DIR}/scripts/lib/registry-lookup.sh" ]]; then
@@ -46,6 +61,16 @@ if [[ -f "${ROOT_DIR}/scripts/lib/registry-lookup.sh" ]]; then
   REGISTRY_LOOKUP_ROOT="${ROOT_DIR}"
   _DEFAULT_ENDPOINT_PORT="$(registry_lookup_default_port qwen3.6-27b 2>/dev/null || true)"
 fi
+# llamacpp_spec_args / llamacpp_draft_rate: the llama.cpp drafter, as verify-full's step 9 reads it
+# shellcheck source=lib/llamacpp-spec.sh
+source "${ROOT_DIR}/scripts/lib/llamacpp-spec.sh"
+# _slots_qengine_log: QEngine states its slot count only in its boot log (#1850)
+# shellcheck source=lib/served-slots.sh
+source "${ROOT_DIR}/scripts/lib/served-slots.sh"
+# qengine_spec_lines / qengine_spec_al / qengine_spec_split / qengine_expert_cache / qengine_request_lines: QEngine's runtime
+# lines, read in the one place report.sh reads them too (#2103)
+# shellcheck source=lib/qengine-log.sh
+source "${ROOT_DIR}/scripts/lib/qengine-log.sh"
 URL="${URL:-http://localhost:${_DEFAULT_ENDPOINT_PORT:-8020}}"
 CONTAINER="${CONTAINER:-}"
 LOG_LINES="${LOG_LINES:-200}"
@@ -64,6 +89,10 @@ WATCH_INTERVAL="${WATCH_INTERVAL:-5}"
 # converted. See scripts/lib/club-containers.sh.
 # shellcheck source=lib/club-containers.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/club-containers.sh"
+# Which engine it is: the decision is engine-kind.sh's (#1282); health.sh only
+# gathers the evidence (the container's image and name, /v1/models owned_by).
+# shellcheck source=lib/engine-kind.sh
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/engine-kind.sh"
 ENGINE_PREFIX_RE="$(club_container_re)"
 
 # Color helpers
@@ -96,17 +125,9 @@ probe() {
     return 1
   fi
 
-  # Detect served model name + engine
-  local model_name engine
-  model_name=$(echo "$models_json" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('data',[{}])[0].get('id','unknown'))" 2>/dev/null)
-  if echo "$models_json" | command grep -qi "owned_by.*llamacpp"; then
-    engine="llama.cpp"
-  else
-    engine="vLLM"
-  fi
-  ok "Serving model: ${model_name}  (engine: ${engine})"
-
-  # 2. Container — target CONTAINER= if set, else any recognized engine container
+  # The container — CONTAINER= (set by the user, or by the autodetect above) if
+  # set, else any recognized engine container. Found before the engine is named,
+  # because its image is the best evidence of which engine this is.
   local container container_id status_str started uptime
   if [[ -n "$CONTAINER" ]]; then
     # Exact-name match for the user-specified container.
@@ -114,6 +135,29 @@ probe() {
   else
     container=$(docker ps --format '{{.Names}}' 2>/dev/null | command grep -E "$ENGINE_PREFIX_RE" | head -1)
   fi
+
+  # Detect served model name + engine (image → container name → owned_by).
+  local model_name kind="unknown" engine
+  model_name=$(echo "$models_json" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('data',[{}])[0].get('id','unknown'))" 2>/dev/null)
+  if [[ -n "$container" ]]; then
+    kind=$(engine_kind_from_image "$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null)")
+    [[ "$kind" == unknown ]] && kind=$(engine_kind_from_container "$container")
+  fi
+  if [[ "$kind" == unknown ]]; then
+    kind=$(engine_kind_from_owned_by "$(echo "$models_json" | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('data') or [{}])[0].get('owned_by',''))" 2>/dev/null)")
+  fi
+  case "$kind" in
+    vllm)      engine="vLLM" ;;
+    llamacpp)  engine="llama.cpp" ;;
+    sglang)    engine="SGLang" ;;
+    exllamav3) engine="ExLlamaV3" ;;
+    strata)    engine="Strata" ;;
+    qengine)   engine="QEngine" ;;
+    *)         engine="unknown" ;;
+  esac
+  ok "Serving model: ${model_name}  (engine: ${engine})"
+
+  # 2. Container
   if [[ -z "$container" ]]; then
     warn "No matching container running on this host (server may be on another machine, or running as a host process)"
     container=""
@@ -183,6 +227,105 @@ else: print(f'{s//3600}h{(s%3600)//60:02d}m')
       local tput
       tput=$(echo "$logs" | command grep -oE 'Avg generation throughput: [0-9.]+ tokens/s' | tail -1 || true)
       [[ -n "$tput" ]] && ok "Last gen throughput: ${tput#Avg generation throughput: }"
+    elif [[ "$engine" == "SGLang" ]]; then
+      # SGLang logs one line per decode / prefill batch, e.g.
+      #   Decode batch, #running-req: 1, #full token: 0, full token usage: 0.00, …,
+      #   accept len: 1.37, accept rate: 0.09, cuda graph: True,
+      #   gen throughput (token/s): 1.35, #queue-req: 0
+      echo "SGLang runtime (last ${LOG_LINES} log lines):"
+      local usage decode_lines
+      usage=$(echo "$logs" | command grep -oE '(full )?token usage: [0-9.]+' | tail -1 | command grep -oE '[0-9.]+$' || true)
+      if [[ -n "$usage" ]]; then
+        ok "KV cache: $(awk -v u="$usage" 'BEGIN { printf "%.0f", u * 100 }')%  (token usage ${usage})"
+      else
+        dim "KV cache: no recent batch line in logs"
+      fi
+      decode_lines=$(echo "$logs" | command grep -E 'Decode batch' || true)
+      local al_lines
+      al_lines=$(echo "$decode_lines" | command grep -oE 'accept len: [0-9.]+' | tail -5 || true)
+      if [[ -n "$al_lines" ]]; then
+        ok "MTP/Spec-decode: accept len last 5 = $(echo "$al_lines" | awk '{ s += $3; n++ } END { if (n) printf "%.2f", s/n }')  ($(echo "$al_lines" | awk '{print $3}' | tr '\n' ',' | sed 's/,$//'))"
+      else
+        dim "Spec-decode: no recent decode batch in logs (server idle, or no drafter)"
+      fi
+      local tput reqs
+      tput=$(echo "$decode_lines" | command grep -oE 'gen throughput \(token/s\): [0-9.]+' | tail -1 | command grep -oE '[0-9.]+$' || true)
+      [[ -n "$tput" ]] && ok "Last gen throughput: ${tput} tokens/s"
+      reqs=$(echo "$logs" | command grep -E '(Decode|Prefill) batch' | tail -1 | command grep -oE '#(running|queue)-req: [0-9]+' | tr '\n' ' ' || true)
+      [[ -n "$reqs" ]] && dim "Requests at the last batch: ${reqs% }"
+    elif [[ "$engine" == "Strata" ]]; then
+      # Strata logs per request to a file inside the container, not to docker logs, so
+      # its numbers come from GET /metrics (scripts/lib/strata_metrics.py).
+      echo "Strata runtime (newest finished requests, from /metrics):"
+      local sm sm_c=()
+      # Project Maya (strata-maya) counts its drafts only in its engine log: the reader needs the container
+      [[ -n "$container" ]] && sm_c=(--container "$container")
+      if sm=$(python3 "${ROOT_DIR}/scripts/lib/strata_metrics.py" recent "$URL" "${sm_c[@]}" 2>&1); then
+        local s_req s_dec s_acc s_off s_hit s_ver s_kv s_slots
+        s_req=$(sed -n 's/^requests=//p' <<<"$sm");      s_dec=$(sed -n 's/^decode_tok_s=//p' <<<"$sm")
+        s_acc=$(sed -n 's/^accept_rate=//p' <<<"$sm");   s_off=$(sed -n 's/^drafts_offered=//p' <<<"$sm")
+        s_hit=$(sed -n 's/^hit_rate=//p' <<<"$sm");      s_ver=$(sed -n 's/^version=//p' <<<"$sm")
+        s_kv=$(sed -n 's/^kv=//p' <<<"$sm");             s_slots=$(sed -n 's/^expert_slots=//p' <<<"$sm")
+        dim "Engine ${s_ver}, KV ${s_kv}, ${s_slots} expert slots in VRAM"
+        if [[ "$s_req" == 0 ]]; then
+          dim "No finished requests yet (server idle since start)"
+        else
+          [[ -n "$s_dec" ]] && ok "Decode: ${s_dec} tokens/s over the last ${s_req} request(s)"
+          if [[ -n "$s_acc" ]]; then
+            ok "MTP draft acceptance: $(awk -v a="$s_acc" 'BEGIN { printf "%.1f", a * 100 }')% (${s_off} drafted)"
+          else
+            warn "MTP: no drafts offered in the last ${s_req} request(s) (drafter off, or not working)"
+          fi
+          [[ -n "$s_hit" ]] && ok "Expert-cache hit rate: $(awk -v h="$s_hit" 'BEGIN { printf "%.1f", h * 100 }')%"
+        fi
+      else
+        fail "could not read ${URL}/metrics: ${sm}"
+      fi
+    elif [[ "$engine" == "QEngine" ]]; then
+      # QEngine prints [stats] lines in llama.cpp's timing format and vLLM's SpecDecoding format, plus a
+      # [chat] line per request. Its slots and context are said only at boot, so those come from the
+      # whole log (the latest boot's); the rest from the last ${LOG_LINES} lines. Until #1846 it fell
+      # through to the llama.cpp branch below, which looked for a drafter on llama-server's command line.
+      echo "QEngine runtime (last ${LOG_LINES} log lines; slots and context from the boot log):"
+      local qe_slots qe_ctx qe_chat qe_tps qe_spec qe_al qe_last qe_ec
+      qe_slots="$(_slots_qengine_log "$container")"
+      qe_ctx="$(docker logs "$container" 2>&1 | command grep -oE '(max context|ready, context) [0-9]+' | tail -1 \
+        | command grep -oE '[0-9]+$' || true)"
+      if [[ -n "${qe_slots}${qe_ctx}" ]]; then
+        ok "Slots: ${qe_slots:-?} · context: ${qe_ctx:-?}"
+      else
+        dim "Slots / context: no boot line in the log"
+      fi
+      qe_chat=$(echo "$logs" | qengine_request_lines 3)
+      if [[ -n "$qe_chat" ]]; then
+        ok "Recent requests:"
+        echo "$qe_chat" | sed 's/^/      /'
+      else
+        dim "No requests in the last ${LOG_LINES} lines (server may be idle)"
+      fi
+      # The bare `eval time` line is DECODE; `prompt eval time` is PREFILL (as on llama.cpp below)
+      qe_tps=$(echo "$logs" | command grep -v 'prompt eval time' | command grep -oE 'eval time =[^,]*\(.*tokens per second\)' | tail -3 || true)
+      if [[ -n "$qe_tps" ]]; then
+        echo "  Recent decode rates:"
+        echo "$qe_tps" | sed 's/^/      /'
+      fi
+      # Draft acceptance counts MTP and lookup drafts together (Flash-Next drafts mostly by lookup), so the
+      # latest line's split is shown beside it. One-step lines (a 1-token request: AL 1.00) are left out
+      # of the average: they are warm-ups, not a rate.
+      qe_spec=$(echo "$logs" | qengine_spec_lines)
+      if [[ -n "$qe_spec" ]]; then
+        qe_al=$(echo "$qe_spec" | qengine_spec_al)
+        qe_last=$(echo "$qe_spec" | qengine_spec_split)
+        ok "Spec-decode (MTP + lookup): AL last $(echo "$qe_spec" | wc -l) = ${qe_al}${qe_last:+  (latest: ${qe_last})}"
+      else
+        dim "Spec-decode: no recent acceptance line in logs (server idle, or SPEC_N=0)"
+      fi
+      # Flash-Next's expert cache (the 27B has none)
+      qe_ec=$(echo "$logs" | qengine_expert_cache)
+      [[ -n "$qe_ec" ]] && ok "Expert cache: ${qe_ec}"
+    elif [[ "$engine" == "ExLlamaV3" || "$engine" == "unknown" ]]; then
+      echo "${engine} runtime:"
+      dim "runtime details aren't parsed for this engine — see: docker logs --tail ${LOG_LINES} ${container}"
     else
       # llama.cpp
       echo "llama.cpp runtime (last ${LOG_LINES} log lines):"
@@ -194,12 +337,27 @@ else: print(f'{s//3600}h{(s%3600)//60:02d}m')
       else
         dim "No slot activity in last ${LOG_LINES} lines (server may be idle)"
       fi
-      # Decode throughput
+      # Decode throughput. The bare `eval time` line is DECODE; `prompt eval time` is
+      # PREFILL, and a match on the substring listed an 86K-token prefill at 809 tok/s
+      # here as a decode rate.
       local llcpp_tps
-      llcpp_tps=$(echo "$logs" | command grep -oE 'eval time =[^,]*\(.*tokens per second\)' | tail -3 || true)
+      llcpp_tps=$(echo "$logs" | command grep -v 'prompt eval time' | command grep -oE 'eval time =[^,]*\(.*tokens per second\)' | tail -3 || true)
       if [[ -n "$llcpp_tps" ]]; then
         echo "  Recent decode rates:"
         echo "$llcpp_tps" | tail -3 | sed 's/^/      /'
+      fi
+      # Drafter: configured on llama-server's command line, and what it accepted in
+      # these log lines (scripts/lib/llamacpp-spec.sh, as verify-full's step 9 reads it)
+      local lc_cfg lc_out lc_rate lc_acc lc_gen lc_n
+      lc_cfg="$(llamacpp_spec_args "$container")"
+      lc_out="$(echo "$logs" | llamacpp_draft_rate)"
+      if [[ -n "$lc_out" ]]; then
+        read -r lc_rate lc_acc lc_gen lc_n <<<"$lc_out"
+        ok "Draft acceptance: $(awk -v a="$lc_rate" 'BEGIN { printf "%.1f", a * 100 }')% (${lc_acc}/${lc_gen} over the last ${lc_n} drafting request(s))${lc_cfg:+  [${lc_cfg}]}"
+      elif [[ -n "$lc_cfg" ]]; then
+        warn "Drafter configured (${lc_cfg}) but no drafts in the last ${LOG_LINES} log lines (idle since start, or not drafting: verify-full step 9 tells which)"
+      else
+        dim "Spec-decode: no drafter on llama-server's command line"
       fi
     fi
 

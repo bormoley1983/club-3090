@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: unit
 # Test: power-cap-sweep.sh multi-GPU logic (pure functions, mocked nvidia-smi/docker).
 #
 # Covers the bug-prone logic of the multi-GPU sweep redesign:
@@ -14,6 +15,7 @@
 # guards the logic that is wrong/subtle, with mocks. Functions are extracted with
 # sed (the repo pattern) so the script's main body doesn't run.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"

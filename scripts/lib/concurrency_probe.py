@@ -27,8 +27,13 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+# every request to the engine goes through engine_http (scripts/lib) — it resolves the
+# engine's API key (Strata 0.2+) from the URL through the repo's own helpers, lazily.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import engine_http
 
 # ~0.23 tok/char was calibrated on the BLOCK below (same as the heredoc).
 TOK_PER_CHAR = 0.23
@@ -96,18 +101,28 @@ def fmt_ttft(seconds):
 
 
 def parse_kv_tokens_text(txt):
-    """vLLM boot: 'GPU KV cache size: 210,000 tokens' (optional leading ~)."""
+    """KV pool size from a boot log: vLLM 'GPU KV cache size: 210,000 tokens' (optional
+    leading ~) or SGLang 'max_total_num_tokens=547147'. The last boot in the log wins."""
     if not txt:
         return None
-    matches = list(
-        re.finditer(r"GPU KV cache size:\s*~?([\d,]+)\s*tokens", txt, re.I)
-    )
+    matches = list(re.finditer(
+        r"GPU KV cache size:\s*~?([\d,]+)\s*tokens|max_total_num_tokens=(\d+)", txt, re.I))
     if not matches:
         return None
-    return int(matches[-1].group(1).replace(",", ""))
+    m = matches[-1]
+    return int((m.group(1) or m.group(2)).replace(",", ""))
 
 
-def detect_kv_tokens(container):
+def detect_kv_tokens(container, url=""):
+    """KV pool in tokens. SGLang reports it on its server info. Otherwise it's the boot log:
+    the tail first (the latest boot of a restarted container), then the head (#1537: on a
+    container that has served for a while the boot line has scrolled out of a --tail window,
+    and the card read "KV ?")."""
+    if url:
+        info = _sglang_info(url)
+        tok = (info or {}).get("max_total_num_tokens")
+        if isinstance(tok, int) and tok > 0:
+            return tok
     if not container:
         return None
     try:
@@ -121,8 +136,8 @@ def detect_kv_tokens(container):
         )
         txt = (out.stdout or "") + (out.stderr or "")
     except Exception:
-        return None
-    return parse_kv_tokens_text(txt)
+        txt = ""
+    return parse_kv_tokens_text(txt) or parse_kv_tokens_text(_docker_logs_head(container))
 
 
 def plan_matrix(
@@ -304,7 +319,133 @@ def pct(xs, q):
     return ss[min(len(ss) - 1, int(q * len(ss)))]
 
 
-def engine_stats(container):
+# (running, waiting) gauge names, per engine that publishes them. The page itself says which engine it is:
+# only one family's names appear on it. SGLang serves them on the API port with --enable-metrics (every
+# shipped SGLang compose but the EAGLE3 experiments); QEngine on its metrics port (QEngineMetricsPage).
+GAUGE_PAIRS = (
+    ("vllm:num_requests_running", "vllm:num_requests_waiting"),
+    ("sglang:num_running_reqs", "sglang:num_queue_reqs"),
+    ("qengine_active_sequences", "qengine_queued_requests"),
+)
+GAUGE_RUNNING, GAUGE_WAITING = GAUGE_PAIRS[0]   # vLLM's, the names older callers and tests use
+
+
+def metrics_gauges(text):
+    """(running, waiting) from a Prometheus text page: each gauge summed over its samples (one per engine),
+    None for a gauge the page doesn't have. Names match exactly, so vllm:num_requests_waiting_by_reason is not
+    the waiting gauge. The first engine family with a gauge on the page wins."""
+    names = {n for pair in GAUGE_PAIRS for n in pair}
+    found = dict.fromkeys(names)
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(None, 1)[0]
+        if name not in found:
+            continue
+        rest = line[line.rindex("}") + 1:] if "{" in line else line[len(name):]
+        try:
+            value = float(rest.split()[0])
+        except (IndexError, ValueError):
+            continue
+        found[name] = (found[name] or 0.0) + value
+    for run_name, wait_name in GAUGE_PAIRS:
+        run, wait = found[run_name], found[wait_name]
+        if run is not None or wait is not None:
+            return (None if run is None else int(run), None if wait is None else int(wait))
+    return (None, None)
+
+
+# QEngine publishes its gauges on a second port (9393 in the container, QE_METRICS_PORT when set),
+# which the composes don't publish; qengine_metrics owns that port and reads it inside the container.
+def container_metrics_page(container):
+    """QEngine's /metrics page read inside ``container``, or "" when it can't be read."""
+    import qengine_metrics
+    return qengine_metrics.read_in_container(container, "/metrics")
+
+
+class GaugePoller:
+    """The peaks of the engine's running / waiting gauges while a round runs, read from /metrics every
+    ``interval`` seconds on a thread (#1782).
+
+    vLLM's `Running: N reqs` log line comes once per VLLM_LOG_STATS_INTERVAL (10 s by default), so a round of
+    a few seconds gets one sample at most, and one sample taken as a stream finishes reads below N though
+    every stream ran. /metrics has the same gauges at any moment. ``available`` is False when the first page
+    has neither gauge (an engine that doesn't publish them); the caller then falls back to the log lines."""
+
+    def __init__(self, url, interval=0.1, container=""):
+        self.url = url.rstrip("/") + "/metrics"
+        self.interval = interval
+        self.container = container
+        self._via_container = False     # set once the API port's page has no gauges and the container's has
+        self.run_max = self.wait_max = None
+        self.run_last = self.wait_last = None   # the round's last sample: the log line's stand-in where there is none
+        self.samples = 0
+        self.available = True
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _read(self):
+        if self._via_container:
+            return metrics_gauges(container_metrics_page(self.container))
+        try:
+            with engine_http.urlopen(self.url, timeout=2) as r:
+                got = metrics_gauges(r.read().decode("utf-8", "replace"))
+        except Exception:
+            got = (None, None)
+        if got == (None, None) and self.samples == 0 and self.container:
+            # the API port has no gauges: QEngine's are on its own metrics port, read with docker exec,
+            # which costs a process per sample, so the interval goes up to 0.5 s
+            got = metrics_gauges(container_metrics_page(self.container))
+            if got != (None, None):
+                self._via_container = True
+                self.interval = max(self.interval, 0.5)
+        return got
+
+    def _loop(self):
+        while not self._stop.is_set():
+            run, wait = self._read()
+            if run is None and wait is None:
+                if self.samples == 0:
+                    self.available = False          # nothing to poll: stop asking
+                    return
+            else:
+                self.samples += 1
+                self.run_last, self.wait_last = run, wait
+                if run is not None:
+                    self.run_max = run if self.run_max is None else max(self.run_max, run)
+                if wait is not None:
+                    self.wait_max = wait if self.wait_max is None else max(self.wait_max, wait)
+            self._stop.wait(self.interval)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        if self.samples == 0:
+            self.available = False
+        return False
+
+
+def _docker_logs(args):
+    """``docker logs <args>`` as text (stdout and stderr), or None when docker fails."""
+    try:
+        out = subprocess.run(
+            ["docker", "logs", *args],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:
+        return None
+    return (out.stdout or "") + (out.stderr or "")
+
+
+def engine_stats(container, since=None, until=None):
     # vLLM logs "Running: N reqs, Waiting: M reqs" and a prefix-cache hit rate.
     # Running is the concurrency the scheduler ACTUALLY admits, which can be far
     # below max_num_seqs when --max-num-batched-tokens caps the per-step budget:
@@ -316,23 +457,30 @@ def engine_stats(container):
     # last sample is racy — taken at an arbitrary moment relative to request
     # lifetimes, so a request that finished first reads ``running < N`` though it
     # was admitted and ran. (Peak tracking from @voiceagentscc's #1212.)
+    #
+    # ``since`` / ``until`` (Unix seconds) are the round's start and end. Running and
+    # Waiting are read only from lines docker logged inside that window (#1782): vLLM
+    # prints them every VLLM_LOG_STATS_INTERVAL (10 s by default), so a round shorter
+    # than that usually has no line of its own, and the recent tail holds only lines
+    # from other moments: the idle `Running: 0` after an MTP request that took 1.5 s,
+    # or an earlier rung's peak. Read as this round's peak, those failed admission and
+    # stopped the sweep at N=1. No line inside the window is no data, which
+    # admission_ok() does not fail. The hit rate still comes from the recent tail: it is
+    # a rolling figure, and the line that covers this round can land after it ends.
     if not container:
         return (None, None, None, None, None)
-    try:
-        out = subprocess.run(
-            ["docker", "logs", "--tail", "400", container],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            encoding="utf-8",
-            errors="replace",
-        )
-        txt = (out.stdout or "") + (out.stderr or "")
-    except Exception:
+    txt = _docker_logs(["--tail", "400", container])
+    if txt is None:
         return (None, None, None, None, None)
+    gauges = txt
+    if since is not None:
+        window = ["--since", f"{since:.6f}"]
+        if until is not None:
+            window += ["--until", f"{until:.6f}"]
+        gauges = _docker_logs(window + [container]) or ""
     run = wait = run_max = wait_max = hit = None
     for m in re.finditer(
-        r"Running:\s*(\d+)\s*reqs?,\s*Waiting:\s*(\d+)\s*reqs?", txt
+        r"Running:\s*(\d+)\s*reqs?,\s*Waiting:\s*(\d+)\s*reqs?", gauges
     ):
         r, w = int(m.group(1)), int(m.group(2))
         run, wait = r, w
@@ -343,21 +491,241 @@ def engine_stats(container):
     return (run, wait, run_max, wait_max, hit)
 
 
-def vram_used_mb():
+# ── which container, and is a drafter on (#1537) ──────────────────────────────
+# The card's container and spec label used to come from a name heuristic (`vllm-(qwen|gemma)`) and
+# a grep of the container's Cmd. Both lied on #1537: an SGLang container was never found (card
+# listed every GPU on the host, spec "?"), and a vLLM compose that builds --speculative-config in
+# its entrypoint script from SPEC_N read "spec off" with MTP n=4 running. These read the truth:
+# the container publishing the probed URL (chosen in concurrency-probe.sh by club_container_for_url,
+# which also checks the URL's host — #1584), and the drafter the ENGINE says it loaded.
+def _docker_logs_head(container, max_lines=6000):
+    """The first ``max_lines`` lines of the container's log. The boot config lives there, and on
+    a container that has served for a while a --tail window has long scrolled past it."""
     try:
-        out = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=memory.used",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        ).stdout
-        return sum(int(x) for x in out.split())
+        proc = subprocess.Popen(["docker", "logs", container], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                errors="replace")
     except Exception:
-        return -1
+        return ""
+    lines = []
+    try:
+        for line in proc.stdout:
+            lines.append(line)
+            if len(lines) >= max_lines:
+                break
+    finally:
+        proc.kill()
+        proc.wait()
+    return "".join(lines)
+
+
+_SPEC_NAMES = {"mtp": "MTP", "dflash": "DFlash", "ngram": "ngram", "ngram_gpu": "ngram",
+               "eagle": "EAGLE", "eagle3": "EAGLE3", "draft_model": "draft model",
+               "nextn": "MTP", "standalone": "draft model"}
+
+
+def spec_label_from_vllm_log(txt):
+    """'MTP n=4' / 'spec off' from vLLM's engine-config line, or None when the log doesn't say.
+    The LAST boot in the log wins (a restarted container keeps its earlier boots' lines)."""
+    found = list(re.finditer(
+        r"speculative_config=(None|SpeculativeConfig\(method='([A-Za-z0-9_]+)'"
+        r"(?:[^)]*?num_spec_tokens=(\d+))?[^)]*\))", txt or ""))
+    if not found:
+        return None
+    m = found[-1]
+    if m.group(1) == "None":
+        return "spec off"
+    name = _SPEC_NAMES.get(m.group(2).lower(), m.group(2))
+    return f"{name} n={m.group(3)}" if m.group(3) else name
+
+
+_QE_BOOT = "==== qengine server start"
+
+
+def spec_label_from_qengine_log(txt):
+    """'MTP' / 'MTP + lookup' / 'lookup (MTP off)' / 'MTP off' from QEngine's own log, or None when it isn't
+    one. QEngine prints no drafter line at boot: MTP runs unless --mtp-k 0 is on its argv line. Lookup drafts are
+    on by default but fire only on repeated text, so they are named once its per-request SpecDecoding lines
+    ("MTP a/b, lookup c/d") show one, and "MTP off" never claims lookup is off. Only the LAST boot counts."""
+    txt = txt or ""
+    at = txt.rfind(_QE_BOOT)
+    if at < 0:
+        return None
+    boot = txt[at:]
+    argv = re.search(r"^argv: .*$", boot, re.M)
+    mtp_off = bool(argv and re.search(r"--mtp-k[ =]0\b", argv.group(0)))
+    mtp = lookup = 0
+    for m in re.finditer(r"\(MTP (\d+)/(\d+), lookup (\d+)/(\d+), \d+ steps\)", boot):
+        mtp += int(m.group(2))
+        lookup += int(m.group(4))
+    if mtp_off and not mtp:
+        return "lookup (MTP off)" if lookup else "MTP off"
+    return "MTP + lookup" if lookup else "MTP"
+
+
+def spec_label_from_sglang_info(info):
+    """Same, from SGLang's /get_server_info JSON, or None when it carries no spec fields."""
+    if not isinstance(info, dict) or "speculative_algorithm" not in info:
+        return None
+    algo = info.get("speculative_algorithm")
+    if not algo:
+        return "spec off"
+    a = str(algo).lower()
+    draft = info.get("speculative_draft_model_path")
+    if a == "eagle" and (not draft or draft == info.get("model_path")):
+        a = "mtp"   # EAGLE over the target's own checkpoint = its in-checkpoint MTP head
+    name = _SPEC_NAMES.get(a, str(algo))
+    steps = info.get("speculative_num_steps")
+    return f"{name} n={steps}" if isinstance(steps, int) and steps > 0 and name != "DFlash" else name
+
+
+def _sglang_info(url):
+    for path in ("/get_server_info", "/server_info"):
+        try:
+            with engine_http.urlopen(url.rstrip("/") + path, timeout=5) as r:
+                info = json.loads(r.read().decode("utf-8", "replace"))
+            if isinstance(info, dict):
+                return info
+        except Exception:
+            continue
+    return None
+
+
+def _container_image(container):
+    """The image a container runs, or "" when docker can't say."""
+    try:
+        r = subprocess.run(["docker", "inspect", container, "--format", "{{.Config.Image}}"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+    except Exception:
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _served_context_module():
+    """scripts/lib/served_context.py — the one ladder (#2239). Imported from this file's own
+    directory so it resolves whether this module is run as a script or imported by one."""
+    try:
+        import served_context
+        return served_context
+    except ImportError:
+        import importlib.util
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "served_context.py")
+        spec = importlib.util.spec_from_file_location("served_context", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def served_max_len(url, container=""):
+    """The context one request may use, as the engine reports it — from the shared ladder
+    (#2239), in this order: SGLang's server-info context_length, /props (llama.cpp, and
+    QEngine 1.7.x, whose props() sets n_ctx from max_model_len), /v1/models max_model_len,
+    the container's flags, then its boot log. None when none of them answers (the caller
+    falls back to the container's flags).
+
+    Kept as this module's own entry point so callers do not care where the ladder lives.
+    The reasons the order is what it is live with the ladder: #1537 (a Cmd grep for
+    `max-model-len N` read "?" for vLLM auto-fit and for every SGLang compose) and #1846
+    (llama.cpp nests n_ctx; QEngine's older images named it only in the boot log).
+    """
+    d = _served_context_module().detect(url=url or "", container=container or "")
+    return d["value"] or None
+
+def spec_label(container, url):
+    """What the engine says it is running, or "" when it can't be read (the caller then falls
+    back to the container's flags)."""
+    if url:
+        info = _sglang_info(url)
+        lab = spec_label_from_sglang_info(info) if info else None
+        if lab:
+            return lab
+    if container:
+        head = _docker_logs_head(container)
+        lab = spec_label_from_vllm_log(head)
+        if lab:
+            return lab
+        # QEngine: its argv sits at the head, but the drafts it reports come per request, so read it all
+        lab = spec_label_from_qengine_log(head if _QE_BOOT not in head else (_docker_logs([container]) or head))
+        if lab:
+            return lab
+    return ""
+
+
+# ── which GPUs the numbers cover (#1502) ──────────────────────────────────────
+# VRAM and the GPU label belong to the container under test, not to the machine. Summed rig-wide, a
+# neighbouring service's memory decided the leak gate (vram_ok) and a 12 GB card reported a 54 GB
+# peak under "4x RTX 3090". The container's GPUs come from `docker inspect`, read by
+# run_context.visible_gpu_selectors (DeviceRequests, then NVIDIA_VISIBLE_DEVICES, then
+# CUDA_VISIBLE_DEVICES) — the same reading quality-test.sh's run metadata uses.
+def container_gpus(container):
+    """(selectors, scope). selectors: the host GPU indices/UUIDs the container sees, or None for
+    every GPU on the host. scope: which GPUs the probe's numbers cover, in words."""
+    if not container:
+        return None, "every GPU on the host (rig-wide: no container to scope to)"
+    try:
+        out = subprocess.run(["docker", "inspect", container], capture_output=True, text=True,
+                             encoding="utf-8", timeout=10)
+        inspect = json.loads(out.stdout)[0]
+    except Exception:
+        return None, f"every GPU on the host (rig-wide: could not inspect container {container})"
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from run_context import visible_gpu_selectors
+        selectors = visible_gpu_selectors(inspect)
+    except Exception:
+        return None, "every GPU on the host (rig-wide: run_context.py unavailable)"
+    if selectors is None:
+        return None, f"every GPU on the host (container {container} sees them all)"
+    return selectors, f"GPU {', '.join(selectors)} (container {container})"
+
+
+def _smi_rows():
+    out = subprocess.run(
+        ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    ).stdout
+    rows = []
+    for line in out.strip().splitlines():
+        c = [x.strip() for x in line.split(",")]
+        if len(c) >= 4 and c[3].isdigit():
+            rows.append({"index": c[0], "uuid": c[1], "name": c[2], "mb": int(c[3])})
+    return rows
+
+
+def _scoped(rows, selectors):
+    if selectors is None:
+        return rows
+    by_key = {**{r["index"]: r for r in rows}, **{r["uuid"]: r for r in rows}}
+    return [by_key[s] for s in selectors if s in by_key]
+
+
+def vram_by_gpu(selectors=None):
+    """{GPU index: MB used} on the GPUs in scope; {} when nvidia-smi fails or none match."""
+    try:
+        return {r["index"]: r["mb"] for r in _scoped(_smi_rows(), selectors)}
+    except Exception:
+        return {}
+
+
+def vram_used_mb(selectors=None):
+    by = vram_by_gpu(selectors)
+    return sum(by.values()) if by else -1
+
+
+def gpu_label(selectors=None):
+    """'1× GeForce RTX 3060', '2× GeForce RTX 3090 + 1× GeForce RTX 3060', or '? GPU'."""
+    try:
+        rows = _scoped(_smi_rows(), selectors)
+    except Exception:
+        rows = []
+    if not rows:
+        return "? GPU"
+    names = {}
+    for r in rows:
+        name = re.sub(r"^NVIDIA ", "", r["name"])
+        names[name] = names.get(name, 0) + 1
+    return " + ".join(f"{n}× {name}" for name, n in names.items())
 
 
 def parse_result_line(line):
@@ -421,7 +789,7 @@ def format_result(fields):
     return "RESULT " + " ".join(parts)
 
 
-def admission_ok(run_peaks, n):
+def admission_ok(run_peaks, n, wait_peaks=None):
     """Were all ``n`` streams actually admitted?
 
     ``run_peaks`` is the PER-ROUND PEAK ``Running:`` value — NOT the last sample.
@@ -429,13 +797,21 @@ def admission_ok(run_peaks, n):
     though it ran, so the last sample cannot prove under-admission. A peak that
     reached ``n`` proves ``n`` were admitted; a later dip is just completion.
 
-    Fails CLOSED when peaks exist and never reached ``n``. True when there is no
-    engine data — absence of evidence is not evidence of under-admission.
+    A peak below ``n`` fails only when something WAITED (``wait_peaks``, the
+    per-round peak of the Waiting gauge, above 0). A request the engine couldn't
+    admit — max_num_seqs, the batched-token budget, preemption — sits in Waiting;
+    one that already finished leaves Running without entering it. #1782's live
+    rerun on the reference rig: N=2, both streams decoding at once (aggregate
+    1.8x one stream), and the round's one log sample read `Running: 1, Waiting: 0`
+    as the first stream finished. Until then a peak below ``n`` failed on its own
+    (#1212's fail-closed rule). True when there is no engine data — absence of
+    evidence is not evidence of under-admission.
     """
     peaks = [r for r in run_peaks if r is not None]
-    if not peaks:
+    if not peaks or max(peaks) >= n:
         return True
-    return max(peaks) >= n
+    waits = [w for w in (wait_peaks or []) if w is not None]
+    return not (waits and max(waits) > 0)
 
 
 def vram_ok(leak, growth):
@@ -529,7 +905,7 @@ def run_probe():
         req = urllib.request.Request(
             URL + "/v1/chat/completions",
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers=engine_http.headers(URL),
         )
         t0 = time.time()
         t_first = None
@@ -538,7 +914,7 @@ def run_probe():
         chunks = 0
         cached = 0
         try:
-            resp = urllib.request.urlopen(req, timeout=REQ_TIMEOUT)
+            resp = engine_http.urlopen(req, timeout=REQ_TIMEOUT)
             for raw in resp:
                 line = raw.decode("utf-8", "ignore").strip()
                 if not line.startswith("data:"):
@@ -607,7 +983,15 @@ def run_probe():
         f"{'agg_t/s':>8} {'per-strm':>9} {'ttft_ms':>8} {'pf_t/s':>7}"
         f" {'ttft_p95':>9} {'tps_p05':>8} {'run/wait':>10} {'pfxhit':>6}"
     )
-    vram0 = vram_used_mb()
+    if os.environ.get("CP_REMOTE") == "1":
+        # An empty selection, not None (= every GPU): nothing local is the server's, so VRAM is
+        # unmeasured (-1) — the same path as a host without nvidia-smi, which the verdict skips.
+        gpu_sel, gpu_scope = [], "none — remote endpoint; VRAM is not measured from this host"
+    else:
+        gpu_sel, gpu_scope = container_gpus(CONTAINER)
+    print(f"[probe] VRAM measured on: {gpu_scope}")
+    vram0 = vram_used_mb(gpu_sel)
+    peak_by_gpu = {}
     vram_by_round = []
     mtps_by_round = []
     agg_by_round = []
@@ -626,13 +1010,17 @@ def run_probe():
     hit_by_round = []
     for rnd in range(1, ROUNDS + 1):
         t0 = time.time()
-        with cf.ThreadPoolExecutor(max_workers=N) as ex:
+        with GaugePoller(URL, container=CONTAINER) as gauges, cf.ThreadPoolExecutor(max_workers=N) as ex:
             res = list(ex.map(lambda s: one(s, rnd), range(N)))
-        wall = time.time() - t0
+        t_end = time.time()
+        wall = t_end - t0
         done = sum(1 for r in res if r["ok"])
         silent = sum(1 for r in res if r["silent"])
         errs = sum(1 for r in res if r["err"])
-        v = vram_used_mb()
+        by_gpu = vram_by_gpu(gpu_sel)
+        v = sum(by_gpu.values()) if by_gpu else -1
+        for gpu, mb in by_gpu.items():
+            peak_by_gpu[gpu] = max(peak_by_gpu.get(gpu, 0), mb)
         vram_by_round.append(v)
         agg = sum(r["toks"] for r in res) / wall if wall else 0
         tps_ok = [r["tps"] for r in res if r["ok"] and r["tps"] > 0]
@@ -656,7 +1044,11 @@ def run_probe():
         tps_p05 = pct(tps_ok, 0.05)
         ttft_p95_by_round.append(ttft_p95)
         tps_p05_by_round.append(tps_p05)
-        run, wait, run_max, wait_max, hit = engine_stats(CONTAINER)
+        run, wait, run_max, wait_max, hit = engine_stats(CONTAINER, since=t0, until=t_end)
+        if gauges.available:            # /metrics, polled through the round, beats the log lines' one sample
+            run_max, wait_max = gauges.run_max, gauges.wait_max
+            if run is None and wait is None:    # no stats line in the log (SGLang, QEngine): the gauges' last sample
+                run, wait = gauges.run_last, gauges.wait_last
         run_by_round.append(run)
         wait_by_round.append(wait)
         runmax_by_round.append(run_max)
@@ -705,7 +1097,7 @@ def run_probe():
     # request completed, so every entry reads 0 and their max is 0.
     run_peak = max([r for r in runmax_by_round if r is not None], default=None)
     wait_peak = max([w for w in waitmax_by_round if w is not None], default=None)
-    admitted_ok = admission_ok(runmax_by_round, N)
+    admitted_ok = admission_ok(runmax_by_round, N, waitmax_by_round)
 
     # ⚠️ Admission is deliberately NOT a term here. It never was, and adding it
     # would put a metrics-sampling race into the fit verdict — a run where every
@@ -713,16 +1105,28 @@ def run_probe():
     # Genuine under-admission still shows as done < N (which feeds `bad`), as
     # requests WAITING, and in the peak reported below.
     clean_fit = (bad == 0) and vram_ok(leak, GROWTH)
+    # #2096: did the engine run fewer than N at once while something WAITED? Same
+    # evidence as admitted_ok (peaks, not last samples). None = no engine gauges,
+    # so a queue would not show. It stays out of `pass` for the reason above, but a
+    # queued rung measured fewer streams than N: the verdict says so, the envelope
+    # row isn't offered, and RESULT carries queued=1 so the sweep's knee skips it.
+    queued = None if run_peak is None else (not admitted_ok)
     floor_ok = (report_tps >= TPS_FLOOR) if TPS_FLOOR > 0 else True
     retention_ok = (retention >= RETENTION_MIN) if ROUNDS >= 3 else True
     PASS = clean_fit and floor_ok and (retention_ok if VALIDATE else True)
 
     print(f"\n=== verdict (N={N}) ===")
-    print(
-        f"  VRAM: cold {vram0} -> warm {warm} MB (pool fill {pool_fill} MB, expected) "
-        f"-> final {vram_by_round[-1]} MB (post-warm growth {leak} MB / {GROWTH})  "
-        f"peak {vram_peak} MB"
-    )
+    if vram0 < 0:
+        print(f"  VRAM: not measured ({gpu_scope})")
+    else:
+        print(
+            f"  VRAM: cold {vram0} -> warm {warm} MB (pool fill {pool_fill} MB, expected) "
+            f"-> final {vram_by_round[-1]} MB (post-warm growth {leak} MB / {GROWTH})  "
+            f"peak {vram_peak} MB"
+        )
+    if peak_by_gpu:
+        print("  VRAM peak per GPU: " + " · ".join(f"GPU {g} {mb} MB" for g, mb in peak_by_gpu.items())
+              + f"  ({gpu_scope})")
     print(
         f"  per-stream decode: {report_tps:.1f} tok/s (steady) · aggregate "
         f"{report_agg:.1f} tok/s "
@@ -776,11 +1180,27 @@ def run_probe():
         flags.append("tps-floor")
     if VALIDATE and not retention_ok:
         flags.append("retention")
+    queued_note = (
+        f", but QUEUED: the engine ran at most {run_peak} of {N} at once, so this rung measured "
+        f"{run_peak} streams, not {N}"
+        if queued
+        else ""
+    )
     print(
         f"  concurrency {N} @ ~{PTOK} tok: "
-        f"{'PASS — sustained clean' if PASS else 'FAIL — ' + ','.join(flags)}"
+        f"{'PASS — sustained clean' + queued_note if PASS else 'FAIL — ' + ','.join(flags) + queued_note}"
     )
-    if PASS:
+    if queued is None:
+        print(
+            "  queueing: not measured — no engine gauges were readable (vLLM / SGLang / QEngine "
+            "metrics), so requests that waited would not show here"
+        )
+    if PASS and queued:
+        print(
+            f"  envelope row: not offered — requests queued; size max_num_seqs from a rung where "
+            f"all N ran at once"
+        )
+    elif PASS:
         print(
             f"  envelope row: max_num_seqs: {N}  validated: {{ concurrency_soak: "
             f"'{N} @ ~{PTOK // 1000}K, {report_tps:.0f} tok/s/stream, {leak} MB post-warm', "
@@ -796,6 +1216,9 @@ def run_probe():
         "retention": f"{retention:.3f}",
         "leak": leak,
         "vram_peak": vram_peak,
+        # #1502: which GPUs vram_peak covers ("all" = every GPU on the host) and each one's peak
+        "vram_gpus": ("all" if gpu_sel is None else ",".join(gpu_sel) or "none"),
+        "vram_peak_gpus": ",".join(f"{g}:{mb}" for g, mb in peak_by_gpu.items()) or "-",
         "floor_ok": int(floor_ok),
         "ttft_ms": f"{steady_ttft * 1000:.0f}",
         "pf_tps": _fmt_num(steady_pf, 1),
@@ -805,6 +1228,7 @@ def run_probe():
         "waiting": "-" if s_wait is None else s_wait,
         "running_max": "-" if run_peak is None else run_peak,
         "waiting_max": "-" if wait_peak is None else wait_peak,
+        "queued": "-" if queued is None else int(queued),
         "prefix_hit": "-" if s_hit is None else f"{s_hit:.1f}",
         "cache": CACHE,
         "cached_toks": f"{steady_cached:.0f}",
@@ -1018,6 +1442,7 @@ def recommend_compose(record):
         "full_ctx": _row_summary(_best_row(rows, agent_ctx) if agent_ctx else None),
         "served_max_len": served,
         "engine": record.get("engine") or "",
+        "seq_knob": record.get("seq_knob") or "",
         "slug": record.get("slug") or "",
     }
 
@@ -1035,20 +1460,33 @@ def format_recommend(rec):
     slug = rec.get("slug") or "<slug>"
     engine = (rec.get("engine") or "").lower()
     lines = ["=== recommend ==="]
+    # The compose env knobs: SGLang composes take MAX_RUNNING_REQUESTS / CONTEXT_LENGTH, and
+    # ignore MAX_NUM_SEQS / MAX_MODEL_LEN (#1537's card told an SGLang user to set MAX_NUM_SEQS).
+    seq_knob, ctx_knob = (("MAX_RUNNING_REQUESTS", "CONTEXT_LENGTH") if engine == "sglang"
+                          else ("MAX_NUM_SEQS", "MAX_MODEL_LEN"))
+    # QEngine composes take QE_MAX_SEQS (27B) / FLASH_MAX_SEQS (Flash-Next), which the probe reads
+    # off the boot log, and have no context-length knob: the context stays at what the engine serves.
+    qengine = engine == "qengine"
+    if qengine:
+        seq_knob = rec.get("seq_knob") or "QE_MAX_SEQS"
 
     def knobs(n, ctx_keep, ctx_set=None):
-        launch = [f"MAX_NUM_SEQS={n}"]
+        if qengine:
+            return [f"    {seq_knob}={n}", f"    {seq_knob}={n} bash scripts/switch.sh {slug}",
+                    "    QEngine: the context stays as served (no knob); slots share VRAM with the KV pool"
+                    " and, on Flash-Next, the expert cache, so fewer slots can be faster: re-measure"]
+        launch = [f"{seq_knob}={n}"]
         if ctx_set is not None:
-            launch.append(f"MAX_MODEL_LEN={ctx_set}")
+            launch.append(f"{ctx_knob}={ctx_set}")
         launch.append(f"bash scripts/switch.sh {slug}")
         out = [
-            f"    MAX_NUM_SEQS={n}",
+            f"    {seq_knob}={n}",
         ]
         if ctx_set is not None:
-            out.append(f"    MAX_MODEL_LEN={ctx_set}")
+            out.append(f"    {ctx_knob}={ctx_set}")
         else:
             keep = fmt_ctx(ctx_keep) if ctx_keep else "compose default"
-            out.append(f"    MAX_MODEL_LEN=<keep {keep}>")
+            out.append(f"    {ctx_knob}=<keep {keep}>")
         out.append(f"    {' '.join(launch)}")
         if engine in ("llamacpp", "llama.cpp", "ik_llama", "ik-llama"):
             c = ctx_set if ctx_set is not None else ctx_keep
@@ -1065,7 +1503,8 @@ def format_recommend(rec):
         )
 
     served_s = fmt_ctx(served) if served else "compose default"
-    lines.append(f"  served max-model-len={served_s} (usually keep this)")
+    ctx_word = "context length" if engine == "sglang" else "max-model-len"
+    lines.append(f"  served {ctx_word}={served_s} (usually keep this)")
     lines.append("")
 
     if full:
@@ -1081,9 +1520,9 @@ def format_recommend(rec):
             lines.append("")
             lines.append(cell_line("max aggregate (short prompts only)", peak))
             lines.extend(knobs(peak["n"], served, ctx_set=peak["ctx"]))
-            if served and peak["ctx"] < served:
+            if served and peak["ctx"] < served and not qengine:
                 lines.append(
-                    f"    do not drop MAX_MODEL_LEN unless traffic stays near {fmt_ctx(peak['ctx'])} — "
+                    f"    do not drop {ctx_knob} unless traffic stays near {fmt_ctx(peak['ctx'])} — "
                     f"raising slots to {peak['n']} at {served_s} will not reproduce {peak['agg']:.0f} tok/s"
                 )
         elif engine.startswith("vllm") or engine == "":
@@ -1127,10 +1566,30 @@ def main(argv=None):
     p.add_argument("--plan-tsv", action="store_true")
     p.add_argument("--card", action="store_true")
     p.add_argument("--detect-kv", action="store_true")
+    p.add_argument("--gpu-label", action="store_true",
+                   help="'N× <GPU name>' for the GPUs $CONTAINER sees (every GPU when it can't be resolved)")
+    p.add_argument("--served-max-len", action="store_true",
+                   help="context length the engine at $URL / in $CONTAINER serves (empty when unreadable)")
+    p.add_argument("--spec-label", action="store_true",
+                   help="drafter the engine at $URL / in $CONTAINER says it runs (empty when unreadable)")
     args = p.parse_args(argv)
 
+    if args.served_max_len:
+        n = served_max_len(_env("URL"), _env("CONTAINER"))
+        if n:
+            print(n)
+        return 0
+    if args.spec_label:
+        lab = spec_label(_env("CONTAINER"), _env("URL"))
+        if lab:
+            print(lab)
+        return 0
+
+    if args.gpu_label:
+        print(gpu_label(container_gpus(_env("CONTAINER"))[0]))
+        return 0
     if args.detect_kv:
-        tok = detect_kv_tokens(_env("CONTAINER"))
+        tok = detect_kv_tokens(_env("CONTAINER"), _env("URL"))
         if tok:
             print(tok)
         return 0

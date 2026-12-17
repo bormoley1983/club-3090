@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-preflight-engine-detection — preflight_compose_deps must recognise EVERY
 # llama.cpp-family compose we ship, including our own forks (#1247).
 #
@@ -18,6 +19,7 @@
 # because that guard greps for the PYTHON shape (`startswith("vllm")`), not a
 # bash image regex. Arm 3 below closes that gap for this shape.
 set -uo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -77,19 +79,9 @@ if [[ -f "$GLM" ]]; then
 fi
 
 # --- 3. the classification is not re-implemented privately -------------------
-# The regex this replaced is the shape to keep out: a grep over a compose
-# `image:` line with a vendor alternation, deciding an engine family. The
-# tree-wide classifier guard greps for the PYTHON shape and cannot see this one.
-priv="$(command grep -rnE 'image:\.\*\(' "${ROOT_DIR}/scripts" --include='*.sh' 2>/dev/null \
-          | command grep -v '/scripts/tests/' \
-          | command grep -v '/scripts/lib/engine-kind.sh' \
-          | command grep -vE ':[0-9]+:[[:space:]]*#' || true)"
-if [[ -n "$priv" ]]; then
-  bad "a private image-based engine classifier is back — put the arms in engine-kind.sh"
-  printf '     %s\n' "$priv" >&2
-else
-  ok "no script regexes a compose image: line to decide an engine family"
-fi
+# Moved to test-no-private-image-classifier.sh: it greps the whole tree, so it
+# belongs in the tree-wide tier that runs on every change, and this file is too
+# slow for that tier.
 
 # --- 4. non-llama.cpp engines must NOT be classified as llama.cpp -------------
 # ⚠️ This arm used to assert a SYMPTOM -- that a vLLM slug never prints
@@ -104,7 +96,7 @@ import sys, io, re
 sys.path.insert(0, ".")
 from scripts.lib.profiles.compose_registry import COMPOSE_REGISTRY
 for slug, e in sorted(COMPOSE_REGISTRY.items()):
-    if not slug.startswith(("vllm/", "sgl/", "exllamav3/")):
+    if not slug.startswith(("vllm/", "sgl/", "exllamav3/", "strata/")):
         continue
     cp = e.get("compose_path")
     if not cp:

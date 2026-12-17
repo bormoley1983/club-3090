@@ -79,7 +79,8 @@ def _entry(
     act_format="16bit",
     # True when the slug's compose is wired for the W4A8 int8-activation knob AND
     # its weights are positive-symmetric int4 (the c3 serve-confirm checkbox reads
-    # this to offer VLLM_MARLIN_INPUT_DTYPE=int8 per-launch). #609.
+    # this to offer the knob per-launch through the W4A8 gate). #609. On vLLM
+    # v0.34.0+ the knob serves --quantization humming (vllm-humming-w4a8).
     act8_capable=False,
     # Weight-offload backend when the slug serves a model too large to fit VRAM
     # by paging expert/layer weights to host RAM. None = fully resident (the
@@ -87,7 +88,9 @@ def _entry(
     # offload (GPU computes, weights stream over PCIe); "residency" = llama.cpp
     # CPU expert offload on a RESIDENCY-CAPABLE compose (declares
     # CPU-Offload-Bundle-MiB, so the launcher injects OT_G pin rules);
-    # "tensor-override" = plain -ot with no residency injection.
+    # "tensor-override" = plain -ot with no residency injection; "engine" = the
+    # engine manages expert offload itself (Strata: every expert page-locked in
+    # host RAM behind a GPU expert cache it fills and swaps), no compose flags.
     # ⚠️ BOTH pass -ot. The former value "n-cpu-moe" implied a --n-cpu-moe flag
     # that NO compose on this stack has ever used, and that name caused a real
     # misdiagnosis (the field read as drifted when it was correct). Renamed
@@ -96,7 +99,7 @@ def _entry(
     # llama.cpp
     # CPU-computed expert offload (weights stay in RAM, only activations cross
     # PCIe); "prefetch" = vLLM bulk layer prefetch. Surfaced as the c3 catalog
-    # "offload" column. First used by the Laguna 118B-MoE offload slugs.
+    # "offload" column.
     offload=None,
     # True when the compose runs an adaptive expert cache (llama.cpp `--moe-cache`):
     # hot CPU-resident experts are held in spare VRAM and served from there instead
@@ -821,6 +824,9 @@ RECOMMENDED_DEFAULT_MODELS = _CORE_RECOMMENDED_MODELS
 
 LOCAL_LAYER_DIR_REL = "scripts/lib/profiles-local"
 LOCAL_REGISTRY_REL = "scripts/lib/profiles-local/registry.local.json"
+# Core models that local slugs may ATTACH to (local_extensions.EXTENDS_DIR_REL —
+# test_local_registry keeps the two in step).
+LOCAL_EXTENDS_REL = "scripts/lib/profiles-local/extends.d"
 # The slug namespace every LOCAL entry lives under (promote.py --layer local
 # enforces it at write time; the loader refuses anything else).
 LOCAL_SLUG_PREFIX = "local/"
@@ -866,6 +872,16 @@ def load_local_registry(root=None):
         )
     core_slugs = set(COMPOSE_REGISTRY)
     core_models = {e.get("model") for e in COMPOSE_REGISTRY.values()}
+    # Core models a local EXTENSION attaches slugs to (local_extensions.py): the
+    # file's existence is the opt-in. A stdlib file-stem check on purpose — this
+    # loader runs on the launcher's PyYAML-free table path (#584). The file's
+    # CONTENT (additive-only weights, a real core target) is validated where YAML
+    # is read: compat.load_profiles, which every launch's compat check runs.
+    ext_dir = root / LOCAL_EXTENDS_REL
+    try:
+        extended = {p.stem for p in ext_dir.glob("*.yml")} if ext_dir.is_dir() else set()
+    except OSError:
+        extended = set()
     local: dict = {}
     local_models: set = set()
     for slug, kwargs in raw.items():
@@ -894,11 +910,18 @@ def load_local_registry(root=None):
         # can rename it. Silent shadowing in either direction is the bad outcome.
         shadowed = slug in core_slugs
         model = kwargs.get("model")
-        if model in core_models:
+        attached = model in core_models
+        if attached and model not in extended:
             raise LocalRegistryError(
-                f"{path}: local model id {model!r} collides with a core model"
+                f"{path}: local model id {model!r} collides with a core model. To run "
+                f"a local slug of a curated model, ADD its weights variant in "
+                f"{LOCAL_EXTENDS_REL}/{model}.yml (profiles-local/README.md, "
+                f"'Extending a core model')"
             )
-        if model in local_models:
+        # One slug per LOCAL-only model id (its models.d profile and compose tree
+        # belong to that slug). Slugs ATTACHED to a core model share the curated
+        # profile, so any number may attach — Strata dual + single, bucko, Swift.
+        if not attached and model in local_models:
             raise LocalRegistryError(f"{path}: duplicate local model id {model!r}")
         if "origin" in kwargs:
             raise LocalRegistryError(
@@ -915,7 +938,8 @@ def load_local_registry(root=None):
             raise LocalRegistryError(f"{path}: local entry {slug!r}: {exc}") from exc
         entry["shadowed_by_core"] = shadowed
         local[slug] = entry
-        local_models.add(model)
+        if not attached:
+            local_models.add(model)
     return local
 
 

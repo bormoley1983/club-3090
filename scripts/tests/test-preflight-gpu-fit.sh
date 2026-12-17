@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # Unit test for preflight_compose_gpu_fit — the free-VRAM-vs-util gate (club-3090 #535).
 # vLLM aborts at boot when `free < util × total`; with restart:unless-stopped that becomes
 # a silent 600s restart-loop. This gate must fail FAST + actionably instead. We mock
 # nvidia-smi (a shell function satisfies `command -v`) and no-op sleep so the settle-retry
 # doesn't actually wait.
 set -u
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../preflight.sh
 source "${ROOT_DIR}/scripts/preflight.sh"
@@ -45,8 +47,8 @@ if preflight_compose_gpu_fit "$tp2" 0 >/dev/null 2>&1; then pass "fits when both
 MOCK_SMI=$'0, 24576, 22350\n1, 24576, 22060'
 err=$(preflight_compose_gpu_fit "$tp2" 0 2>&1); rc=$?
 [ "$rc" -ne 0 ] && pass "fails when a TP card is short (#535 repro)" || fail "should fail on the #535 numbers (rc=$rc)"
-echo "$err" | grep -q "GPU_MEMORY_UTILIZATION=0.90" && pass "emits the actionable lower-util hint" || fail "missing actionable hint"
-echo "$err" | grep -q "GPU 1 has" && pass "names the short card (GPU 1)" || fail "should name the worst card"
+command grep -q "GPU_MEMORY_UTILIZATION=0.90" <<<"$err" && pass "emits the actionable lower-util hint" || fail "missing actionable hint"
+command grep -q "GPU 1 has" <<<"$err" && pass "names the short card (GPU 1)" || fail "should name the worst card"
 
 # 3) --force bypasses the gate (rc 0, with a WARN).
 if preflight_compose_gpu_fit "$tp2" 1 >/dev/null 2>&1; then pass "--force bypasses"; else fail "--force should bypass"; fi
@@ -67,6 +69,17 @@ if preflight_compose_gpu_fit "$single" 0 >/dev/null 2>&1; then pass "single-card
   else
     echo "  ok:   (nvidia-smi present on host — skip-case not exercised)"
   fi )
+
+# switch.sh runs this gate, and preflight_compose_hardware, for every slug whose ENGINE KIND is
+# vllm (2026-10-14). It used to compare the slug prefix to `vllm`, so a vLLM derivative with its
+# own prefix (vllm-hyperqwen/, bucko-vllm/) silently skipped the free-VRAM check.
+for fn in preflight_compose_hardware preflight_compose_gpu_fit; do
+  guard="$(command grep -B6 "^ *${fn} \"\${full_dir}" "$ROOT_DIR/scripts/switch.sh" | command grep -E '^ *if \[\[' | tail -1)"
+  case "$guard" in
+    *engine_kind_from_slug*) pass "switch.sh gates $fn on the slug's engine kind" ;;
+    *) fail "switch.sh gates $fn on '${guard:-<nothing>}', not engine_kind_from_slug" ;;
+  esac
+done
 
 rm -f "$tp2" "$single"
 if [ "$FAILS" -eq 0 ]; then echo "PASS test-preflight-gpu-fit"; exit 0; else echo "FAIL test-preflight-gpu-fit ($FAILS)"; exit 1; fi

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-envelope-matrix — #1363. Resolves EVERY registry slug against EVERY
 # hardware profile and asserts the launcher contract holds.
 #
@@ -22,6 +23,7 @@
 # Allowlists are PARSED from both launchers, never duplicated here: a key added
 # to one and not the other still hard-fails, and a copy would drift.
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"

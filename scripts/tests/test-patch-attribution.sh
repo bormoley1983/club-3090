@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real
@@ -124,6 +126,142 @@ for patch in patches:
                 errors.append(msg)
 
 # ---------------------------------------------------------------------------
+# #1597 — an unwired install-script patch must NOT reach its compose.
+# ---------------------------------------------------------------------------
+# The coverage loop above is a positive control only. The legacy `delivery:` fallback used
+# to treat a directory's parent ("patches") and generic script names ("install.sh") as
+# markers, so a compose that mounted ANY patch "reached" every install-script patch: 911
+# (patch, compose) pairs passed that way, and stripping a patch's mount + invoke from its own
+# compose still passed. Strip each patch's own lines from a copy of a compose it is
+# load-bearing on, and require reaches() to say no.
+import tempfile as _tf
+_NEG = [
+    ("vllm-flashinfer-decode-pin", "vllm/qwen38-27b-dual-fast", ("flashinfer-decode-pin",)),
+    ("qwen38-sglang-autoround-w4a8-v0519", "sgl/qwen38-27b-dual-fast", ("/etc/club3090/w4a8",)),
+    ("gemma-vllm-pr40391-rebased", "vllm/gemma-int8-mtp", ("pr40391",)),
+]
+_pmap = {p["id"]: p for p in patches}
+for _pid, _slug, _needles in _NEG:
+    _patch = _pmap.get(_pid)
+    _src = COMPOSE_REGISTRY.get(_slug)
+    if _patch is None or _src is None:
+        errors.append(f"#1597 negative control: {_pid} / {_slug} no longer exist — pick another load-bearing pair")
+        continue
+    _path = root / (_src["compose_path"] if isinstance(_src, dict) else _src)
+    if not reaches(_patch, str(_path)):
+        errors.append(f"#1597 positive control: {_pid} does not reach its own load-bearing {_slug}")
+        continue
+    _kept = [ln for ln in _path.read_text(encoding="utf-8").splitlines(keepends=True)
+             if not any(n in ln for n in _needles)]
+    with _tf.TemporaryDirectory() as _d:
+        _neg = Path(_d) / _path.name
+        _neg.write_text("".join(_kept), encoding="utf-8")
+        if pa.reaches(root, _patch, str(_neg)):
+            errors.append(f"#1597: {_pid} still 'reaches' {_slug} with its mount + invoke removed "
+                          "(a fallback marker is matching something generic)")
+
+# Two patches can share a container mount target (the vLLM and SGLang W4A8 patches both use
+# /etc/club3090/w4a8): neither may "reach" the other's composes on the target alone (#1597).
+for _pid, _slug in (("qwen-w4a8-int8-act", "sgl/qwen38-27b-dual-fast"),
+                    ("qwen38-sglang-autoround-w4a8-v0519", "vllm/qwen38-27b-dual-fast")):
+    _src = COMPOSE_REGISTRY.get(_slug)
+    if _pmap.get(_pid) is None or _src is None:
+        errors.append(f"#1597 cross-patch control: {_pid} / {_slug} no longer exist — pick another pair")
+        continue
+    _path = root / (_src["compose_path"] if isinstance(_src, dict) else _src)
+    if reaches(_pmap[_pid], str(_path)):
+        errors.append(f"#1597: {_pid} 'reaches' {_slug}, which mounts a DIFFERENT patch at the same target")
+
+# ---------------------------------------------------------------------------
+# #1611 — a chat template reaches only a compose that mounts AND selects it.
+# ---------------------------------------------------------------------------
+# The chat-template check used to accept the bare `--chat-template` flag (in every vLLM
+# compose that passes ANY template, and a prefix of `--chat-template-file`) and qwen38's
+# suffix `mounted_at` (`/chat_template.jinja`, the end of every template mounted over a model
+# dir). So each template "reached" composes running a different one: the Qwen3.8 template
+# reached Gemma composes, and apex / glm53 reached every vLLM compose passing the flag.
+import re as _re
+_ct = [p for p in patches if p.get("delivery_mechanism") == "chat_template"]
+_ct_listed = {p["id"]: {s for lb in p.get("load_bearing_when") or [] for s in (lb.get("composes") or [])}
+              for p in _ct}
+
+
+def _ct_compose(slug):
+    _src = COMPOSE_REGISTRY.get(slug)
+    return None if _src is None else root / (_src["compose_path"] if isinstance(_src, dict) else _src)
+
+
+# (a) No template reaches the home compose of another: one load-bearing compose per template
+#     that has any, plus the Qwen3.8 SGLang compose (mount-only, no flag).
+_ct_homes = {
+    "gemma-google-canonical-chat-template": "vllm/gemma-31b-dual",
+    "qwen-froggeric-chat-template": "vllm/minimal",
+    "qwen38-reasoning-effort-template": "vllm/qwen38-27b-dual-max",
+    "apex-qwen-chat-template": "ik-llama/apex-mtp-compact",
+    "qwen38-gguf-reasoning-effort-template": "llamacpp/qwen38-27b-single-iq4xs",
+}
+_ct_targets = list(_ct_homes.items()) + [("qwen38-reasoning-effort-template", "sgl/qwen38-27b-dual-fast")]
+for _owner, _slug in _ct_targets:
+    _path = _ct_compose(_slug)
+    if _owner not in _ct_listed or _path is None or _slug not in _ct_listed[_owner]:
+        errors.append(f"#1611 control: {_owner} / {_slug} is no longer a load-bearing pair — pick another")
+        continue
+    for _p in _ct:
+        _wired = reaches(_p, str(_path))
+        if _p["id"] == _owner and not _wired:
+            errors.append(f"#1611 positive control: {_owner} does not reach its own {_slug}")
+        elif _p["id"] != _owner and _slug not in _ct_listed[_p["id"]] and _wired:
+            errors.append(f"#1611: {_p['id']} 'reaches' {_slug}, which runs {_owner}'s template")
+
+
+# (b) Break one compose's wiring on a copy: the copy must stop reaching, and the unmodified copy
+#     beside it must still reach (so a relocated copy cannot pass vacuously). `edit` rewrites
+#     the template's mount line when on_mount, every other line otherwise.
+def _ct_edit(patch, slug, path, label, edit, on_mount=False):
+    _needle = "/".join(Path((patch.get("delivery_spec") or {}).get("jinja") or "").parts[-2:])
+    _orig = path.read_text(encoding="utf-8")
+    _broken = "".join(edit(ln) if (_needle in ln) == on_mount else ln
+                      for ln in _orig.splitlines(keepends=True))
+    if _broken == _orig:
+        errors.append(f"#1611 control {patch['id']} {label}: the edit changed nothing in {slug}")
+        return
+    with _tf.TemporaryDirectory() as _d:
+        _d = Path(_d) / "a" / "b" / "c"
+        _d.mkdir(parents=True)
+        (_d / "orig.yml").write_text(_orig, encoding="utf-8")
+        (_d / "broken.yml").write_text(_broken, encoding="utf-8")
+        if not pa.reaches(root, patch, str(_d / "orig.yml")):
+            errors.append(f"#1611 positive control {patch['id']} {label}: an unmodified copy of "
+                          f"{slug} no longer reaches, so the negative proves nothing")
+        elif pa.reaches(root, patch, str(_d / "broken.yml")):
+            errors.append(f"#1611: {patch['id']} still 'reaches' a copy of {slug} with {label}")
+
+
+def _ct_drop_flag(flag):
+    _flag_re = _re.compile(r"(?<![\w-])" + _re.escape(flag) + r"(?![\w-])")
+
+    def _edit(ln):
+        _new = _flag_re.sub("", ln)
+        return "" if _new != ln and _new.strip() in ("", "-") else _new
+    return _edit
+
+
+for _owner, _slug in _ct_targets:
+    _patch = next(p for p in _ct if p["id"] == _owner)
+    _spec = _patch.get("delivery_spec") or {}
+    _mounted = _spec.get("mounted_at") or ""
+    _path = _ct_compose(_slug)
+    if _path is None:
+        continue  # reported by (a)
+    _ct_edit(_patch, _slug, _path, "its template mount removed", lambda ln: "", on_mount=True)
+    if _mounted.count("/") == 1:
+        continue  # mounted over the model dir's own template: the mount is the whole wiring
+    _flag = "--chat-template-file" if "--chat-template-file" in (_spec.get("invoke") or "") else "--chat-template"
+    _ct_edit(_patch, _slug, _path, f"the mount kept but {_flag} removed", _ct_drop_flag(_flag))
+    _ct_edit(_patch, _slug, _path, f"the mount kept but {_flag} naming another file",
+             lambda ln, m=_mounted: ln.replace(m, "/etc/club3090/not-this-template.jinja"))
+
+# ---------------------------------------------------------------------------
 # CONTRACT-2b-i — chat_template delivery class + REAL extends merge.
 # ---------------------------------------------------------------------------
 # (1) Every patch's delivery_mechanism is in the v0.8.2 valid set (the
@@ -193,7 +331,13 @@ if chat_template_patches:
     ctp = chat_template_patches[0]
     with tempfile.TemporaryDirectory() as _td:
         _tdp = Path(_td)
-        mounted = (ctp.get("delivery_spec") or {}).get("mounted_at")
+        ctspec = ctp.get("delivery_spec") or {}
+        mounted = ctspec.get("mounted_at")
+        # The patch's OWN template and flag: reaches() matches the mount source to the
+        # patch (#1611), so a fixture mounting another template would not count.
+        ctsrc = "/".join(Path(ctspec.get("jinja") or "").parts[-2:])
+        ctflag = "--chat-template-file" if "--chat-template-file" in (ctspec.get("invoke") or "") \
+            else "--chat-template"
         base = _tdp / "base.yml"
         keep_child = _tdp / "keep.yml"
         reset_child = _tdp / "reset.yml"
@@ -202,10 +346,10 @@ if chat_template_patches:
             "services:\n"
             "  base-svc:\n"
             "    image: scratch\n"
-            "    command: [--model, m, --chat-template, %s]\n"
+            "    command: [--model, m, %s, %s]\n"
             "    volumes:\n"
-            "      - ../../patches/froggeric-chat-template/chat_template.jinja:%s:ro\n"
-            % (mounted, mounted),
+            "      - ../../%s:%s:ro\n"
+            % (ctflag, mounted, ctsrc, mounted),
             encoding="utf-8",
         )
         # (a) Child that KEEPS inheritance (only overrides an env) -> still
@@ -399,6 +543,35 @@ for seed in seeds:
         errors.append(f"seed {label} capabilities appear in both smoked and unsmoked: {sorted(smoked & unsmoked)}")
     if "tool-call-stream" in smoked:
         errors.append(f"seed {label} claims tool-call-stream smoked; #145 guard forbids that without explicit working-source evidence")
+
+# Every registry slug whose compose mounts a patch's vendored chat template must be in
+# that patch's load_bearing_when: generate_compose.select_patches picks a profile's
+# patches from that list alone, so an unlisted slug generates a compose WITHOUT the
+# template. The lists drifted as replica slugs were added — 39 slugs across four
+# template patches were missing (all 18 vllm/thinkingcap38-* slugs among them).
+def _compose_path(entry):
+    return entry.get("compose_path") if isinstance(entry, dict) else getattr(entry, "compose_path", None)
+
+
+_compose_bodies: dict[str, str] = {}
+for _slug, _entry in COMPOSE_REGISTRY.items():
+    _cp = _compose_path(_entry)
+    if _cp and (root / _cp).exists():
+        _text = (root / _cp).read_text(encoding="utf-8")
+        _compose_bodies[_slug] = "\n".join(l for l in _text.splitlines() if not l.lstrip().startswith("#"))
+for patch in patches:
+    if patch.get("delivery_mechanism") != "chat_template":
+        continue
+    _listed = {s for lb in patch.get("load_bearing_when") or [] for s in (lb.get("composes") or [])}
+    # The spec's `jinja` too: a `files` entry can be the template's directory (glm53), which
+    # yields no needle, so its 18 GLM slugs went unlisted without this guard noticing.
+    _jinja = (patch.get("delivery_spec") or {}).get("jinja")
+    _needles = ["/".join(Path(f).parts[-2:]) for f in [*(patch.get("files") or []), *([_jinja] if _jinja else [])]
+                if Path(f).suffix in pa.CHAT_TEMPLATE_ARTIFACT_SUFFIXES]
+    _unlisted = sorted(s for s, b in _compose_bodies.items() if any(n in b for n in _needles) and s not in _listed)
+    if _unlisted:
+        errors.append(f"patch {patch.get('id')}: {len(_unlisted)} slug(s) mount its template but are missing "
+                      f"from load_bearing_when (generate_compose would leave the template out): {_unlisted}")
 
 if known_gaps:
     print("[patch-attribution] known delivery gaps:")

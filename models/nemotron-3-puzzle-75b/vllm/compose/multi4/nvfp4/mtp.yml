@@ -79,7 +79,7 @@ services:
     # vLLM STABLE. v0.24.0 registers NemotronHPuzzleForCausalLM (verified 2026-07-14).
     # NVIDIA's card used v0.20.0; any v0.20+ stable should carry the arch. Override with
     # VLLM_IMAGE=... to pin a specific build (e.g. to match NVIDIA's exact version).
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.30.0}
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.34.0}
     container_name: "${ESTATE_CONTAINER:-vllm-nemotron-puzzle-75b-multi4-mtp}"
     user: "0:${DOCKER_GID:-1000}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
@@ -88,8 +88,8 @@ services:
     volumes:
       - ${MODEL_DIR:-../../../../../../models-cache}:/root/.cache/huggingface
       # torch.compile + Triton kernel caches (first boot warms; reused after).
-      - ../../../cache/torch_compile:/root/.cache/vllm/torch_compile_cache
-      - ../../../cache/triton:/root/.triton/cache
+      - ${CLUB3090_ENGINE_CACHE_DIR:-../../../cache}/torch_compile:/root/.cache/vllm/torch_compile_cache
+      - ${CLUB3090_ENGINE_CACHE_DIR:-../../../cache}/triton:/root/.triton/cache
       # NVLink auto-detection — runs inside container at boot (sets _NVLINK_ENABLED).
       - ../../../../../../scripts/detect_nvlink.sh:/etc/club3090/detect_nvlink.sh:ro
     environment:
@@ -137,6 +137,7 @@ services:
       - bash
       - -c
       - |
+        umask 0002
         # NVLink auto-detection (sets NCCL env + _NVLINK_ENABLED). On PCIe-only rigs
         # (the common 4×3090 case) custom all-reduce is disabled — NVLink-assumed
         # allreduce paths break on PCIe.
@@ -213,6 +214,9 @@ services:
       # a concurrent prefill. 0.88–0.90 is the safe "more room" bump; boot + soak before trusting >0.90.
       - --gpu-memory-utilization
       - "${GPU_MEMORY_UTILIZATION:-0.85}"
+      # vLLM v0.34.0's extensible KV cache holds a >=1 GiB margin on top of this
+      # fraction, so 262K no longer fits on 24 GB cards (vllm#68184, docs/UPSTREAM.md).
+      - --no-enable-extensible-kv-cache
       # No --quantization flag: vLLM auto-detects the mixed NVFP4/FP8 scheme from the
       # checkpoint's quant config (faithful to NVIDIA). If auto-detect misfires on
       # Ampere, try:  --quantization modelopt_fp4

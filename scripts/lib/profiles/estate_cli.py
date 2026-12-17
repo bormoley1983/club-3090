@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +30,7 @@ if str(REPO_ROOT) not in sys.path:
 
 os.environ.setdefault("CLUB3090_LOG_LEVEL", "ERROR")
 
+from scripts.lib import engine_http  # noqa: E402  (our requests to an engine carry its key)
 from scripts.lib.profiles.canonical_scenarios import CANONICAL_SCENARIOS  # noqa: E402
 from scripts.lib.profiles.compat import (  # noqa: E402
     InstanceSpec,
@@ -78,18 +78,12 @@ def utc_now() -> str:
 
 
 def load_dotenv() -> dict[str, str]:
+    """The environment an estate launch runs with: the real environment, plus any
+    setting it doesn't already set, through the ONE loader (club-3090 config, then
+    the repo .env; club-3090#1466). The environment wins."""
+    from scripts.lib.club_config import load as load_config
     env = dict(os.environ)
-    path = REPO_ROOT / ".env"
-    if not path.exists():
-        return env
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        env.setdefault(key, value)
+    load_config(REPO_ROOT, env)
     return env
 
 
@@ -474,6 +468,11 @@ def compose_override_doc(inst: InstanceSpec) -> dict[str, Any]:
     In that setup, CUDA may still enumerate physical GPU 0 first. Pass
     CUDA_VISIBLE_DEVICES inside the container so each estate instance uses the
     GPUs it claimed.
+
+    Also labels each service with the slug it runs (``club3090.slug``). The
+    container is ``club3090-<name>``, not the compose's default container name,
+    so without the label a bench / verify / soak against a pod could not say
+    which slug it measured, and wrote no measurement record (#1477).
     """
     joined = ",".join(str(gpu) for gpu in inst.gpu_indices)
     # UUID-pin (#610 Phase A): CDI ignores the NVIDIA index form and the
@@ -486,7 +485,8 @@ def compose_override_doc(inst: InstanceSpec) -> dict[str, Any]:
                 "environment": {
                     "CUDA_VISIBLE_DEVICES": visible,
                     "NVIDIA_VISIBLE_DEVICES": visible,
-                }
+                },
+                "labels": {"club3090.slug": inst.compose_name},
             }
             for service in compose_service_names(inst.compose_name)
         }
@@ -539,18 +539,26 @@ def append_log(path: Path, message: str) -> None:
 
 
 def run_compose(inst: InstanceSpec, action: str, log_path: Path | None = None) -> None:
-    cmd = compose_cmd() + ["-p", project_name(inst.name), "-f", str(compose_abs_path(inst.compose_name))]
+    compose_path = compose_abs_path(inst.compose_name)
+    cmd = compose_cmd() + ["-p", project_name(inst.name), "-f", str(compose_path)]
+    env = compose_env(inst)
     if action == "up":
-        cmd += ["-f", str(write_compose_override(inst))]
+        override = write_compose_override(inst)
+        cmd += ["-f", str(override)]
+        # #1466 4a/4b — the shared compile-cache and KV-disk-tier dirs, created as you and
+        # keyed by the image this instance runs; same helper as switch.sh and gpu-mode.
+        from scripts.lib.engine_cache import prepare as engine_cache_prepare
+        env.update(engine_cache_prepare([compose_path, override], env=env, compose_cmd=compose_cmd(),
+                                        repo_root=REPO_ROOT))
     cmd.append(action)
     if action == "up":
         cmd.append("-d")
     if log_path is not None:
         append_log(log_path, f"$ {' '.join(cmd)}")
         with log_path.open("a", encoding="utf-8") as fh:
-            proc = subprocess.run(cmd, cwd=REPO_ROOT, env=compose_env(inst), text=True, stdout=fh, stderr=subprocess.STDOUT)
+            proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, text=True, stdout=fh, stderr=subprocess.STDOUT)
     else:
-        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=compose_env(inst), text=True)
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, text=True)
     if proc.returncode != 0:
         raise EstateCliError(f"`{' '.join(cmd)}` failed with exit {proc.returncode}")
 
@@ -570,44 +578,113 @@ def docker_logs_tail(name: str, lines: int = 30) -> str:
     return (proc.stdout + proc.stderr).strip()
 
 
+def container_boot_state(name: str) -> tuple[str, int | None, str]:
+    """(State.Status, RestartCount, State.ExitCode) of an instance's container.
+
+    Status is ``missing`` when docker can't inspect it; the count is None when
+    it can't be read.
+    """
+    proc = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.ExitCode}}", container_name(name)],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    parts = proc.stdout.split() if proc.returncode == 0 else []
+    status = parts[0] if parts else "missing"
+    restarts = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    exit_code = parts[2] if len(parts) > 2 else "?"
+    return status, restarts, exit_code
+
+
+def boot_restart_baseline(name: str) -> int:
+    """The container's RestartCount when the ready wait starts (0 if unreadable).
+
+    A baseline rather than an assumed 0: `up -d` can leave an existing
+    container in place with a non-zero count.
+    """
+    _, restarts, _ = container_boot_state(name)
+    return restarts if restarts is not None else 0
+
+
+def boot_failure(name: str, restarts_at_start: int) -> str | None:
+    """Why this container won't come up, or None while it still may (#1936).
+
+    The same rule as switch.sh's ready wait (#1099). Under a restart policy
+    (`restart: unless-stopped`, which most composes set) docker reports
+    `.State.Running == true` for a container that is crash-looping, so a check
+    on Running alone never fires, and `pod.sh up` waited out the whole timeout
+    on a container that had died seconds in. Any state but `running` (exited,
+    dead, restarting, paused, missing) fails, and so does a RestartCount above
+    the baseline: a crash-loop reads `running` between two restarts, so the
+    counter is what makes it visible at an arbitrary poll.
+    """
+    status, restarts, exit_code = container_boot_state(name)
+    if status != "running":
+        return f"state={status}, exit={exit_code}"
+    if restarts is not None and restarts > restarts_at_start:
+        return f"crash-looping (restarts {restarts_at_start}→{restarts}), exit={exit_code}"
+    return None
+
+
+def boot_failure_error(name: str, why: str) -> EstateCliError:
+    logs = docker_logs_tail(name)
+    return EstateCliError(
+        f"container {container_name(name)} is not coming up ({why})\n{logs}\n"
+        f"Its restart policy keeps restarting it until you stop it: bash scripts/pod.sh down {name}"
+    )
+
+
 def endpoint_ready(port: int) -> bool:
+    # Through engine_http, not a bare urlopen: Strata 0.2+ answers /v1/models with 401 until it
+    # gets its key, so a Strata instance never read as ready and the boot waited out its whole
+    # timeout on a healthy server. engine_http sends nothing extra to an engine that doesn't ask;
+    # on a 401 it resolves the key of the container publishing the URL and retries once.
     try:
-        with urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=3) as resp:
+        with engine_http.urlopen(f"http://localhost:{port}/v1/models", timeout=3) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
 
 
+def ready_poll_interval() -> float:
+    return max(float(os.environ.get("CLUB3090_ESTATE_POLL_INTERVAL", "4")), 0.1)
+
+
 def wait_ready(inst: InstanceSpec, timeout: int) -> None:
     start = time.monotonic()
     last_line = 0
+    poll_interval = ready_poll_interval()
+    restarts_at_start = boot_restart_baseline(inst.name)
     print(f"[estate] waiting for {inst.name} http://localhost:{inst.port}/v1/models (timeout {timeout}s)...")
     while True:
         if endpoint_ready(inst.port):
             elapsed = int(time.monotonic() - start)
             print(f"[estate] ✓ {inst.name} ready after {elapsed}s")
             return
-        if not container_running(inst.name):
-            logs = docker_logs_tail(inst.name)
-            raise EstateCliError(f"container {container_name(inst.name)} stopped during boot\n{logs}")
+        why = boot_failure(inst.name, restarts_at_start)
+        if why:
+            raise boot_failure_error(inst.name, why)
         elapsed = int(time.monotonic() - start)
         if elapsed >= timeout:
             raise EstateCliError(f"timeout waiting for {inst.name} after {timeout}s; logs: docker logs {container_name(inst.name)}")
         if elapsed // 30 > last_line:
             last_line = elapsed // 30
             print(f"[estate]   {elapsed}s elapsed for {inst.name}, still waiting...")
-        time.sleep(4)
+        time.sleep(poll_interval)
 
 
 def wait_ready_quiet(inst: InstanceSpec, timeout: int) -> int:
     start = time.monotonic()
-    poll_interval = max(float(os.environ.get("CLUB3090_ESTATE_POLL_INTERVAL", "4")), 0.1)
+    poll_interval = ready_poll_interval()
+    restarts_at_start = boot_restart_baseline(inst.name)
     while True:
         if endpoint_ready(inst.port):
             return int(time.monotonic() - start)
-        if not container_running(inst.name):
-            logs = docker_logs_tail(inst.name)
-            raise EstateCliError(f"container {container_name(inst.name)} stopped during boot\n{logs}")
+        why = boot_failure(inst.name, restarts_at_start)
+        if why:
+            raise boot_failure_error(inst.name, why)
         elapsed = time.monotonic() - start
         if elapsed >= timeout:
             raise EstateCliError(f"timeout waiting for {inst.name} after {timeout}s; logs: docker logs {container_name(inst.name)}")
@@ -662,7 +739,10 @@ def boot_instance_parallel(index: int, total: int, inst: InstanceSpec, timeout: 
     except Exception as exc:
         elapsed_s = int(time.monotonic() - start)
         summary = summarize_error(str(exc))
-        append_log(log_path, f"[estate] ERROR after {elapsed_s}s: {summary}")
+        # The summary is one line for the parallel summary on stdout; the
+        # instance log gets the whole error (a crash's log tail and how to stop
+        # it, #1936), since that log is where the summary points.
+        append_log(log_path, f"[estate] ERROR after {elapsed_s}s: {str(exc).strip() or summary}")
         return BootOutcome(index=index, total=total, inst=inst, ok=False, elapsed_s=elapsed_s, log_path=log_path, error=summary)
 
 

@@ -1,7 +1,7 @@
 # ===========================================================================
 # Profile (at-a-glance):
 #   Model:     Qwen3.8-27B (Unsloth Dynamic UD-Q8_K_XL GGUF, 31.5 GB)
-#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-mainline.yml install.spec)
+#   Engine:    llama.cpp mainline — the shared `llama-cpp-local` pin (build = engines/llama-cpp-local.yml install.spec)
 #   Topology:  Dual 3090 PCIe (layer-split, -sm layer -ts 0.55,0.45 — no NVLink, no
 #              all-reduce; the skew rebalances the pinned MTP draft card, see TOPOLOGY)
 #   Drafter:   MTP n=2 built-in (--spec-type draft-mtp; the head is EMBEDDED in this GGUF)
@@ -10,28 +10,29 @@
 #              (removes the flags — n-max=0 would leave the draft context allocated)
 #   KV:        q8_0 K + q8_0 V (serving-grade KV floor — see "KV choice" below)
 #   Vision:    no (base is VL-capable; mmproj NOT fetched, NOT mounted — text-only ship)
-#   Template:  native (GGUF-embedded) via --jinja
+#   Template:  the GGUF's own, vendored with two effort clamps (minimal -> low, max -> xhigh)
+#              via --jinja --chat-template-file (patches/qwen38-gguf-reasoning-effort-template)
 #   Max ctx:   262144 — the ARCHITECTURAL ceiling (config.json
-#              max_position_embeddings); COMPUTED to fit, never measured
+#              max_position_embeddings); allocation MEASURED (22.5 GB/card), never filled
 #   Genesis:   N/A — llama.cpp engine; Genesis is vLLM/Qwen3-Next-specific
 #   Status:    🧪 Experimental
-#   Caveats:   NOTHING HAS BOOTED. Authored 2026-08-14 while the weights were still
-#              downloading; zero runtime evidence exists for any claim below.
-#              Specifically unvalidated:
-#                - never launched — no boot, no `docker logs`, no served token
-#                - no verify-full (0/8), no verify-stress, no NIAH, no soak
-#                - no bench: NO TPS / TTFT / prefill number is claimed anywhere
-#                - no quality run (8-pack not executed in either reasoning mode)
-#                - Max ctx 262144 is DERIVED FROM ARITHMETIC (docs/KV_MATH.md
-#                  formula + the qwen3.6-27b single-card anchor), never filled.
+#   Caveats:   VALIDATED SO FAR: boots and allocates the full 262144 window at
+#              22,504 / 22,574 MiB with verify-full EXIT=0 (2026-08-15, b10236);
+#              re-booted on the b11429 pin 2026-10-06 with bench.sh + verify-full
+#              PASS, and again 2026-10-10. (This line said NOTHING HAS BOOTED until
+#              2026-10-10 — it had been stale since 2026-08-15.)
+#              Still unvalidated:
+#                - no verify-stress, no NIAH fill, no soak
+#                - no clean quality run: the 2026-08-14/15 bench + 8-pack ran with
+#                  `-ts 1,1` (pipeline parallelism silently disabled — see TOPOLOGY),
+#                  so both are withheld; no TPS / quality number is claimed here
+#                - Max ctx 262144 is ALLOCATED (measured), never filled.
 #                  Allocating a context is NOT filling it — the Tess-4-27B dual
 #                  (identical growing-attention geometry) allocates 262144 and
 #                  NIAH-fills to ~240K, i.e. ~91%. Expect a similar or worse gap
 #                  here until a ladder proves otherwise.
-#                - ENGINE COMPATIBILITY UNPROVEN: the b10236 pin predates this
-#                  model. The `qwen35` arch it should convert to is served here
-#                  (Tess-4-27B, Deckard-40B), but that this specific GGUF loads on
-#                  this specific build is an inference, not an observation.
+#                - ✅ RESOLVED: the GGUF loads and serves on the b10236 pin
+#                  (2026-08-15) and on b11429 (2026-10-06, 2026-10-10).
 #                - the hybrid 16/64 growing-layer split (which the whole KV budget
 #                  rests on) is read from config.json, not back-solved from a boot log
 #                - ✅ RESOLVED 2026-08-15: the layer-split balance WAS checked against
@@ -39,8 +40,8 @@
 #                  (see TOPOLOGY). Now ships 0.55,0.45 — measured 22504/22574 MiB.
 #                - sampler now follows the MODEL CARD (instruct row: temp 0.7,
 #                  top_p 0.80, presence_penalty 1.5) — corrected 2026-08-14
-#              Promote to 🧪 only after a clean boot + verify-full; to ⚠️/✅ only
-#              after the full gate (verify-stress + bench + soak + quality).
+#              Promote to ⚠️/✅ only after the rest of the gate: verify-stress +
+#              soak + a clean 8-pack (and a bench on the shipped split in BENCHMARKS).
 #   Engine-profile: llama-cpp-local
 #   Best for:  max-context + max-weight-fidelity Qwen3.8-27B on both 3090s.
 #              NOT yet recommendable for anything; see Caveats.
@@ -194,13 +195,16 @@
 
 services:
   llama-cpp-qwen38-27b-dual:
-    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:52192a23c7b258044463aebba78826cdff39a7393b713edc313324b343a7b836}
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp@sha256:e401af28fa80f68225d6190cec7e7d4c2743bb14cbfa0ec201a36abf12a4a620}
     container_name: "${ESTATE_CONTAINER:-llama-cpp-qwen38-27b-dual}"
     restart: ${CLUB3090_RESTART:-unless-stopped}
     ports:
       - "${BIND_HOST:-0.0.0.0}:${ESTATE_PORT:-${PORT:-8087}}:8080"
     volumes:
       - "${MODEL_DIR:-../../../../../../models-cache}:/models:ro"
+      # The GGUF's own chat template plus two effort clamps (minimal -> low, max -> xhigh);
+      # without it those efforts return HTTP 500. See patches/qwen38-gguf-reasoning-effort-template/.
+      - ../../../patches/qwen38-gguf-reasoning-effort-template/chat_template.jinja:/etc/qwen38-gguf-chat-template.jinja:ro
     environment:
       # Drafter toggle - docker forwards only what is declared here.
       - SPEC_N=${SPEC_N:-}
@@ -215,6 +219,7 @@ services:
       # ONLY what is listed here. Omitting them boots clean, logs the THINKING row,
       # and ignores INSTRUCT=1. Bare form: `- VAR=${VAR:-}` sets it empty-but-present.
       - INSTRUCT
+      - ENABLE_THINKING
       - THINKING
       - REASONING
       # Reasoning knobs read by the entrypoint above. Bare form on purpose:
@@ -227,9 +232,10 @@ services:
       - TEMPERATURE
       - TOP_P
       - PRESENCE_PENALTY
-      # ⭐ Default reasoning effort = low when thinking is on (2026-08-16),
-      # matching the vLLM composes. NOW ACTIVE on every request: thinking became
-      # the default 2026-09-01. It goes INERT only under INSTRUCT=1, because the
+      # ⭐ Default reasoning effort = medium when thinking is on. It was low from
+      # 2026-08-16, matching the vLLM composes, until 2026-09-19 (see below); the vLLM
+      # and SGLang composes still default low. NOW ACTIVE on every request: thinking
+      # became the default 2026-09-01. It goes INERT only under INSTRUCT=1, because the
       # template reads reasoning_effort inside
       # `if enable_thinking is undefined or true`, and --reasoning off passes
       # enable_thinking:false.
@@ -253,6 +259,16 @@ services:
       # ⚠️ This corrects two claims previously in this header: `high` does NOT
       # raise on this path, and the template DOES emit the instruction with no
       # tools present (it has a no-tools else-branch at template line ~90).
+      # 2026-10-20: that template also RAISED on `minimal` and `max` (HTTP 500, both as
+      # the request's reasoning_effort and inside chat_template_kwargs). This compose
+      # now serves the GGUF's template from patches/qwen38-gguf-reasoning-effort-template,
+      # which clamps minimal -> low and max -> xhigh, as the vLLM and SGLang slugs'
+      # template does. That template maps `high` -> xhigh too, so the divergence
+      # described above is gone. `none` is NOT thinking off on this engine: inside
+      # chat_template_kwargs it still raises, and as the request's top-level
+      # reasoning_effort llama-server drops it, so the template's own default applies
+      # and the request runs at xhigh (measured 2026-10-20). Turn thinking off per
+      # request with chat_template_kwargs {"enable_thinking": false}, or INSTRUCT=1.
       # ⚠️⚠️ `medium`, NOT `low`. Upstream's card: low "is not supported and when
       # selected the model will behave close to xhigh" — so a `low` default buys
       # FULL xhigh reasoning cost while the config claims the cheapest tier.
@@ -356,7 +372,8 @@ services:
     #   each flag exactly once — it no longer appends a second copy and leans on llama.cpp
     #   taking the LAST value of a repeated flag (b10236 marks that spelling DEPRECATED).
     #   top_k/min_p/repeat-penalty are identical across both modes and stay in `command:`.
-    #   THINKING=1 is kept as a back-compat NO-OP — it re-asserts what is now already default.
+    #   THINKING=1 is kept as back-compat: it re-asserts what is now already default, and wins
+    #   over ENABLE_THINKING=false (the club's standard switch, which flips like INSTRUCT=1).
     #   ⚠️ Do not set both: the entrypoint tests INSTRUCT first, so INSTRUCT=1 still wins over
     #   THINKING=1 — the same precedence as the old append order, deliberately preserved.
     #
@@ -394,6 +411,25 @@ services:
         # "append" rather than "replace", INSTRUCT=1 would serve a BLEND of both rows
         # - a wrong sampler with a clean boot and no error. Resolving here emits each
         # flag exactly once. INSTRUCT wins when both are set (the old last-wins order).
+        # ENABLE_THINKING (club-3090's standard switch: true | false) picks the same row: false
+        # selects the INSTRUCT row, true keeps the THINKING row. INSTRUCT / THINKING / REASONING
+        # are this compose's own names and win when set; a boot note says so when they disagree.
+        case "$${ENABLE_THINKING:-}" in
+          ""|true|false) ;;
+          *) echo "[thinking] ENABLE_THINKING='$${ENABLE_THINKING}' must be true or false." >&2; exit 1 ;;
+        esac
+        if [ "$${ENABLE_THINKING:-}" = false ] && [ -z "$${INSTRUCT:-}" ]; then
+          if [ -n "$${THINKING:-}" ]; then
+            echo "[thinking] THINKING=$${THINKING} wins over ENABLE_THINKING=false (this compose's own name)" >&2
+          else
+            INSTRUCT=1
+          fi
+        elif [ "$${ENABLE_THINKING:-}" = true ] && [ -n "$${INSTRUCT:-}" ]; then
+          echo "[thinking] INSTRUCT=$${INSTRUCT} wins over ENABLE_THINKING=true (this compose's own name)" >&2
+        fi
+        if [ -n "$${ENABLE_THINKING:-}" ] && [ -n "$${REASONING:-}" ]; then
+          echo "[thinking] REASONING=$${REASONING} sets --reasoning itself (this compose's own name); ENABLE_THINKING=$${ENABLE_THINKING} picks the sampler row" >&2
+        fi
         if [ -n "$${INSTRUCT:-}" ]; then
           _r="$${REASONING:-off}"; _t="$${TEMP:-$${TEMPERATURE:-0.7}}"
           _p="$${TOP_P:-0.80}";    _pp="$${PRESENCE_PENALTY:-1.5}"
@@ -405,14 +441,21 @@ services:
         fi
         ROW=(--reasoning "$$_r" --temp "$$_t" --top-p "$$_p" --presence-penalty "$$_pp")
         # -- Reasoning knobs: all six --reasoning-* flags reachable ------------
-        # Defaults PRESERVE today's behaviour. budget -1 is llama.cpp's own default
-        # (unrestricted), and preserve is emitted ONLY when explicitly set, so unset
-        # keeps the chat template's default instead of silently overriding it.
-        # ⚠️ The budget MESSAGE is inert while budget is -1. It exists so that if a
-        # budget IS set, exhaustion is VISIBLE: upstream's default is empty, which
-        # makes a truncated trace indistinguishable from a short answer. That
-        # misattribution (blaming the model for a budget) has bitten this stack.
-        ROW+=(--reasoning-budget "$${REASONING_BUDGET:--1}")
+        # ⭐ BUDGET 32768 by default (2026-10-10; was -1 = unrestricted, so a runaway
+        # trace had no guard). It is the SERVER DEFAULT, NOT A CEILING: a request's own
+        # `reasoning_budget_tokens` (or `thinking_budget_tokens`) wins in either
+        # direction. Measured on this engine's build 11429 with REASONING_BUDGET=64:
+        # no field -> 70 reasoning tokens + the marker; 512 -> 490 (raised past the
+        # default, finished naturally); 16 -> 22 + the marker. 32768 matches the prism
+        # sibling's measured default (its `medium` traces reach ~19K tokens on one
+        # prompt, so 16384 would truncate nondeterministically). Set
+        # REASONING_BUDGET=-1 to restore unrestricted. preserve is emitted ONLY when
+        # explicitly set, so unset keeps the chat template's default.
+        # ⚠️ The budget MESSAGE makes exhaustion VISIBLE: upstream's default is empty,
+        # which makes a truncated trace indistinguishable from a short answer. That
+        # misattribution (blaming the model for a budget) has bitten this stack, so
+        # budget and message ship together.
+        ROW+=(--reasoning-budget "$${REASONING_BUDGET:-32768}")
         ROW+=(--reasoning-budget-message "$${REASONING_BUDGET_MESSAGE:-[reasoning budget exhausted]}")
         case "$${REASONING_PRESERVE:-}" in
           1|on|true|yes)   ROW+=(--reasoning-preserve) ;;
@@ -420,7 +463,7 @@ services:
           "")              : ;;
           *) echo "[reasoning] REASONING_PRESERVE='$${REASONING_PRESERVE}' must be on/off/true/false/yes/no, or unset for the template default" >&2; exit 1 ;;
         esac
-        echo "[reasoning] budget=$${REASONING_BUDGET:--1} preserve=$${REASONING_PRESERVE:-<template default>}" >&2
+        echo "[reasoning] budget=$${REASONING_BUDGET:-32768} preserve=$${REASONING_PRESERVE:-<template default>}" >&2
         # -- Drafter toggle: the same contract on every club-3090 compose --------
         #   SPEC_N=<n>  drafter depth; SPEC_N=0 disables
         #   SPEC=off    back-compat alias for SPEC_N=0
@@ -470,6 +513,7 @@ services:
       --spec-type draft-mtp
       --spec-draft-n-max ${SPEC_N:-${MTP_DRAFT_N_MAX:-2}}
       --jinja
+      --chat-template-file /etc/qwen38-gguf-chat-template.jinja
       --reasoning-format ${REASONING_FORMAT:-deepseek}
       --top-k ${TOP_K:-20}
       --min-p ${MIN_P:-0.0}

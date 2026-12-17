@@ -14,6 +14,7 @@ script calls.  Covers:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import sys
@@ -365,7 +366,7 @@ def full_runner(**overrides) -> FakeRunner:
 
 
 class TestScriptsImportable:
-    def test_init_puts_repo_root_on_sys_path(self, tmp_path):
+    def test_init_puts_repo_root_on_sys_path(self, tmp_path, monkeypatch):
         """route-G/C ② Serve emit does `from scripts.lib.profiles...`; c3 runs from
         tools/serve-cockpit/ so the repo root ISN'T on sys.path by default. __init__
         must add it, else serve dies "No module named 'scripts'" (2026-07-09).
@@ -377,6 +378,13 @@ class TestScriptsImportable:
         `scripts.lib.profiles.*` import (the full-suite contamination this test
         used to cause)."""
         import sys
+
+        # CockpitData inserts into sys.path in place: give it a copy that pytest puts
+        # back afterwards. Left in place, the seeded root below (a REGULAR
+        # scripts.lib.profiles package, first on the path) shadowed the real tree for
+        # every later test in the process — 11 failures whenever test_services.py ran
+        # on its own, hidden in the full suite, which imports the real package first.
+        monkeypatch.setattr(sys, "path", list(sys.path))
 
         seeded = tmp_path / "scripts" / "lib" / "profiles"
         seeded.mkdir(parents=True)
@@ -1047,6 +1055,65 @@ class TestLoadCatalog:
         with open(hf / "comp" / "d.gguf", "wb") as fh:
             fh.truncate(1 * 10**9)                          # half the companion → (8+1)/10 = 90%
         assert cd.weights_download_progress_set([core, comp], model_dir=str(tmp_path)) == 90
+
+    def test_download_progress_shared_bucket_counts_each_file_once(self, tmp_path):
+        """#1508: the GLM layout. The core's subdir is the BUCKET (glm-5.3-flash-gguf,
+        verify_glob UD-IQ4_XS/*.gguf) and holds the dflash2/ and mmproj/ companions, a
+        sibling quant and hf's staging tree. An rglob of the bucket counted the
+        companions twice (once in the core, once each) plus everything else there, and
+        the present 157 GB core pinned the bar at 98-99 % for the whole tail."""
+        from club3090_cockpit.data import WeightsMeta
+        cd = CockpitData(ROOT, runner=full_runner())
+        core = WeightsMeta(model="glm", variant="iq4xs", subdir="glm-gguf", size_gb=157.0,
+                           verify_glob="UD-IQ4_XS/*.gguf")
+        draft = WeightsMeta(model="glm", variant="dflash2", subdir="glm-gguf/dflash2", size_gb=0.7,
+                            verify_glob="GLM-DFlash2-Q4_K_M.gguf")
+        mmproj = WeightsMeta(model="glm", variant="mmproj", subdir="glm-gguf/mmproj", size_gb=1.13,
+                             verify_glob="mmproj-F16.gguf")
+        bucket = tmp_path / "glm-gguf"
+
+        def put(rel, nbytes):
+            p = bucket / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "wb") as fh:
+                fh.truncate(nbytes)
+
+        put("UD-IQ4_XS/GLM-00001-of-00002.gguf", 78 * 10**9)       # the core, on disk
+        put("UD-IQ4_XS/GLM-00002-of-00002.gguf", 79 * 10**9)
+        put("UD-IQ3_XXS/GLM-00001-of-00001.gguf", 120 * 10**9)     # another quant in the bucket
+        put(".cache/huggingface/download/UD-IQ4_XS/GLM-00001-of-00002.gguf.metadata", 200)
+        put("dflash2/GLM-DFlash2-Q8_0.gguf", 1_250_000_000)         # an undeclared neighbour
+        # The core counts only its own files: not the companions, the other quant or staging.
+        assert cd.weights_bytes_on_disk(core, model_dir=str(tmp_path)) == 157 * 10**9
+        metas = [core, draft, mmproj]
+        done = cd.download_complete_at_start(metas, model_dir=str(tmp_path))
+        assert done == frozenset({("glm", "iq4xs")})
+        # Companions absent: the % is over the 1.83 GB still to fetch, not 158.83 GB.
+        assert cd.weights_download_progress_set(metas, model_dir=str(tmp_path),
+                                                complete_at_start=done) == 0
+        # The draft arrives (0.7 GB of 1.83) and mmproj is half-staged under .cache.
+        put("dflash2/GLM-DFlash2-Q4_K_M.gguf", 700_000_000)
+        put("mmproj/.cache/huggingface/download/mmproj-F16.gguf.3f9a2c.incomplete", 565_000_000)
+        assert cd.weights_download_progress_set(metas, model_dir=str(tmp_path),
+                                                complete_at_start=done) == 69    # 1.265 / 1.83
+        # Without the start baseline the same disk reads 99 % — the frozen bar of the report.
+        assert cd.weights_download_progress_set(metas, model_dir=str(tmp_path)) == 99
+        # A present core that is being re-fetched (it shows up in staging) rejoins the %.
+        put(".cache/huggingface/download/UD-IQ4_XS/GLM-00002-of-00002.gguf.77aa.incomplete", 10**9)
+        assert cd.weights_download_progress_set(metas, model_dir=str(tmp_path),
+                                                complete_at_start=done) == 99
+
+    def test_download_progress_counts_staging_once_nested_companion(self, tmp_path):
+        """A companion nested under the core's subdir is counted once in the set, not
+        once by each (#1508): the set sums DISTINCT files."""
+        from club3090_cockpit.data import WeightsMeta
+        cd = CockpitData(ROOT, runner=full_runner())
+        core = WeightsMeta(model="m", variant="core", subdir="b", size_gb=8.0, verify_glob="*.gguf")
+        comp = WeightsMeta(model="m", variant="comp", subdir="b", size_gb=2.0, verify_glob="*.gguf")
+        (tmp_path / "b").mkdir()
+        with open(tmp_path / "b" / "x.gguf", "wb") as fh:
+            fh.truncate(5 * 10**9)
+        assert cd.weights_download_progress_set([core, comp], model_dir=str(tmp_path)) == 50
 
     @pytest.mark.asyncio
     async def test_download_set_metas_includes_companions(self):
@@ -1908,25 +1975,34 @@ class TestGpuServiceDisplay:
 
 class TestServiceStart:
     """service_start: bring a stopped supporting service up via compose, mirroring
-    gpu-mode's compose_at (project pinned to the dir name; --env-file when present)."""
+    gpu-mode's compose_at (project pinned to the dir name; --env-file with the
+    resolved settings — test_settings_store.py covers the file itself)."""
 
     def test_compose_up_plan(self, tmp_path):
+        from club3090_cockpit.services import ROUTE_KEYS_FILE, SETTINGS_ENV_FILE
+
         _seed_service_dirs(tmp_path, ["litellm"])
         plan = CockpitData(tmp_path).service_start("litellm")
         # -p pins the project to the dir name (match gpu-mode so it operates on the
-        # SAME container, not a duplicate); no .env in tmp_path → --env-file omitted.
+        # SAME container, not a duplicate).  The env file — and the gateway's route
+        # keys file — are placeholders until the command runs (#1466): the plan may
+        # never run.
         assert plan.cmd == [
-            "docker", "compose", "-f",
+            "env", f"CLUB3090_LITELLM_ROUTE_KEYS={ROUTE_KEYS_FILE}",
+            "docker", "compose", "--env-file", SETTINGS_ENV_FILE, "-f",
             "services/litellm/docker-compose.yml", "-p", "litellm", "up", "-d"]
         # litellm is a non-GPU web service → skips the reconcile gate
         assert plan.requires_reconcile is False
         assert plan.kind == "service-up"
 
-    def test_env_file_included_when_present(self, tmp_path):
+    def test_env_file_is_the_settings_placeholder_not_the_repo_env(self, tmp_path):
+        from club3090_cockpit.services import SETTINGS_ENV_FILE
+
         _seed_service_dirs(tmp_path, ["comfyui"])
         (tmp_path / ".env").write_text("MODEL_DIR=/x\n")
         plan = CockpitData(tmp_path).service_start("comfyui")
-        assert plan.cmd[:4] == ["docker", "compose", "--env-file", ".env"]
+        assert plan.cmd[:4] == ["docker", "compose", "--env-file", SETTINGS_ENV_FILE]
+        assert ".env" not in plan.cmd
         assert plan.cmd[-4:] == ["-p", "comfyui", "up", "-d"]
 
     def test_yaml_spelling_fallback(self, tmp_path):
@@ -2522,6 +2598,244 @@ class TestReconcileGate:
         # (free) → safe.
         assert all(c.name != "club3090-llama-gpu1" for c in rec.conflicts)
         assert rec.safe is True
+
+
+# ===========================================================================
+# #1939 — a gate that knows which card each model is on
+# ===========================================================================
+
+# Three cards: pod `alpha` on card 0, pod `beta` on card 2, card 1 free. The
+# card → container map comes from nvidia-smi compute-apps (gpu uuid + pid), each
+# pid's cgroup (docker id) and `docker ps --no-trunc` (id → name), the same
+# reads estate_telemetry() makes.
+_U = ["GPU-00000000-0000-0000-0000-000000000000",
+      "GPU-11111111-1111-1111-1111-111111111111",
+      "GPU-22222222-2222-2222-2222-222222222222",
+      "GPU-33333333-3333-3333-3333-333333333333"]
+_ID = {"alpha": "a" * 64, "beta": "b" * 64, "gamma": "c" * 64, "qwen": "d" * 64}
+_PID = {"alpha": 1111, "beta": 2222, "gamma": 3333, "qwen": 4444}
+_CNAME = {"alpha": "club3090-alpha", "beta": "club3090-beta", "gamma": "club3090-gamma",
+          "qwen": "vllm-qwen36-27b-dual"}
+
+
+def _cards_runner(placed: dict[str, list[int]], *, n_cards: int = 3,
+                  compute_apps_ok: bool = True, uuid_ok: bool = True,
+                  estate: Optional[dict[str, list[int]]] = None,
+                  extra_ps: str = "") -> tuple["FakeRunner", list[GpuInfo]]:
+    """A runner + GPU list for a rig where each name in ``placed`` holds the
+    listed cards. ``estate`` = the estate file's declared cards per pod (default:
+    the pods in ``placed``). Keys are ordered most-specific first, since
+    FakeRunner answers with the FIRST key that is a substring of the command."""
+    apps, cgroups, ids, ps = [], {}, [], []
+    for name, cards in placed.items():
+        for c in cards:
+            apps.append(f"{_U[c]}, {_PID[name]}, 20000")
+        cgroups[f"/proc/{_PID[name]}/cgroup"] = ok(
+            f"0::/system.slice/docker-{_ID[name]}.scope\n")
+        ids.append(f"{_ID[name]} {_CNAME[name]}")
+        port = 8040 + list(_ID).index(name)
+        ps.append(f"{_CNAME[name]}|0.0.0.0:{port}->8000/tcp")
+    if estate is None:
+        estate = {n: c for n, c in placed.items() if _CNAME[n].startswith("club3090-")}
+    report = {"active_estate": {"present": bool(estate), "instances": [
+        {"name": n, "compose": "vllm/dual", "gpus": c, "port": 8040 + list(_ID).index(n),
+         "running": True} for n, c in estate.items()]}}
+    responses: dict[str, RunResult] = {}
+    responses["--query-compute-apps"] = (
+        ok("\n".join(apps) + "\n") if compute_apps_ok
+        else RunResult(returncode=9, stdout="", stderr="NVML: Unknown Error"))
+    responses["--query-gpu=uuid,index"] = (
+        ok("".join(f"{_U[i]}, {i}\n" for i in range(n_cards))) if uuid_ok
+        else RunResult(returncode=9, stdout="", stderr="NVML: Unknown Error"))
+    responses.update(cgroups)
+    responses["docker ps --no-trunc"] = ok("\n".join(ids) + "\n")
+    responses["docker ps"] = ok("\n".join(ps) + "\n" + extra_ps)
+    responses["estate_cli.py report-state --json"] = ok(json.dumps(report))
+    for k, v in full_runner().responses.items():
+        responses.setdefault(k, v)
+    busy = {c for cards in placed.values() for c in cards}
+    gpus = [GpuInfo(index=i, mem_used_mib=20000 if i in busy else 3) for i in range(n_cards)]
+    return FakeRunner(responses), gpus
+
+
+def _cards_cd(runner, gpus, write_runner=None) -> CockpitData:
+    return CockpitData(
+        ROOT, runner=runner, write_runner=write_runner,
+        detect_endpoint_fn=make_detect(ServingTarget(gpus=gpus)),
+        get_gpu_info_fn=make_gpu_info(gpus),
+    )
+
+
+class TestReconcileKnowsCards:
+    @pytest.mark.asyncio
+    async def test_pod_on_another_card_is_not_a_conflict(self):
+        """The #1939 regression: an action wanting card 2 must flag beta (on 2)
+        and NOT alpha (on 0). Before the fix every container's cards were
+        unknown, so a busy wanted card made every container a conflict."""
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:beta", pending_gpus=[2])
+        names = {c.name for c in rec.conflicts}
+        assert "club3090-alpha" not in names          # the bug
+        assert "club3090-beta" in names               # positive control
+        assert rec.safe is False
+
+    @pytest.mark.asyncio
+    async def test_free_card_is_clear_next_to_two_pods(self):
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:new", pending_gpus=[1])
+        assert rec.safe is True and rec.conflicts == [] and rec.estate_claims == []
+        assert {c.name for c in rec.stays_up} == {"club3090-alpha", "club3090-beta"}
+
+    @pytest.mark.asyncio
+    async def test_each_container_gets_its_cards(self):
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:beta", pending_gpus=[2])
+        cards = {c.name: c.gpus for c in rec.conflicts + rec.stays_up}
+        assert cards == {"club3090-alpha": "0", "club3090-beta": "2"}
+
+    @pytest.mark.asyncio
+    async def test_unknown_cards_mean_every_card_not_0_and_1(self):
+        """No two-card assumption: an action that names no cards wants EVERY card.
+        A model on card 2 alone used to be invisible to it (wanted fell back to
+        {0, 1}, both free → safe)."""
+        runner, gpus = _cards_runner({"beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write("scene:off")
+        assert rec.pending_gpus == [0, 1, 2]
+        assert rec.safe is False
+        assert "club3090-beta" in {c.name for c in rec.conflicts}
+
+    @pytest.mark.asyncio
+    async def test_four_cards(self):
+        runner, gpus = _cards_runner({"alpha": [0, 1], "gamma": [3]}, n_cards=4)
+        cd = _cards_cd(runner, gpus)
+        rec = await cd.reconcile_before_write("pod_up:new", pending_gpus=[2])
+        assert rec.safe is True
+        rec = await cd.reconcile_before_write("pod_up:gamma", pending_gpus=[3])
+        assert {c.name for c in rec.conflicts} == {"club3090-gamma"}
+        rec = await cd.reconcile_before_write("scene:off")
+        assert rec.pending_gpus == [0, 1, 2, 3]
+        assert {c.name for c in rec.conflicts} == {"club3090-alpha", "club3090-gamma"}
+
+    @pytest.mark.asyncio
+    async def test_failed_compute_apps_read_fails_closed(self):
+        """The card map can't be read → nobody's cards are known → a busy wanted
+        card makes every running container a conflict again (fail closed)."""
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]}, compute_apps_ok=False)
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:beta", pending_gpus=[2])
+        assert rec.safe is False
+        assert {c.name for c in rec.conflicts} == {"club3090-alpha", "club3090-beta"}
+        assert all(c.gpus == "" for c in rec.conflicts)
+        assert rec.card_map_ok is False
+
+    @pytest.mark.asyncio
+    async def test_failed_uuid_read_fails_closed(self):
+        """Compute apps read fine but can't be pinned to a card (uuid → index read
+        failed): the holders are unplaced, so the map is not trusted."""
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]}, uuid_ok=False)
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:beta", pending_gpus=[2])
+        assert "club3090-alpha" in {c.name for c in rec.conflicts}
+        assert rec.card_map_ok is False
+
+    @pytest.mark.asyncio
+    async def test_booting_pod_uses_its_estate_cards(self):
+        """A pod still loading has no compute app yet: its declared cards (the
+        estate file) place it, so it neither vanishes nor blocks other cards."""
+        runner, gpus = _cards_runner({"alpha": [0]}, estate={"alpha": [0], "beta": [2]},
+                                     extra_ps="club3090-beta|0.0.0.0:8041->8000/tcp\n")
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "pod_up:new", pending_gpus=[2])
+        assert {c.name: c.gpus for c in rec.conflicts} == {"club3090-beta": "2"}
+
+    @pytest.mark.asyncio
+    async def test_placement_mismatch_counts_both_cards(self):
+        """The estate says card 1, nvidia-smi says card 2: both count (union)."""
+        runner, gpus = _cards_runner({"beta": [2]}, estate={"beta": [1]})
+        cd = _cards_cd(runner, gpus)
+        for want in ([1], [2]):
+            rec = await cd.reconcile_before_write("pod_up:x", pending_gpus=want)
+            assert "club3090-beta" in {c.name for c in rec.conflicts}, want
+
+    @pytest.mark.asyncio
+    async def test_target_op_collides_with_nothing(self):
+        """Stopping or restarting ONE container frees (or keeps) its own cards and
+        claims no other: it is never a collision, and everything else stays up."""
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "container:docker stop club3090-beta", target="club3090-beta")
+        assert rec.safe is True
+        assert rec.conflicts == [] and rec.gpu_conflicts == [] and rec.estate_claims == []
+        assert rec.pending_gpus == [2]
+        assert [c.name for c in rec.stays_up] == ["club3090-alpha"]
+
+    @pytest.mark.asyncio
+    async def test_target_op_still_blocked_by_an_in_flight_write(self):
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus)
+        cd._pending_claims["tok"] = (frozenset({2}), time.monotonic() + 60)
+        rec = await cd.reconcile_before_write(
+            "container:docker stop club3090-beta", target="club3090-beta")
+        assert rec.safe is False and rec.pending_claim_tokens == ["tok"]
+
+
+class TestExecuteKnowsCards:
+    @pytest.mark.asyncio
+    async def test_stop_one_pod_leaves_the_other_running(self):
+        """Acceptance: three cards, pods on 0 and 2 — stopping beta stops only
+        beta. Before #1939 the serve card's Stop was a FORCED stop whose teardown
+        `docker stop`ped every container the gate flagged, alpha included."""
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = dataclasses.replace(cd.container_action("club3090-beta", "stop"),
+                                   force=True, force_reason="user chose Stop")
+        executed, rec, _ = await cd.execute_action(plan)
+        assert executed is True
+        stopped = [c for c in runner.calls if c[:2] == ["docker", "stop"]]
+        assert stopped == []                                  # no collateral teardown
+        assert wr.started[0]["cmd"] == ["docker", "stop", "club3090-beta"]
+        assert [c.name for c in rec.stays_up] == ["club3090-alpha"]
+
+    @pytest.mark.asyncio
+    async def test_forced_write_tears_down_only_its_cards(self):
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = dataclasses.replace(cd.scene_switch("x"), gpus=[2], force=True,
+                                   force_reason="replace beta")
+        executed, rec, _ = await cd.execute_action(plan)
+        assert executed is True
+        stopped = [c[2] for c in runner.calls if c[:2] == ["docker", "stop"]]
+        assert stopped == ["club3090-beta"]
+
+    @pytest.mark.asyncio
+    async def test_forced_write_with_no_card_map_stops_what_it_names(self):
+        """The deliberate choice for a failed card-map read: the gate can't say
+        which container is where, so it names every container on a busy wanted
+        card as a conflict (cards unknown) — and Force stops exactly those."""
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]}, compute_apps_ok=False)
+        cd = _cards_cd(runner, gpus, wr)
+        plan = dataclasses.replace(cd.scene_switch("x"), gpus=[2], force=True,
+                                   force_reason="replace beta")
+        executed, rec, _ = await cd.execute_action(plan)
+        stopped = sorted(c[2] for c in runner.calls if c[:2] == ["docker", "stop"])
+        assert stopped == sorted(c.name for c in rec.conflicts) == [
+            "club3090-alpha", "club3090-beta"]
+
+    @pytest.mark.asyncio
+    async def test_plan_cards_reach_the_gate_and_the_claim(self):
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = dataclasses.replace(cd.scene_switch("x"), gpus=[1])
+        executed, rec, _ = await cd.execute_action(plan)
+        assert executed is True and rec.pending_gpus == [1]
+        assert [set(g) for g, _ in cd._pending_claims.values()] == [{1}]
 
 
 # ===========================================================================
@@ -3849,6 +4163,13 @@ class TestPhase4RunValidation:
         probe = cd.validation_plan("stream-toolcall-probe")
         assert probe.cmd[:2] == ["python3", "scripts/stream-toolcall-probe.py"]
 
+    def test_validation_plan_soak_runs_continuous_mode(self):
+        """The soak button is the Cliff 2b check, which only continuous mode runs;
+        soak-test.sh's default is fresh mode."""
+        cd = CockpitData(ROOT, runner=full_runner())
+        plan = cd.validation_plan("soak-test")
+        assert plan.cmd == ["bash", "scripts/soak-test.sh", "--continuous"]
+
     def test_validation_plan_probe_takes_url_model_as_cli_args(self):
         """stream-toolcall-probe.py reads --url/--model from the CLI, not env."""
         cd = CockpitData(ROOT, runner=full_runner())
@@ -3916,8 +4237,9 @@ class TestPhase4RunValidation:
 class TestPhase4GatedWriteExecution:
     @pytest.mark.asyncio
     async def test_container_rm_unsafe_gate_refuses(self):
-        """container_rm requires_reconcile=True → refused when the gate is unsafe
-        (the target container is live), unless forced."""
+        """container_rm requires_reconcile=True. It acts on its own container
+        (#1939: the target), so a live container is no longer a collision with
+        itself; what still refuses it is an in-flight write on its cards."""
         write_runner = FakeWriteRunner()
         runner = full_runner(
             **{"docker ps": ok(DOCKER_PS_ENGINE), "estate_cli.py report-state --json": ok(ESTATE_REPORT_FREE)}
@@ -3928,10 +4250,11 @@ class TestPhase4GatedWriteExecution:
             detect_endpoint_fn=make_detect(ServingTarget(gpus=gpus)),
             get_gpu_info_fn=make_gpu_info(gpus),
         )
+        cd._pending_claims["in-flight"] = (frozenset({0, 1}), time.monotonic() + 60)
         plan = cd.container_rm("vllm-qwen36-27b-dual")
         executed, rec, _ = await cd.execute_action(plan)
         assert executed is False
-        assert rec is not None and rec.safe is False
+        assert rec is not None and rec.safe is False and rec.pending_claim_tokens
         assert write_runner.started == []  # destructive rm never reached the runner
 
     @pytest.mark.asyncio
@@ -4353,9 +4676,10 @@ def test_api_booting_false_when_no_engine_running():
 
 
 class TestDirectorPlacement:
-    """director_device() reads STUDIO_DIRECTOR_DEVICE from the repo .env (default
-    gpu0); set_repo_env_var() upserts a key IN PLACE, preserving the rest of the
-    file — the c3 Settings 'Director placement' lever (CPU / GPU0 / GPU1)."""
+    """director_device() resolves STUDIO_DIRECTOR_DEVICE through the loader (the
+    store, then the legacy repo .env; default gpu0); store_settings() writes it to
+    club3090.env IN PLACE, preserving the rest of the file — the c3 Settings
+    'Director placement' lever (CPU / GPU0 / GPU1)."""
 
     def test_default_gpu0_when_unset(self, tmp_path):
         (tmp_path / ".env").write_text("MODEL_DIR=/mnt/models/huggingface\n")
@@ -4366,24 +4690,29 @@ class TestDirectorPlacement:
         assert CockpitData(tmp_path, runner=full_runner()).director_device() == "gpu0"
 
     def test_set_and_read_roundtrip_preserves_file(self, tmp_path):
-        (tmp_path / ".env").write_text("MODEL_DIR=/x\n# comment\nFOO=bar\n")
+        store = Path(os.environ["CLUB3090_CONFIG_DIR"]) / "club3090.env"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text("MODEL_DIR=/x\n# comment\nFOO=bar\n")
+        (tmp_path / ".env").write_text("STUDIO_DIRECTOR_DEVICE=gpu1\n")
         cd = CockpitData(tmp_path, runner=full_runner())
-        assert cd.set_repo_env_var("STUDIO_DIRECTOR_DEVICE", "cpu") is True
-        assert cd.director_device() == "cpu"
-        cd.set_repo_env_var("STUDIO_DIRECTOR_DEVICE", "gpu1")   # update in place
+        assert cd.store_settings({"STUDIO_DIRECTOR_DEVICE": "cpu"}) == store
+        assert cd.director_device() == "cpu"                    # the store beats the repo .env
+        cd.store_settings({"STUDIO_DIRECTOR_DEVICE": "gpu1"})   # update in place
         assert cd.director_device() == "gpu1"
-        txt = (tmp_path / ".env").read_text()
+        txt = store.read_text()
         assert txt.count("STUDIO_DIRECTOR_DEVICE=") == 1        # no duplicate
-        assert "MODEL_DIR=/x" in txt and "FOO=bar" in txt       # other lines kept
+        assert "MODEL_DIR=/x" in txt and "# comment" in txt and "FOO=bar" in txt   # kept
+        assert (tmp_path / ".env").read_text() == "STUDIO_DIRECTOR_DEVICE=gpu1\n"  # untouched
 
     def test_invalid_value_falls_back_gpu0(self, tmp_path):
         (tmp_path / ".env").write_text("STUDIO_DIRECTOR_DEVICE=bogus\n")
         assert CockpitData(tmp_path, runner=full_runner()).director_device() == "gpu0"
 
-    def test_creates_env_when_absent(self, tmp_path):
+    def test_creates_the_store_when_absent_never_the_repo_env(self, tmp_path):
         cd = CockpitData(tmp_path, runner=full_runner())
-        assert cd.set_repo_env_var("STUDIO_DIRECTOR_DEVICE", "cpu") is True
-        assert (tmp_path / ".env").is_file()
+        path = cd.store_settings({"STUDIO_DIRECTOR_DEVICE": "cpu"})
+        assert path.is_file() and path.name == "club3090.env"
+        assert not (tmp_path / ".env").exists()
         assert cd.director_device() == "cpu"
 
     def test_commented_line_ignored(self, tmp_path):
@@ -4447,6 +4776,50 @@ class TestServeOverrides:
         # no overrides → only the pinned MODEL_DIR rides
         assert cd.serve_generated("/tmp/x.yml").env == {"MODEL_DIR": cd.weights_model_dir()}
 
+    def test_serve_generated_gives_a_shared_cache_compose_its_dirs(self, tmp_path, monkeypatch):
+        """#1466 4a/4b — a brought compose (a clone of a vLLM sibling) mounts the shared
+        compile cache and the KV disk tier. c3's raw `docker compose up` must get the
+        same per-user dirs switch.sh would, created before compose runs (docker would
+        create them root:root), keyed by the image — and never pull at plan time."""
+        import shutil
+        import subprocess
+        if shutil.which("docker") is None or subprocess.run(
+                ["docker", "compose", "version"], capture_output=True).returncode != 0:
+            pytest.skip("docker compose not available (the helper renders the compose with it)")
+        repo_root = Path(__file__).resolve().parents[3]
+        compose = tmp_path / "models/m/vllm/compose/single/q/_brought-x.yml"
+        compose.parent.mkdir(parents=True)
+        compose.write_text(
+            "services:\n  s:\n    image: example/engine:1\n    volumes:\n"
+            "      - ${CLUB3090_ENGINE_CACHE_DIR:-../../../cache}/triton:/root/.triton/cache\n"
+            "      - ${KV_OFFLOAD_DIR:-${CLUB3090_DATA_DIR:-../../../../../..}/kv-offload}:/kv-offload\n",
+            encoding="utf-8")
+        monkeypatch.setenv("CLUB3090_CONFIG_DIR", str(tmp_path / "cfg"))
+        monkeypatch.setenv("CLUB3090_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.setenv("CLUB3090_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.delenv("KV_OFFLOAD_DIR", raising=False)
+        cd = CockpitData(repo_root, runner=full_runner())
+        from scripts.lib import engine_cache
+        calls = []
+
+        def fake_image_id(ref, docker_cmd, pull=True):
+            calls.append((ref, pull))
+            return "sha256:" + "ab" * 32 if ref == "example/engine:1" else None
+
+        monkeypatch.setattr(engine_cache, "image_id", fake_image_id)
+        plan = cd.serve_generated(str(compose))
+        keyed = tmp_path / "cache" / ("example-engine-1-" + "ab" * 6)
+        assert plan.env["CLUB3090_ENGINE_CACHE_DIR"] == str(keyed)
+        assert plan.env["CLUB3090_DATA_DIR"] == str(tmp_path / "data")
+        assert (keyed / "triton").is_dir() and (tmp_path / "data" / "kv-offload").is_dir()
+        assert calls == [("example/engine:1", False)]          # plan time: never a pull
+        assert plan.cmd == ["docker", "compose", "-f", str(compose), "up", "-d"]
+        # An image that isn't on the machine: nothing handed over, the in-repo default stays.
+        compose.write_text(compose.read_text(encoding="utf-8").replace("example/engine:1", "example/missing:2"),
+                           encoding="utf-8")
+        plan = cd.serve_generated(str(compose))
+        assert "CLUB3090_ENGINE_CACHE_DIR" not in plan.env
+
     def test_serve_override_defaults_parses_sibling_compose(self):
         repo_root = Path(__file__).resolve().parents[3]
         cd = CockpitData(repo_root, runner=full_runner())
@@ -4486,7 +4859,7 @@ class TestServeOverrides:
         # a totally different engine → a totally different KV family
         # fp16 is llama.cpp's default KV (no -ctk/-ctv); added to the engine profile in
         # #905 for the DeepSeek-Flash CPU-offload slugs, which serve on it.
-        assert cd.engine_kv_formats("llama-cpp-mainline") == ["fp16", "q4_0", "q5_0", "q8_0", "k8v4"]
+        assert cd.engine_kv_formats("llama-cpp-local") == ["fp16", "q4_0", "q5_0", "q8_0", "k8v4"]
         # the editor's KV options come from the engine, not a generic list
         assert cd.serve_override_defaults("vllm/dual", "org/Foo")["KV_OPTIONS"] == vk
 
@@ -4494,6 +4867,7 @@ class TestServeOverrides:
         repo_root = Path(__file__).resolve().parents[3]
         cd = CockpitData(repo_root, runner=full_runner())
         assert cd.engine_drafters("vllm-stable") == ["mtp", "mtp_assistant", "dflash"]
+        # beellama-local is retired (engines/_archived/): its deprecated slugs still read it
         assert "dflash" in cd.engine_drafters("beellama-local")
         d = cd.serve_override_defaults("vllm/dual", "org/Foo")
         assert d["DRAFTER_OPTIONS"] == ["mtp", "mtp_assistant", "dflash"]   # engine-driven
@@ -4564,3 +4938,401 @@ def test_exllamav3_container_is_an_engine_in_the_stack_list():
     # Controls: widening the prefixes must not sweep in non-engines.
     assert _classify_container_kind("open-webui") is None
     assert _classify_container_kind("some-flask-app") is None
+
+
+# ===========================================================================
+# #1939 — every model on the rig, and the verbs on one of them
+# ===========================================================================
+
+
+def _estate_state(instances, containers=(), ready=None, crashed=(), gpus=3):
+    return EstateState(
+        gpus=[GpuInfo(index=i, mem_used_mib=1) for i in range(gpus)],
+        containers=list(containers),
+        estate_report={"active_estate": {"present": True, "instances": list(instances)}},
+        model_ready=dict(ready or {}),
+        exited_pods=list(crashed),
+    )
+
+
+class TestRigModels:
+    def test_pods_then_models_that_are_not_pods(self):
+        from club3090_cockpit.data import rig_models
+        st = _estate_state(
+            [{"name": "alpha", "compose": "vllm/minimal", "gpus": [2], "port": 8041,
+              "running": True, "placement": {"placement": "ok"}},
+             {"name": "beta", "compose": "llamacpp/x", "gpus": [1], "port": 8042,
+              "running": False}],
+            containers=[ContainerInfo(name="vllm-qwen", kind="engine", host_port=8020,
+                                      slug="vllm/dual"),
+                        ContainerInfo(name="club3090-alpha", kind="estate", host_port=8041),
+                        ContainerInfo(name="comfyui", kind="service", host_port=8188)],
+            ready={"club3090-alpha": "qwen3.8-4b", "vllm-qwen": "qwen3.8-27b"},
+        )
+        rows = rig_models(st, {"vllm-qwen": {0, 1}, "club3090-alpha": {2}})
+        assert [(r.name, r.is_pod, r.state, r.cards) for r in rows] == [
+            ("alpha", True, "serving", [2]),
+            ("beta", True, "down", [1]),
+            ("vllm-qwen", False, "serving", [0, 1]),     # switch.sh's model, on its cards
+        ]
+        assert rows[0].container == "club3090-alpha" and rows[0].url == "http://localhost:8041"
+        assert rows[0].model == "qwen3.8-4b" and rows[0].placement == "ok"
+        assert rows[2].slug == "vllm/dual"
+
+    def test_states(self):
+        from club3090_cockpit.data import rig_models
+        st = _estate_state(
+            [{"name": "a", "gpus": [0], "port": 1, "running": True},
+             {"name": "b", "gpus": [1], "port": 2, "running": False},
+             {"name": "c", "gpus": [2], "port": 3, "running": None}],
+            crashed=["club3090-b"],
+        )
+        assert [r.state for r in rig_models(st)] == ["booting", "crashed", "unknown"]
+
+    def test_running_pod_counts_declared_and_seen_cards(self):
+        from club3090_cockpit.data import rig_models
+        st = _estate_state([{"name": "a", "gpus": [1], "port": 1, "running": True}])
+        assert rig_models(st, {"club3090-a": {2}})[0].cards == [1, 2]   # a placement mismatch
+
+    def test_busy_cards_counts_any_model_that_is_up(self):
+        from club3090_cockpit.data import busy_cards, rig_models
+        st = _estate_state(
+            [{"name": "a", "gpus": [2], "port": 1, "running": False}],
+            containers=[ContainerInfo(name="vllm-qwen", kind="engine", host_port=8020)],
+        )
+        assert busy_cards(rig_models(st, {"vllm-qwen": {0, 1}})) == {0, 1}
+
+
+class TestModelLiveness:
+    @pytest.mark.asyncio
+    async def test_ready_ids_and_crashed_pods(self):
+        st = _estate_state(
+            [{"name": "alpha", "gpus": [0], "port": 8041, "running": True},
+             {"name": "beta", "gpus": [1], "port": 8042, "running": True},
+             {"name": "gamma", "gpus": [2], "port": 8043, "running": False},
+             {"name": "delta", "gpus": [2], "port": 8044, "running": False}],
+            containers=[ContainerInfo(name="vllm-qwen", kind="engine", host_port=8020)],
+        )
+        runner = FakeRunner({
+            "127.0.0.1:8041/v1/models": ok('{"data": [{"id": "qwen3.8-4b"}]}'),
+            "127.0.0.1:8042/v1/models": RunResult(returncode=7, stdout="", stderr=""),
+            "127.0.0.1:8020/v1/models": ok('{"data": [{"id": "qwen3.8-27b"}]}'),
+            "status=exited": ok("club3090-gamma|exited|Exited (1) 2 minutes ago\n"
+                                "club3090-delta|exited|Exited (137) 1 minute ago\n"),
+        })
+        cd = CockpitData(ROOT, runner=runner)
+        ready, crashed = await cd._model_liveness(st)
+        assert ready == {"club3090-alpha": "qwen3.8-4b", "vllm-qwen": "qwen3.8-27b"}
+        assert crashed == ["club3090-gamma"]       # 137 = stopped, not crashed
+
+
+class TestPodPlans:
+    def test_up_is_gated_on_its_own_cards(self):
+        plan = CockpitData(ROOT, runner=full_runner()).pod_up_plan("alpha", [2])
+        assert plan.cmd == ["bash", "scripts/pod.sh", "up", "alpha"]
+        assert plan.requires_reconcile is True and plan.gpus == [2] and plan.target == ""
+
+    def test_down_targets_its_container(self):
+        plan = CockpitData(ROOT, runner=full_runner()).pod_down_plan("alpha")
+        assert plan.cmd == ["bash", "scripts/pod.sh", "down", "alpha"]
+        assert plan.requires_reconcile is True and plan.target == "club3090-alpha"
+
+    def test_rm_is_a_file_write(self):
+        plan = CockpitData(ROOT, runner=full_runner()).pod_rm_plan("alpha")
+        assert plan.cmd == ["bash", "scripts/pod.sh", "rm", "alpha"]
+        assert plan.requires_reconcile is False
+
+    def test_container_action_targets_the_container(self):
+        cd = CockpitData(ROOT, runner=full_runner())
+        assert cd.container_action("club3090-alpha", "restart").target == "club3090-alpha"
+
+
+class TestExplicitTarget:
+    """#1939: with several models up, Doctor and the Run ladder name the target
+    (URL + CONTAINER) so a script's own autodetect never chooses."""
+
+    @pytest.mark.asyncio
+    async def test_health_verify_and_verify_full_get_url_and_container(self):
+        runner = full_runner()
+        cd = CockpitData(ROOT, runner=runner)
+        await cd.doctor_read(url="http://localhost:8041", container="club3090-alpha")
+        await cd.verify_smoke(url="http://localhost:8041", container="club3090-alpha")
+        await cd.verify_full(url="http://localhost:8041", container="club3090-alpha")
+        want = ["env", "URL=http://localhost:8041", "CONTAINER=club3090-alpha", "bash"]
+        cmds = [c for c in runner.calls if c[:1] == ["env"]]
+        assert [c[:4] for c in cmds] == [want] * 3
+        assert [c[4] for c in cmds] == ["scripts/health.sh", "scripts/verify.sh",
+                                        "scripts/verify-full.sh"]
+
+    @pytest.mark.asyncio
+    async def test_no_target_keeps_the_plain_command(self):
+        runner = full_runner()
+        await CockpitData(ROOT, runner=runner).verify_smoke()
+        assert ["bash", "scripts/verify.sh"] in runner.calls
+
+    @pytest.mark.asyncio
+    async def test_run_validation_passes_container(self, monkeypatch):
+        seen = {}
+
+        class WR:
+            async def start_raw(self, cmd, env, run_type, parser):
+                seen.update(env=env, cmd=cmd)
+                return {"mock_state": True}
+
+        cd = CockpitData(ROOT, runner=full_runner(), write_runner=WR())
+        await cd.run_validation("bench", model="m", url="http://localhost:8041",
+                                container="club3090-alpha")
+        assert seen["env"]["CONTAINER"] == "club3090-alpha"
+        assert seen["env"]["URL"] == "http://localhost:8041"
+
+
+class TestSingleContainerWritesTarget:
+    """#1939: every write that acts on ONE container names it, so 'no cards'
+    (= every card) never turns a forced single-container write into a teardown
+    of every model on the rig."""
+
+    def test_container_rm_targets_its_container(self):
+        cd = CockpitData(ROOT, runner=full_runner())
+        plan = cd.container_rm("club3090-alpha", force=True, force_reason="x")
+        assert plan.requires_reconcile is True and plan.target == "club3090-alpha"
+
+    @pytest.mark.asyncio
+    async def test_forced_rm_tears_down_nothing_else(self):
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = cd.container_rm("club3090-beta", force=True, force_reason="remove beta")
+        executed, rec, _ = await cd.execute_action(plan)
+        assert executed is True
+        assert [c for c in runner.calls if c[:2] == ["docker", "stop"]] == []
+        assert [c.name for c in rec.stays_up] == ["club3090-alpha"]
+
+
+# ── #1939 §4: the Catalog's "Add as pod" ─────────────────────────────────────────
+
+
+class TestAddAsPod1939:
+    def test_card_block_takes_a_consecutive_run_first(self):
+        from club3090_cockpit.data import pod_card_block
+        assert pod_card_block(1, [2, 3]) == [2]
+        assert pod_card_block(2, [0, 2, 3]) == [2, 3]     # the run, not 0,2
+        assert pod_card_block(2, [0, 2]) == [0, 2]        # no run: first two free
+        assert pod_card_block(2, [3]) == []               # too few free
+        assert pod_card_block(4, [0, 1, 2, 3]) == [0, 1, 2, 3]
+
+    def test_port_steps_past_used_and_host_held_ports(self):
+        from club3090_cockpit.data import pod_port
+        assert pod_port(8020, 1, set(), is_free=lambda p: True) == 8040
+        assert pod_port(8020, 0, {8020}, is_free=lambda p: True) == 8021
+        assert pod_port(8020, 0, set(), is_free=lambda p: p != 8020) == 8021
+
+    def test_name_is_safe_and_unique(self):
+        from club3090_cockpit.data import pod_name_for
+        assert pod_name_for("llamacpp/mimo9b-single-vision", set()) == "mimo9b-single-vision"
+        assert pod_name_for("vllm/minimal", {"minimal"}) == "minimal-2"
+        assert pod_name_for("vllm/minimal", {"minimal", "minimal-2"}) == "minimal-3"
+        assert pod_name_for("x/Qwen3.8 FP8", set()) == "qwen3-8-fp8"
+
+    def test_add_plan_is_one_gated_create_and_boot(self):
+        cd = CockpitData(ROOT)
+        plan = cd.pod_add_plan("minimal", [3, 2], "vllm/dual", 8030)
+        assert plan.kind == "pod_add"
+        assert plan.cmd == ["bash", "scripts/pod.sh", "create", "minimal", "--gpus", "3,2",
+                            "--slug", "vllm/dual", "--port", "8030", "--up"]
+        assert plan.requires_reconcile is True and plan.gpus == [2, 3]
+
+    def test_create_plan_passes_a_port_when_given(self):
+        cd = CockpitData(ROOT)
+        assert cd.pod_create_plan("c", "1", "vllm/minimal").cmd[-2:] == ["--slug", "vllm/minimal"]
+        assert cd.pod_create_plan("c", "1", "vllm/minimal", port=8041).cmd[-2:] == ["--port", "8041"]
+
+    def test_slug_tp_reads_the_registry(self):
+        cd = CockpitData(ROOT)
+        assert cd.slug_tp("vllm/minimal") == 1
+        assert cd.slug_tp("vllm/dual") == 2
+        assert cd.slug_tp("no/such-slug") == 1
+
+    @pytest.mark.asyncio
+    async def test_add_on_a_free_card_runs_next_to_two_pods(self):
+        """Acceptance: with pods on cards 0 and 2, adding a pod on card 1 is clear,
+        names both as staying up, and runs exactly the create-and-boot command."""
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = cd.pod_add_plan("gamma", [1], "vllm/minimal", 8060)
+        executed, rec, _ = await cd.execute_action(plan)
+        assert executed is True and rec.safe is True
+        assert {c.name for c in rec.stays_up} == {"club3090-alpha", "club3090-beta"}
+        assert [s["cmd"] for s in wr.started] == [plan.cmd]
+        assert [c for c in runner.calls if c[:2] == ["docker", "stop"]] == []
+
+    @pytest.mark.asyncio
+    async def test_add_on_a_held_card_is_refused(self):
+        """Positive control: the same add on beta's card is a collision."""
+        wr = FakeWriteRunner()
+        runner, gpus = _cards_runner({"alpha": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        executed, rec, _ = await cd.execute_action(
+            cd.pod_add_plan("gamma", [2], "vllm/minimal", 8060))
+        assert executed is False and rec.safe is False
+        assert {c.name for c in rec.conflicts} == {"club3090-beta"}
+        assert wr.started == []
+
+
+# ===========================================================================
+# #1939 — a Catalog Start that names its cards
+# ===========================================================================
+
+def _qwen_variant() -> VariantRow:
+    """The registry row of the switch.sh model `qwen` in _cards_runner, so the
+    gate knows switch.sh manages (and so replaces) its container."""
+    return VariantRow(
+        slug="vllm/dual", switch_engine="vllm", launch_engine="vllm",
+        compose_dir="", file="", port=8010, model="qwen3.6-27b",
+        engine="vllm", kvcalc_key="", container="vllm-qwen36-27b-dual",
+        compose_path="", status="production", ctx_label="262K", status_note="",
+    )
+
+
+class _EnvWriteRunner(FakeWriteRunner):
+    async def start_raw(self, cmd, env, run_type, parser):
+        self.started.append({"cmd": cmd, "run_type": run_type, "env": dict(env or {})})
+        return {"mock_state": True, "cmd": cmd}
+
+
+class TestStartNamesCards1939:
+    def test_plan_names_cards_through_club3090_gpu(self):
+        cd = CockpitData(ROOT)
+        plan = cd.serve("vllm/dual", cards=[2, 1])
+        assert plan.cmd == ["bash", "scripts/switch.sh", "vllm/dual"]
+        assert plan.env == {"CLUB3090_GPU": "1,2"}
+        assert plan.gpus == [1, 2] and plan.replaces_catalog is True
+        assert plan.description == "switch.sh vllm/dual on GPU 1,2"
+
+    def test_plan_without_cards_is_unchanged(self):
+        plan = CockpitData(ROOT).serve("vllm/dual")
+        assert plan.env is None and plan.gpus is None and plan.replaces_catalog is False
+        assert plan.description == "switch.sh vllm/dual"
+
+    @pytest.mark.asyncio
+    async def test_catalog_model_on_another_card_is_replaced_not_staying(self):
+        """switch.sh stops the model it last started wherever it runs, so a Start
+        on card 1 must list qwen (card 0) as replaced, and pod beta (card 2) as
+        staying up."""
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus)
+        rec = await cd.reconcile_before_write(
+            "serve:x", pending_gpus=[1], variants=[_qwen_variant()], replaces_catalog=True)
+        assert rec.safe is True and rec.conflicts == [] and rec.gpu_conflicts == []
+        assert [c.name for c in rec.replaces] == ["vllm-qwen36-27b-dual"]
+        assert [c.name for c in rec.stays_up] == ["club3090-beta"]
+
+    @pytest.mark.asyncio
+    async def test_negative_control_without_the_rule_qwen_reads_as_staying(self):
+        """What the confirm would have said with cards named and no rule: qwen
+        "stays up", which switch.sh then stops."""
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[1], variants=[_qwen_variant()])
+        assert rec.replaces == []
+        assert "vllm-qwen36-27b-dual" in {c.name for c in rec.stays_up}
+
+    @pytest.mark.asyncio
+    async def test_start_on_the_replaced_models_card_is_clear(self):
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[0], variants=[_qwen_variant()], replaces_catalog=True)
+        assert rec.safe is True and rec.gpu_conflicts == []
+        assert [c.name for c in rec.replaces] == ["vllm-qwen36-27b-dual"]
+
+    @pytest.mark.asyncio
+    async def test_positive_control_the_same_card_without_the_rule_collides(self):
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[0], variants=[_qwen_variant()])
+        assert rec.safe is False
+        assert "vllm-qwen36-27b-dual" in {c.name for c in rec.conflicts}
+
+    @pytest.mark.asyncio
+    async def test_a_host_process_on_the_replaced_card_still_collides(self):
+        """A process outside any container on qwen's card isn't freed when qwen
+        stops, so the card's memory stays a conflict."""
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        apps = runner.responses["--query-compute-apps"].stdout
+        runner.responses["--query-compute-apps"] = ok(apps + f"{_U[0]}, 9999, 500\n")
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[0], variants=[_qwen_variant()], replaces_catalog=True)
+        assert rec.safe is False
+        assert [g.gpu_index for g in rec.gpu_conflicts] == [0]
+
+    @pytest.mark.asyncio
+    async def test_unread_card_map_keeps_the_replaced_card_a_conflict(self):
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]}, compute_apps_ok=False)
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[0], variants=[_qwen_variant()], replaces_catalog=True)
+        assert rec.safe is False and 0 in [g.gpu_index for g in rec.gpu_conflicts]
+
+    @pytest.mark.asyncio
+    async def test_engine_containers_switch_sh_does_not_manage_stay(self):
+        """An engine container that isn't in the registry survives switch.sh's
+        teardown: on another card it stays up, on the wanted card it collides."""
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus)
+        other = dataclasses.replace(_qwen_variant(), container="vllm-something-else")
+        rec = await cd.reconcile_before_write(
+            "serve:x", pending_gpus=[1], variants=[other], replaces_catalog=True)
+        assert rec.replaces == [] and rec.safe is True
+        assert "vllm-qwen36-27b-dual" in {c.name for c in rec.stays_up}
+        rec = await cd.reconcile_before_write(
+            "serve:x", pending_gpus=[0], variants=[other], replaces_catalog=True)
+        assert rec.safe is False and "vllm-qwen36-27b-dual" in {c.name for c in rec.conflicts}
+
+    @pytest.mark.asyncio
+    async def test_no_variants_count_every_engine_container_as_replaced(self):
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        rec = await _cards_cd(runner, gpus).reconcile_before_write(
+            "serve:x", pending_gpus=[1], replaces_catalog=True)
+        assert [c.name for c in rec.replaces] == ["vllm-qwen36-27b-dual"]
+
+    @pytest.mark.asyncio
+    async def test_execute_starts_on_card_1_with_the_pin_and_stops_nothing(self):
+        """Acceptance: qwen on 0, pod beta on 2, a Start on card 1. The gate is
+        clear, c3 stops nothing itself (switch.sh replaces qwen), and switch.sh
+        gets CLUB3090_GPU=1."""
+        wr = _EnvWriteRunner()
+        runner, gpus = _cards_runner({"qwen": [0], "beta": [2]})
+        cd = _cards_cd(runner, gpus, wr)
+        plan = cd.serve("vllm/minimal", cards=[1])
+        executed, rec, _ = await cd.execute_action(plan, variants=[_qwen_variant()])
+        assert executed is True and rec.safe is True
+        assert [s["cmd"] for s in wr.started] == [plan.cmd]
+        assert wr.started[0]["env"].get("CLUB3090_GPU") == "1"
+        assert [c for c in runner.calls if c[:2] == ["docker", "stop"]] == []
+
+    def test_start_cards_pick(self):
+        from club3090_cockpit.data import ModelRow, start_cards
+
+        def row(name, cards, pod=False, state="serving"):
+            return ModelRow(name=name, container=name, is_pod=pod, cards=cards, state=state)
+
+        qwen, beta = row("qwen", [0]), row("beta", [2], pod=True)
+        # Nothing but the replaced model runs: no cards named (every card, as before).
+        assert start_cards(1, 3, [qwen], {"qwen"}).cards == ()
+        assert start_cards(1, 3, [], set()).cards == ()
+        # Next to a pod: a free card or the replaced model's, consecutive run first.
+        assert start_cards(1, 3, [qwen, beta], {"qwen"}).cards == (0,)
+        assert start_cards(2, 3, [qwen, beta], {"qwen"}).cards == (0, 1)
+        assert start_cards(1, 3, [beta], set()).cards == (0,)
+        # A down pod's cards are never picked, but a down pod alone names none.
+        down = row("gamma", [0], pod=True, state="down")
+        assert start_cards(1, 3, [down, beta], set()).cards == (1,)
+        assert start_cards(1, 3, [down], set()).cards == ()
+        # Too few cards: none named, and the note says why.
+        sc = start_cards(3, 3, [qwen, beta], {"qwen"})
+        assert sc.cards == () and "needs 3 GPUs" in sc.note and "available: 0,1" in sc.note
+        # The two Gemma engines can't take a UUID pin.
+        sc = start_cards(1, 3, [beta], set(), engine="vllm-gemma-stable")
+        assert sc.cards == () and "Known incompatibility" in sc.note
+        # A running model with unknown cards: none named.
+        sc = start_cards(1, 3, [row("x", [])], set())
+        assert sc.cards == () and "couldn't be read" in sc.note

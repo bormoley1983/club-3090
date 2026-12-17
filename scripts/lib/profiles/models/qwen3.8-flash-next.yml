@@ -46,7 +46,7 @@ vision_capable: true             # mmproj-F16.gguf, clip.projector_type = qwen3v
 # every slug sets kvcalc_key="SKIP". Flagged so nobody wires it up by reflex.
 kv_calc_supported: false
 
-valid_tp: [2, 4, 8]
+valid_tp: [1, 2, 4, 8]
 # ⛔ EMPTY BY EVIDENCE, not by omission: no external drafter exists for qwen4exp and
 # the model ships no MTP head. n-gram drafting needs NO drafter file — it is a
 # runtime `--spec-type`, not a compatible_drafters entry. See the ngram section in
@@ -80,6 +80,29 @@ requires_genesis: false
 # ⚠️ A device holds MULTIPLE pools (3 on CUDA0, 4 on CUDA1) and the slots must be
 # SUMMED. Reading one pool's `used=N/N` as the device total under-reports badly.
 # ---------------------------------------------------------------------------
+
+# #1951 — the reasoning-effort surface, written down ONCE here; the gateway
+# render and the omp overrides read this instead of restating it. The compose
+# keeps the DEFAULT — note the Strata and bucko-vllm routes deliberately leave
+# REASONING_EFFORT unset and so run at xhigh (their engines'
+# `by_model.qwen3.8-flash-next.default_when_unset`); that is a per-route
+# default, not this ladder.
+effort:
+  levels: [low, medium, xhigh]
+  template_kwarg: true    # llama.cpp and Project Maya also read chat_template_kwargs.reasoning_effort
+  budget_map: true        # effort_budget.py LEVELS == this ladder (pinned by test-effort-profiles)
+  evidence: >-
+    Same template family as qwen3.8-27b: the vLLM composes mount
+    models/qwen3.8-27b/vllm/patches/qwen38-reasoning-effort-template and the
+    llamacpp-club3090 moecache compose the GGUF twin
+    (models/qwen3.8-flash-next/llamacpp-club3090/compose/dual/unsloth-ud-q4kxl/moecache.yml:110)
+    — both fold high->xhigh, minimal->low and max->xhigh, then raise_exception
+    on anything still outside low|medium|xhigh (`none` inside chat_template_kwargs,
+    unrecognized strings). A top-level reasoning_effort "none" never reaches the
+    template on llama.cpp and runs at xhigh (PROVENANCE.md, "`none` does not turn
+    thinking off on this engine").
+    Wire-probed 2026-10-20 (qwen3.8-27b/llama-cpp/patches/
+    qwen38-gguf-reasoning-effort-template/PROVENANCE.md, the byte-identical template).
 
 weights:
   unsloth-ud-q4kxl:
@@ -207,6 +230,308 @@ weights:
     kind: main
     verify_glob: "*.safetensors"
     manual_note: "The SAFER bit rate, at a throughput cost: 48.53 narrative / 62.94 code / 1335.7 prefill@10K tuned (BENCHMARKS row 5) — about 18% behind the 3.05 sibling on every axis. Ships for users who would rather not take an unquantified quality risk, since neither tier has an 8-pack. ⚠️ BENCHMARKS row 4 (43.54/62.16) is the UNTUNED FIRST BOOT of this same variant and is ~12% low for reasons never attributed — cite row 5, not row 4. ⚠️ QUALITY UNMEASURED here too; 4.05 is merely the more conservative choice, not a validated one. ⚠️ Measured in a HOST VENV, not the shipped container."
+  albucino-autoround-int4-fp8ple:
+    path: qwen3.8-flash-next-w4a16-fp8ple
+    local_subdir: qwen3.8-flash-next-w4a16-fp8ple
+    size_gb: 125     # 129 GB repo less the 4.2 GB compact MTP draft, now its own variant (albucino-mtp-int4-g32)
+    format: autoround
+    status: community-experimental
+    hf_repo: albucino/Qwen3.8-Flash-Next-W4A16-FP8PLE
+    engine: bucko-vllm
+    kind: main
+    files:
+      - LICENSE
+      - SHA256SUMS
+      - chat_template.jinja
+      - config.json
+      - generation_config.json
+      - hybrid_sources.json
+      - model-00001-of-00017.safetensors
+      - model-00003-of-00017.safetensors
+      - model-00004-of-00017.safetensors
+      - model-00005-of-00017.safetensors
+      - model-00006-of-00017.safetensors
+      - model-00007-of-00017.safetensors
+      - model-00008-of-00017.safetensors
+      - model-00009-of-00017.safetensors
+      - model-00010-of-00017.safetensors
+      - model-00011-of-00017.safetensors
+      - model-00012-of-00017.safetensors
+      - model-00013-of-00017.safetensors
+      - model-00014-of-00017.safetensors
+      - model-00015-of-00017.safetensors
+      - model-00017-of-00017.safetensors
+      - model-plefp8-00000.safetensors
+      - model-plefp8-00001.safetensors
+      - model-plefp8-00002.safetensors
+      - model-plefp8-00003.safetensors
+      - model-plefp8-00004.safetensors
+      - model-plefp8-00005.safetensors
+      - model-plefp8-00006.safetensors
+      - model-plefp8-00007.safetensors
+      - model-plefp8-00008.safetensors
+      - model-plefp8-00009.safetensors
+      - model.safetensors.index.json
+      - preprocessor_config.json
+      - runtime/Dockerfile
+      - runtime/LICENSE
+      - runtime/README.md
+      - runtime/install_overlay.py
+      - runtime/mtp-int4-g32/.gitattributes
+      - runtime/repro.lock.json
+      - runtime/serve-container.sh
+      - runtime/static_hot_cache_rankings.json
+      - runtime/validate_upload.py
+      - runtime/vllm-overlay/SHA256SUMS.json
+      - runtime/vllm-overlay/model_executor/layers/fused_moe/oracle/int_wna16.py
+      - runtime/vllm-overlay/model_executor/layers/fused_moe/routed_experts.py
+      - runtime/vllm-overlay/model_executor/layers/fused_moe/routed_experts_capturer.py
+      - runtime/vllm-overlay/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+      - runtime/vllm-overlay/model_executor/layers/ple_offload_layer.py
+      - runtime/vllm-overlay/model_executor/layers/quantization/auto_gptq.py
+      - runtime/vllm-overlay/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_wna16.py
+      - runtime/vllm-overlay/model_executor/layers/quantization/online/fp8.py
+      - runtime/vllm-overlay/model_executor/layers/quantization/utils/marlin_utils_fp8.py
+      - runtime/vllm-overlay/model_executor/model_loader/utils.py
+      - runtime/vllm-overlay/model_executor/model_loader/weight_utils.py
+      - runtime/vllm-overlay/model_executor/model_loader_utils.py
+      - runtime/vllm-overlay/model_executor/offloader/prefetch.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/common/qsa_cache.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/hyperconnection.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/model.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/model_state.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/mtp.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/ops/hc.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/ops/qsa.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/ple_layer.py
+      - runtime/vllm-overlay/models/qwen3_8_flash_next/nvidia/qsa.py
+      - runtime/vllm-overlay/v1/core/sched/scheduler.py
+      - runtime/vllm-overlay/v1/ple_offload/connector.py
+      - runtime/vllm-overlay/v1/ple_offload/protocol.py
+      - runtime/vllm-overlay/v1/ple_offload/worker.py
+      - runtime/vllm-overlay/v1/worker/gpu_worker.py
+      - tokenizer.json
+      - tokenizer_config.json
+      - video_preprocessor_config.json
+    verify_glob: 'model-*.safetensors'   # not the draft's runtime/mtp-int4-g32 files (albucino-mtp-int4-g32)
+    manual_note: 'A HYBRID assembled and published by albucino, NOT a single-provider quant -- `hybrid_sources.json` in the artifact records the components: target = Intel/Qwen3.8-Flash-Next-W4A16-AutoRound @ 861536dda5bcb208376fc4cd879b2bf76bece9fe (native AutoRound GPTQ W4A16 symmetric INT4 group-128, unchanged), PLE = RadixArk/Qwen3.8-Flash-Next-NVFP4 @ 7b719225242aacd3dbd3f9407468c2ee9a9d2594 (float8_e4m3fn with one published global weight_scale). Assembly is `hardlink`; tensor payload 124,750,778,874 bytes. ⛔ The MTP head is NOT in this artifact (`mtp.included: false` -- ''supply a separate draft model''); the bucko recipe points speculative_config at its own runtime/mtp-int4-g32. Confirmed DOWNLOADED from albucino (HF .cache download metadata present, single hardlink), not assembled on this rig. Licensed qwen-community-1.0.'
+  albucino-mtp-int4-g32:
+    path: qwen3.8-flash-next-w4a16-fp8ple
+    local_subdir: qwen3.8-flash-next-w4a16-fp8ple
+    size_gb: 4.2
+    format: autoround
+    status: community-experimental
+    hf_repo: albucino/Qwen3.8-Flash-Next-W4A16-FP8PLE
+    engine: bucko-vllm
+    kind: draft
+    files:
+      - runtime/mtp-int4-g32/chat_template.jinja
+      - runtime/mtp-int4-g32/compact_sources.json
+      - runtime/mtp-int4-g32/config.json
+      - runtime/mtp-int4-g32/generation_config.json
+      - runtime/mtp-int4-g32/model.safetensors.index.json
+      - runtime/mtp-int4-g32/mtp-dense.safetensors
+      - runtime/mtp-int4-g32/mtp-routed-experts-int4.safetensors
+      - runtime/mtp-int4-g32/preprocessor_config.json
+      - runtime/mtp-int4-g32/tokenizer.json
+      - runtime/mtp-int4-g32/tokenizer_config.json
+      - runtime/mtp-int4-g32/video_preprocessor_config.json
+      - runtime/mtp-int4-g32/vocab.json
+    verify_glob: runtime/mtp-int4-g32/*.safetensors
+    manual_note: Just the compact INT4 MTP draft from albucino's artifact (runtime/mtp-int4-g32), landing where the albucino variant would put it. bucko's launcher needs a compact draft and Swift-1.5 ships only a full model_mtp.safetensors, so bucko-vllm/qwen3.8-flash-next-swift15-dual borrows this one (its weights_companions). The albucino variant already carries it.
+  ukisai-swift15-autoround-int4:
+    path: swift-1.5-qwen3.8-flash-next-w4a16-autoround
+    local_subdir: swift-1.5-qwen3.8-flash-next-w4a16-autoround
+    size_gb: 177.3
+    format: autoround
+    status: community-experimental
+    hf_repo: ukisai/Swift-1.5-Qwen3.8-Flash-Next-W4A16-AutoRound
+    engine: bucko-vllm
+    kind: main
+    files:
+      - FILE_MANIFEST.json
+      - LICENSE
+      - QUANTIZATION_MANIFEST.json
+      - VALIDATION.json
+      - chat_template.jinja
+      - config.json
+      - generation_config.json
+      - merges.txt
+      - model-00001-of-00081.safetensors
+      - model-00002-of-00081.safetensors
+      - model-00003-of-00081.safetensors
+      - model-00004-of-00081.safetensors
+      - model-00005-of-00081.safetensors
+      - model-00006-of-00081.safetensors
+      - model-00007-of-00081.safetensors
+      - model-00008-of-00081.safetensors
+      - model-00009-of-00081.safetensors
+      - model-00010-of-00081.safetensors
+      - model-00011-of-00081.safetensors
+      - model-00012-of-00081.safetensors
+      - model-00013-of-00081.safetensors
+      - model-00014-of-00081.safetensors
+      - model-00015-of-00081.safetensors
+      - model-00016-of-00081.safetensors
+      - model-00017-of-00081.safetensors
+      - model-00018-of-00081.safetensors
+      - model-00019-of-00081.safetensors
+      - model-00020-of-00081.safetensors
+      - model-00021-of-00081.safetensors
+      - model-00022-of-00081.safetensors
+      - model-00023-of-00081.safetensors
+      - model-00024-of-00081.safetensors
+      - model-00025-of-00081.safetensors
+      - model-00026-of-00081.safetensors
+      - model-00027-of-00081.safetensors
+      - model-00028-of-00081.safetensors
+      - model-00029-of-00081.safetensors
+      - model-00030-of-00081.safetensors
+      - model-00031-of-00081.safetensors
+      - model-00032-of-00081.safetensors
+      - model-00033-of-00081.safetensors
+      - model-00034-of-00081.safetensors
+      - model-00035-of-00081.safetensors
+      - model-00036-of-00081.safetensors
+      - model-00037-of-00081.safetensors
+      - model-00038-of-00081.safetensors
+      - model-00039-of-00081.safetensors
+      - model-00040-of-00081.safetensors
+      - model-00041-of-00081.safetensors
+      - model-00042-of-00081.safetensors
+      - model-00043-of-00081.safetensors
+      - model-00044-of-00081.safetensors
+      - model-00045-of-00081.safetensors
+      - model-00046-of-00081.safetensors
+      - model-00047-of-00081.safetensors
+      - model-00048-of-00081.safetensors
+      - model-00049-of-00081.safetensors
+      - model-00050-of-00081.safetensors
+      - model-00051-of-00081.safetensors
+      - model-00052-of-00081.safetensors
+      - model-00053-of-00081.safetensors
+      - model-00054-of-00081.safetensors
+      - model-00055-of-00081.safetensors
+      - model-00056-of-00081.safetensors
+      - model-00057-of-00081.safetensors
+      - model-00058-of-00081.safetensors
+      - model-00059-of-00081.safetensors
+      - model-00060-of-00081.safetensors
+      - model-00061-of-00081.safetensors
+      - model-00062-of-00081.safetensors
+      - model-00063-of-00081.safetensors
+      - model-00064-of-00081.safetensors
+      - model-00065-of-00081.safetensors
+      - model-00066-of-00081.safetensors
+      - model-00067-of-00081.safetensors
+      - model-00068-of-00081.safetensors
+      - model-00069-of-00081.safetensors
+      - model-00070-of-00081.safetensors
+      - model-00071-of-00081.safetensors
+      - model-00072-of-00081.safetensors
+      - model-00073-of-00081.safetensors
+      - model-00074-of-00081.safetensors
+      - model-00075-of-00081.safetensors
+      - model-00076-of-00081.safetensors
+      - model-00077-of-00081.safetensors
+      - model-00078-of-00081.safetensors
+      - model-00079-of-00081.safetensors
+      - model-00080-of-00081.safetensors
+      - model-00081-of-00081.safetensors
+      - model.safetensors.index.json
+      - model_mtp.safetensors
+      - preprocessor_config.json
+      - processor_config.json
+      - quantization_config.json
+      - tokenizer.json
+      - tokenizer_config.json
+      - video_preprocessor_config.json
+      - vocab.json
+    verify_glob: '*.safetensors'
+    manual_note: UkisAI's Swift-1.5 fine-tune of Qwen3.8-Flash-Next (thinks shorter), W4A16 AutoRound @177e8a38, BF16 PLE table (bucko's PleOffloadWorker accepts it; needs ~170 GB host RAM). Ships only a full model_mtp.safetensors, so the bucko slug borrows albucino's compact INT4 draft (qwen3.8-flash-next-w4a16-fp8ple/runtime/mtp-int4-g32); a compact draft from Swift's own head (bucko scripts/build_mtp_int4.py) is untested.
+  ista-iq3s:
+    path: qwen3.8-flash-next-gsq-rco-gguf/IQ3_S
+    local_subdir: qwen3.8-flash-next-gsq-rco-gguf
+    files:
+      - IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+      - IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+    size_gb: 83.6
+    format: gguf
+    status: community-experimental
+    hf_repo: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
+    engine: strata
+    kind: main
+    verify_glob: IQ3_S/*.gguf
+    manual_note: 'Two shards under IQ3_S/ (54.8 GB experts + 28.8 GB n-gram/PLE table), both sha256-verified against the HF LFS oids 2026-10-06. ⚠️ Shard 1 (54.8 GB) is over huggingface_hub 1.25.1''s 50 GB client-side single-file limit: fetch it with a resumable HTTP range download and check its SHA-256 (Strata''s setup checks both shards on the first start). Strata''s MTP draft layer is NOT in this artifact: Strata''s setup range-reads ~5 GB of MTP tensors from Qwen/Qwen3.8-Flash-Next into its data volume (mtp/) on the first start.'
+  sc117-swift15-abliterated-iq3s:
+    path: qwen3.8-flash-next-swift15-abliterated-gsq-rco-gguf/IQ3_S
+    local_subdir: qwen3.8-flash-next-swift15-abliterated-gsq-rco-gguf/IQ3_S
+    files:
+      - Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf
+      - Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00002-of-00002.gguf
+    size_gb: 83.55
+    format: gguf
+    status: community-experimental
+    hf_repo: SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF
+    revision: 2b89cf3f7f2d9cb84275439e2c0cda83db15d32f
+    engine: strata
+    kind: main
+    verify_glob: '*.gguf'
+    manual_note: 'SC117''s abliterated edition of UkisAI''s Swift 1.5 GSQ-RCO IQ3_S: 144 residual-writer tensors (ssm_out, attn_output, ffn_down_shexp, ffn_down_exps) transplanted from orcarouter''s abliterated release, the other 1080 byte-identical to Swift''s. Two shards at the repo root (44.85 GB + 38.70 GB, LFS sha256 638fbd42a01c7b39… / 091a4f6a53697a12…), pinned to the revision of 2026-10-08; the rest of the repo (other tiers, mmproj, mtp-*, strata/rt) is not fetched. Swift keeps the 28.8 GB per-layer embedding table in shard 1, not shard 2 as ISTA does. Abliterated: its README states it has no reliable built-in guardrails. Swift Open License 1.0 (commercial use free below US$1M annual revenue) on top of the Qwen licence. Strata serves it as its swift family; the MTP draft layer is Strata''s own (from Qwen/Qwen3.8-Flash-Next), shared with the ISTA slugs.'
+  unsloth-ud-iq4xs-v31:
+    path: qwen3.8-flash-next-gguf/UD-IQ4_XS
+    local_subdir: qwen3.8-flash-next-gguf
+    # Unsloth's 11-04 "Dynamic v3.1" re-upload, pinned to that revision: its UD-IQ4_XS folder now holds
+    # FOUR shards with other tensor types than the 09-30 three-shard set, which Strata keeps under the
+    # old name and calls this one UD-IQ4_XS-v31 (Strata 0.2.11+, sha256-checked against d9620119).
+    # 93.67 GB from the HF tree (decimal).
+    size_gb: 93.67
+    format: gguf
+    status: community-experimental
+    hf_repo: unsloth/Qwen3.8-Flash-Next-GGUF
+    revision: d96201194f103c906994f283f504209dc8d2a10c
+    engine: strata
+    kind: main
+    shards: 4
+    # local_subdir is the BUCKET; files: / verify_glob carry the quant-folder prefix.
+    files:
+      - UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf
+      - UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf
+      - UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf
+      - UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf
+    verify_glob: "UD-IQ4_XS/*.gguf"
+    manual_note: "Unsloth's Dynamic v3.1 UD-IQ4_XS of Qwen3.8-Flash-Next (revision d9620119, 2026-11-04): 4 shards, 93.67 GB; shard 4 is the 28.8 GB per-layer embedding (n-gram) table, byte-identical to UD-IQ3_XXS's and UD-Q4_K_XL's (sha256 5de8b5db...). Experts mostly IQ4_XS with Q5_0 in 33 layers (Strata 0.2.11 added Q5_0). ⚠️ Shard 2 (49.6 GB) is close to huggingface_hub's 50 GB single-file limit for the classic download path; setup.sh sends any file over it through its resilience ladder (resumable curl, sha256-checked). Served by Strata as --family unsloth --model UD-IQ4_XS-v31."
+  unsloth-ud-iq3xxs:
+    path: qwen3.8-flash-next-gguf/UD-IQ3_XXS
+    local_subdir: qwen3.8-flash-next-gguf
+    # Unsloth's 11-04 "Dynamic v3.1" UD-IQ3_XXS (Strata 0.2.11+). 83.63 GB from the HF tree (decimal).
+    size_gb: 83.63
+    format: gguf
+    status: community-experimental
+    hf_repo: unsloth/Qwen3.8-Flash-Next-GGUF
+    revision: d96201194f103c906994f283f504209dc8d2a10c
+    engine: strata
+    kind: main
+    shards: 4
+    files:
+      - UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf
+      - UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00004.gguf
+      - UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00004.gguf
+      - UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00004-of-00004.gguf
+    verify_glob: "UD-IQ3_XXS/*.gguf"
+    manual_note: "Unsloth's Dynamic v3.1 UD-IQ3_XXS of Qwen3.8-Flash-Next (revision d9620119, 2026-11-04): 4 shards, 83.63 GB, the same download size as ISTA's IQ3_S. Shard 4, the 28.8 GB n-gram table, is byte-identical to UD-IQ4_XS's (sha256 5de8b5db...): with both sets in one bucket, a hard link saves 28.8 GB (the reference rig does this), and then removing one set's files frees that much less than it reports. Served by Strata as --family unsloth --model UD-IQ3_XXS."
+  qengine-int4:
+    path: qwen3.8-flash-next-qengine-int4
+    local_subdir: qwen3.8-flash-next-qengine-int4
+    size_gb: 129.08
+    format: qengine-int4
+    status: community-experimental
+    hf_repo: bpx03/Qwen3.8-Flash-Next-QEngine
+    revision: c002201804c49f746e5b21484c60bf4bfffcfb67
+    engine: qengine
+    kind: main
+    verify_glob: '*.safetensors'
+    manual_note: 'bpx03''s ready-to-run folder for QEngine 1.3.4.1 and later (pinned to the revision of 2026-11-02; QEngine 1.3.4 and older stop at load on it, and its earlier files are revision v1.3.4), converted from Intel/Qwen3.8-Flash-Next-W4A16-AutoRound: base.safetensors and layer-00 … layer-47 (routed experts INT4 repacked bit-exact; DeltaNet projections INT8 group 128; shared expert and n-gram key/value projections INT4 group 128, calibrated with GPTQ; QSA attention and lm_head BF16, INT8 at load), mtp.safetensors / mtp-int4.safetensors, the 51.84 GB INT8 n-gram table (ngram_int8.safetensors), and token_rank.bin, expert_prior.bin, cold_experts.json. Only QEngine reads it (not Transformers, vLLM or llama.cpp). The engine opens every .safetensors file in the folder, so nothing else may sit in it. License qwen-community-1.0, the base model''s.'
 
 default_weight_variant: unsloth-ud-q4kxl
 

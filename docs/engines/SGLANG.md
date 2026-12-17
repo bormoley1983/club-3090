@@ -7,9 +7,11 @@
 > architectures, neither shippable on sm_86 yet. Statements below marked **RE-CHECK**
 > were verified on v0.5.19 only.
 
-**Current state (2026-09-14): SGLang IS shipped** — 13 composes for Qwen3.8-27B across
-dual/multi4/multi8, 11 registered `sgl/` slugs, all `🧪 experimental`. Stock
-`lmsysorg/sglang:v0.5.20`, no engine patches (the W4A8 overlay is opt-in and off by default).
+**Current state (2026-10-20): SGLang IS shipped** — 23 registered `sgl/` slugs, all `🧪 experimental`:
+12 for Qwen3.8-27B (single/dual/multi4/multi8) and 11 for ThinkingCap-Qwen3.8-27B (dual/multi4/multi8).
+Stock `lmsysorg/sglang` at the `sglang-stable.yml` pin (v0.5.23 since 2026-11-03) plus two install-script patches of ours on every SGLang compose
+(`scripts/lib/profiles/patches.yml`): the AutoRound W4A8 kernel, ON by default since 2026-09-19 (`W4A8=0`
+reverts to W4A16), and the effort thinking budget (#1603, 2026-10-10).
 
 ⚠️ This page was previously titled *"EAGLE-3 path PARKED; no shipped variant on this stack"* and
 described the 2026-05 Qwen3.6-27B investigation. That is now [archived below](#archive--the-2026-05-qwen3627b-eagle-3-investigation-superseded).
@@ -19,7 +21,7 @@ described the 2026-05 Qwen3.6-27B investigation. That is now [archived below](#a
 | What | State |
 |---|---|
 | Shipped composes | 24: Qwen3.8-27B 13 (11 registered) + ThinkingCap-Qwen3.8-27B 11 (replicas, all registered); all experimental |
-| Engine | stock `v0.5.20`, no patches required |
+| Engine | stock image at the `sglang-stable.yml` pin (v0.5.23) plus our two install-script patches (W4A8, effort budget) |
 | Tiers | `fast` (MTP n=4) · `superfast` (DFlash2) · `max`/`supermax` (fp8 weights) |
 | cuda-graph on Ampere | ✅ **works** — captures decode to bs=24 (the 2026-05 hang is gone) |
 | Concurrency | `MAX_RUNNING_REQUESTS` 2 on dual-fast and multi4/multi8, 1 on dual-max and dual-superfast; the engine also clamps to `K // r` (r=5 with MTP + extra_buffer) |
@@ -124,7 +126,7 @@ page_first_direct` are not needed; nor are a patch or `--enable-mixed-chunk`. Fl
 (#1340).
 
 Shipped as the opt-in `KV_OFFLOAD_GB` knob (plus `KV_OFFLOAD_DISK` / `KV_OFFLOAD_DIR` /
-`KV_OFFLOAD_DISK_GB`) on `sgl/qwen38-27b-dual-fast` only. The other sgl slugs are not probed yet.
+`KV_OFFLOAD_DISK_GB`) on the four dual MTP composes (`sgl/qwen38-27b-dual-fast`, `-dual-max` and their ThinkingCap replicas). The DFlash2 and multi-card composes don't wire it.
 
 | trap | detail |
 |---|---|
@@ -138,7 +140,9 @@ Shipped as the opt-in `KV_OFFLOAD_GB` knob (plus `KV_OFFLOAD_DISK` / `KV_OFFLOAD
 40K session written before a `docker restart` came back from disk in 4.74 s vs 26.70 s cold
 (`cache_source="storage"`, prefetch hit 100%). `KV_OFFLOAD_DISK_GB` caps it (split per GPU; measured 1.43 GiB
 per GPU under a 1.5 GiB cap after 3 sessions, LRU eviction). ⚠️ About **one file per token per GPU** (a 40K session
-= ~89K files), all root-owned; the cap is per model; a 20 GiB free-space floor is always set.
+= ~89K files), all root-owned; the cap is per model; a 20 GiB free-space floor is always set. The directory is
+`KV_OFFLOAD_DIR`, else `~/.local/share/club-3090/kv-offload` from the launchers: your home filesystem, inodes
+included, unless you move it ([FAQ](../FAQ.md#where-do-the-compile-caches-and-the-kv-disk-tier-go)).
 ⚠️ **The knob sets `--hicache-storage-prefetch-policy wait_complete`, deliberately.** SGLang's default `timeout`
 policy gives a storage prefetch `2 s + 0.1 s per 1K tokens` and then silently re-prefills. On a large tier directory
 (~850K files per GPU) a 40K prompt took 7.4 s to read back against a 5.9 s budget, so every disk hit was discarded;
@@ -190,9 +194,11 @@ Shipped default. Halves per-slot state bytes, which **buys slots** (measured 26 
 A,B,A,B repeat-boot found ~+8% code decode; prefill ~−1%.
 
 ### Prefix-cache policy (opt-in, off by default)
-`SESSION_RADIX_CACHE=1` sets `SGLANG_ENABLE_UNIFIED_RADIX_TREE=1` **and**
-`--enable-session-radix-cache` together (upstream requires both; one alone is inert). It is also
-inert unless clients send a `session_id` — no OpenAI-compatible client does by default.
+`SESSION_RADIX_CACHE=1` passes `--enable-session-radix-cache`. Until v0.5.20 it also needed
+`SGLANG_ENABLE_UNIFIED_RADIX_TREE=1`; upstream dropped that variable in v0.5.21 (sgl-project/sglang#40780), so
+the composes no longer set it. From v0.5.23 the flag needs the unified radix cache: a model that selects another
+tree cache stops at startup with "--enable-session-radix-cache requires UnifiedRadixCache". It is inert unless
+clients send a `session_id` — no OpenAI-compatible client does by default.
 `RADIX_EVICTION_POLICY` accepts `lru` (default) / `lfu` / `slru` / `priority`.
 ⛔ `--radix-eviction-policy-config` is documented upstream but **does not exist in v0.5.19** —  ⚠️ RE-CHECK: verified on v0.5.19; pin moved to v0.5.20 2026-09-19 and this was NOT re-tested.
 passing it hard-fails the boot.
@@ -215,7 +221,7 @@ These each produced a wrong number for us; they are cheap to avoid and expensive
 | `mamba_*_tokens` gauges are **state slots**, not tokens | the name lies |
 | `mamba_used` **excludes** evictable entries | `K = used + available + evictable` |
 
-Detail and dates: [`learnings/sglang-engine.md`](../../../learnings/sglang-engine.md) 2026-09-14.
+Detail and dates: the 2026-09-14 metrics probe on the reference rig (not published).
 
 ---
 

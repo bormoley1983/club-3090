@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# c3-test-tier: catalog
 # test-catalog-baseline — the baseline induction tool's contract
 # (catalog-baselines slice 2, scripts/catalog-baseline.sh).
 #
@@ -7,6 +8,7 @@
 # refusals (fail-loud), the extraction, the dry-run no-write guarantee, and
 # the write-path upsert (both add and replace).
 set -euo pipefail
+export CLUB3090_CONFIG_DIR=/nonexistent/club-3090-test-config   # tests never read your real settings (#1466)
 
 # Force Python's UTF-8 mode (PEP 540) for every python3 this script runs.
 # Repo sources are full of unicode (— × → ⚠), and without this a rig on a real

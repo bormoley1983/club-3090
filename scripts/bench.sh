@@ -119,8 +119,16 @@
 #                      writes and the engine-side TPS, expert-cache and drafter
 #                      captures all light up. Default: unset (docker log scrape,
 #                      or nothing).
+#                      It must be the file the server is writing DURING the run:
+#                      it wins over CONTAINER, and a copy saved before the run
+#                      holds none of the run's requests, so every engine-side leg
+#                      comes back empty. For an engine in a container leave it
+#                      unset: URL= finds the container that publishes it, or
+#                      name it with CONTAINER=<name> (#1942).
 #   SERVER_PID         Pin the serving process for /proc inspection (argv fingerprint,
-#                      moe-cache env, RSS, swap). Default: auto (`pgrep -x`).
+#                      moe-cache env, RSS, swap). Default: auto: a process with a known
+#                      server name (`pgrep -x`) that owns URL's port on this machine, else
+#                      the container's largest process, else unknown (#1942).
 #                      SERVER_PID=none disables /proc inspection entirely.
 #   ENDPOINT           chat (default) drives /v1/chat/completions with the model's
 #                      chat template applied — the historical bench behaviour, kept
@@ -136,6 +144,17 @@
 #                      and belongs in a separate opt-in arm.
 #   CAPTURE            0 = skip the whole capture layer (the pre-capture output
 #                      shape, for a harness that parses it). Default: 1.
+#   BENCH_GPUS         Cards to measure: comma-separated nvidia-smi indices or GPU
+#                      UUIDs (`BENCH_GPUS=2`, `BENCH_GPUS=0,1`). VRAM idle/peak/post,
+#                      PCIe dmon and link state, and the closing GPU-state table then
+#                      read only those cards. Default: the cards the serving process
+#                      holds a compute context on (nvidia-smi's compute apps for the
+#                      container's processes, or the serving pid's tree), when that is
+#                      fewer than every card; else all GPUs. The VRAM figures are SUMS,
+#                      so set it when the server can't be found and the box serves
+#                      anything else. BENCH_GPUS=all measures every card. A malformed
+#                      or absent selection stops the run rather than measure the
+#                      wrong cards.
 #   SHORT_EOS_FRAC     A run whose completion is below this fraction of max_tokens
 #                      counts as a short-EOS run and is excluded from "n-usable".
 #                      Chat-tuned models EOS early and silently degenerate a 5-run
@@ -200,6 +219,9 @@ set -euo pipefail
 # case it does NOT: a genuine non-UTF-8, non-C locale. Exported, so child
 # processes and nested scripts inherit it. Guarded by test-locale-utf8.sh.
 export PYTHONUTF8="${PYTHONUTF8:-1}"
+# Dot decimals whatever the user's locale: under es_ES / de_DE mawk read "1.65" as 1 and bash printf rejected "9.0" (#1926, #159).
+# LC_ALL would override LC_NUMERIC, so its value moves to the other categories first. Guarded by test-numeric-locale.sh.
+[[ -z "${LC_ALL:-}" ]] || { for _lc in LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_TIME LC_MONETARY; do export "$_lc=$LC_ALL"; done; unset LC_ALL _lc; }; export LC_NUMERIC=C
 
 # ===========================================================================
 # CLI arguments (#832)
@@ -463,9 +485,24 @@ if [[ "$ENGINE_KIND" == "unknown" && "${CONTAINER:-}" != "none" ]] && command -v
   [[ "$ENGINE_KIND" == "unknown" ]] && ENGINE_KIND="$(engine_kind_from_image "${container_name}")"
   [[ "$ENGINE_KIND" == "unknown" ]] && ENGINE_KIND="$(engine_kind_from_container "${container_name#/}")"
 fi
+# bench_endpoint_kind <base URL> — strata when the endpoint's /props build_info says "Strata <version>"
+# (Strata and Project Maya: they send no /v1/models owned_by, #1915), else unknown. Only that one name:
+# a host-run llama.cpp or vLLM keeps the unknown this script's paths were tuned for (llama.cpp's
+# SERVER_LOG prefill read, for one, sits on the unknown path).
+bench_endpoint_kind() {
+  local ep="${1%/}"
+  ep="${ep%/v1}"
+  engine_kind_from_build_info "$(curl -sf -m 5 "$ep/props" 2>/dev/null \
+    | python3 -c "import sys,json; print(json.load(sys.stdin).get('build_info','') or '')" 2>/dev/null)"
+}
+# A host engine (CONTAINER=none) has no container or image to name its family
+if [[ "$ENGINE_KIND" == "unknown" ]]; then
+  ENGINE_KIND="$(bench_endpoint_kind "$URL")"
+fi
 
 PP_MODE="log"
-if [[ "$PP" == "1" || "$ENGINE_KIND" == "llamacpp" ]]; then
+# llama.cpp prints no aggregate prefill line; Strata logs to a file inside the container
+if [[ "$PP" == "1" || "$ENGINE_KIND" == "llamacpp" || "$ENGINE_KIND" == "strata" ]]; then
   PP_MODE="fallback"
 fi
 
@@ -579,8 +616,10 @@ sys.exit(0 if walk(obj) else 1)
   if [[ -n "${CONTAINER:-}" && "${CONTAINER:-}" != "none" ]] \
      && command -v docker >/dev/null 2>&1 \
      && docker inspect "$CONTAINER" >/dev/null 2>&1; then
-    docker inspect "$CONTAINER" 2>/dev/null \
-      | command grep -Eq -- '(--reasoning[= ]+on|"--reasoning"[[:space:]]*,[[:space:]]*"on")' && return 0
+    local inspect_json
+    if inspect_json="$(docker inspect "$CONTAINER" 2>/dev/null)"; then
+      command grep -Eq -- '(--reasoning[= ]+on|"--reasoning"[[:space:]]*,[[:space:]]*"on")' <<<"$inspect_json" && return 0
+    fi
   fi
   return 1
 }
@@ -620,7 +659,7 @@ CAP_ENABLED=0
 CAP_T0=""; CAP_T1=""
 CAP_DMON_PID=""; CAP_VRAM_PID=""; CAP_LINK_PID=""
 CAP_VRAM_IDLE=""; CAP_CPU0=""
-CAP_ARGV=""; CAP_OFFLOAD=""; CAP_CACHE_WANTED=0
+CAP_ARGV=""; CAP_OFFLOAD=""; CAP_MOECACHE=0; CAP_CACHE_WANTED=0
 CAP_PCIE_PCT=""; CAP_RAM_DEMAND=""; CAP_RAM_WINDOW=""; CAP_RAM_SUMMARY=""
 CAP_WORK=""
 if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
@@ -630,6 +669,18 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   CAP_WORK="$(mktemp -d)"
   trap '[[ -n "${CAP_WORK:-}" ]] && rm -rf "$CAP_WORK"' EXIT
   cap_init "$CAP_WORK" || true
+  if [[ -n "${BENCH_GPUS:-}" ]]; then
+    if ! cap_gpus_valid; then
+      echo "ERROR: BENCH_GPUS='${BENCH_GPUS}' is not a comma-separated list of GPU indices or UUIDs." >&2
+      echo "Fix: BENCH_GPUS=2 (one card) or BENCH_GPUS=0,1 — the indices nvidia-smi lists." >&2
+      exit 2
+    fi
+    if cap_have nvidia-smi && [[ "${CAP_NGPU:-0}" -eq 0 ]]; then
+      echo "ERROR: BENCH_GPUS='${BENCH_GPUS}' selects no GPU on this host." >&2
+      echo "Fix: pick from: $(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | paste -sd, -)" >&2
+      exit 2
+    fi
+  fi
 
   CAP_ARGV="$(cap_proc_argv || true)"
 
@@ -638,14 +689,38 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   echo "  endpoint       : ${URL}  (mode=${ENDPOINT})"
   echo "  model          : ${MODEL}"
   if [[ -n "${CAP_PID:-}" ]]; then
-    echo "  serving pid    : ${CAP_PID}$([[ -n "$CAP_ARGV" ]] || echo '  (argv unreadable — different uid?)')"
+    echo "  serving pid    : ${CAP_PID} ($(cap_server_pid_source "$CAP_PID"))$([[ -n "$CAP_ARGV" ]] || echo '  (argv unreadable — different uid?)')"
   else
     echo "  serving pid    : unknown (set SERVER_PID=<pid> for argv/RSS/swap capture)"
   fi
   echo "  log source     : ${CAP_LOG_SOURCE:-none}${SERVER_LOG:+ (${SERVER_LOG})}"
-  _v="$(cap_props_get "default_generation_settings.n_ctx" || true)"
+  echo "  GPUs measured  : ${BENCH_GPUS:-all} (${CAP_NGPU} card(s); ${CAP_GPUS_SOURCE:-BENCH_GPUS})"
   _s="$(cap_props_get "total_slots" || true)"
-  [[ -n "$_v" ]] && echo "  served ctx     : ${_v}${_s:+  (slots=${_s})}"
+  # ★ 2026-11-28 — the served context is not only a fingerprint LINE. The prefill probe's
+  # token calibrator inflates its request from one warm-up sample and had no ceiling to
+  # inflate against, so a depth that fits the window can be measured at a request that
+  # does not (see run_prefill_probe). Bind the value here, where it is already read.
+  # ★ 2026-12-09 (#2239) — and bind it from the LADDER, not from /props alone.
+  # scripts/lib/served_context.py is the one order every script shares now: /props, then
+  # /v1/models' max_model_len, then the container's flags, then its boot log. vLLM and
+  # SGLang publish the window only through /v1/models (or SGLang's server info), so a
+  # /props-only read failed open exactly where the clamp was needed, and verify-stress.sh
+  # and concurrency_probe.py had already grown two other ladders. When two sources
+  # disagree both are printed: a card read beside a ladder rung must be able to see which
+  # window the bench believed, and no source is allowed to win silently.
+  _sc="$(python3 "${ROOT_DIR}/scripts/lib/served_context.py" --url "$URL" --field shell 2>/dev/null || true)"
+  IFS=$'\t' read -r _v _src _scnote <<<"${_sc:-}" || true
+  SERVED_CTX="${_v:-}"
+  export SERVED_CTX
+  # #2282 review 2: with no source answering, the ladder reports value 0 / source "none".
+  # `SERVED_CTX=0` is harmless for the clamp (it reads 0 as none), but a card that prints
+  # "served ctx : 0" asserts the server serves zero tokens — master printed no line there,
+  # so the empty answer stays silent.
+  if [[ -n "${_v:-}" && "${_v}" != "0" ]]; then
+    echo "  served ctx     : ${_v}${_s:+  (slots=${_s})}"
+    [[ -n "${_src:-}" && "${_src}" != "props" ]] && echo "  served ctx src : ${_src}"
+    [[ -n "${_scnote:-}" ]] && echo "  served ctx note: sources disagree — ${_scnote} (using ${_src})"
+  fi
   _v="$(cap_props_get "model_ftype" || true)"
   [[ -n "$_v" ]] && echo "  weights ftype  : ${_v}"
   _v="$(cap_props_get "default_generation_settings.params.speculative.types" || true)"
@@ -655,10 +730,12 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   # value on stdout, so a notice printed there gets captured by this $(...) and
   # rendered inside the label — seen live as
   #   "KV cache type  : capture: KV cache type unavailable (…)".
-  if _v="$(cap_kv_type "$CAP_ARGV")"; then
+  if _v="$(cap_kv_type "$CAP_ARGV" "$ENGINE_KIND")"; then
     echo "  KV cache type  : ${_v}"
-  else
+  elif [[ -n "$CAP_ARGV" ]]; then
     cap_note_unavailable "KV cache type" "not in argv, /props or the boot log"
+  else
+    cap_note_unavailable "KV cache type" "argv not read (SERVER_PID=<pid> reads it), and not in /props or the boot log"
   fi
   # ALWAYS-ON: argv fingerprint — solves the fingerprint problem without operator input.
   if [[ -n "$CAP_ARGV" ]]; then
@@ -670,8 +747,26 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   _v="$(cap_moe_cache_config "$CAP_ARGV" || true)"
   [[ -n "$_v" ]] && echo "  moe-cache cfg  : ${_v}"
   case "$_v" in *"moe_cache_cap=<unset>"*) : ;; *) CAP_CACHE_WANTED=1 ;; esac
-  # The GATE for every moe-cache capture below.
+  # Is any of the model in host RAM? (CPU offload, whichever engine does it.)
   CAP_OFFLOAD="$(cap_offload_detected "$CAP_ARGV" || true)"
+  # Project Maya's GLM engine reports its RAM tier only in its own log file inside
+  # the container (and in /metrics once a request has run): ask the Strata reader.
+  # A host run (CONTAINER=none) has no container to read it from: SERVER_LOG, when it is the engine's log
+  # (Maya writes its server's lines there too), carries the same lines (#1915).
+  if [[ -z "$CAP_OFFLOAD" && "$ENGINE_KIND" == "strata" ]]; then
+    _hr_c=()
+    if [[ -n "${CONTAINER:-}" && "$CONTAINER" != none ]] && docker inspect --type container "$CONTAINER" >/dev/null 2>&1; then
+      _hr_c=(--container "$CONTAINER")
+    elif [[ -n "${SERVER_LOG:-}" && -r "$SERVER_LOG" ]]; then
+      _hr_c=(--log-file "$SERVER_LOG")
+    fi
+    CAP_OFFLOAD="$(python3 "${ROOT_DIR}/scripts/lib/strata_metrics.py" host-ram "$URL" "${_hr_c[@]}" 2>/dev/null || true)"
+  fi
+  # The GATE for every moe-cache capture below: llama.cpp's [moe-cache] lines exist
+  # only on a llama.cpp-family offload. bucko-vllm, Strata, Project Maya and
+  # ExLlamaV3 keep experts in host RAM too, but print none of those lines.
+  CAP_MOECACHE=0
+  if [[ -n "$CAP_OFFLOAD" ]] && cap_offload_is_llamacpp "$CAP_OFFLOAD"; then CAP_MOECACHE=1; fi
   # One rendering, used for BOTH the printed line and the card record — the card
   # parser reads the printed line back, so a second phrasing here would make the
   # in-process record and the parsed one disagree (caught by the round-trip test).
@@ -693,8 +788,9 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   else
     cap_note_unavailable "system RAM" "/proc/meminfo not readable"
   fi
-  _v="$(cap_swap_verdict || true)"
+  _v="$(cap_swap_verdict "" start || true)"
   [[ -n "$_v" ]] && echo "  swap check     : ${_v}"
+  cap_swapin_mark   # the end-of-run verdict counts swap-ins from here (#1846)
 
   if [[ "$STREAM_CALIB" == "1" ]]; then
     echo ""
@@ -727,7 +823,7 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   CAP_VRAM_IDLE="$(cap_vram_used || true)"
   CAP_CPU0="$(cap_cpu_snap || true)"
   # Cache counters BEFORE the measured window, so the MARGINAL rate can be derived.
-  if [[ -n "$CAP_OFFLOAD" ]]; then
+  if (( CAP_MOECACHE )); then
     cap_refresh_log
     cap_moe_parse counters > "$CAP_WORK/counters0" 2>/dev/null || true
   fi
@@ -743,18 +839,38 @@ if [[ "$CAPTURE" == "1" && -f "${ROOT_DIR}/scripts/lib/capture.sh" ]]; then
   # cross-check so it compares like with like.
   export CAP_MIN_DECODE_TOKENS="${CAP_MIN_DECODE_TOKENS:-32}"
   CAP_T0="$(date +%s)"
+  # Strata keeps its per-request numbers in GET /metrics, not in docker logs, so the
+  # window is two /metrics snapshots (scripts/lib/strata_metrics.py) instead of a log offset.
+  if [[ "$ENGINE_KIND" == "strata" ]]; then
+    # Project Maya (strata-maya) counts its drafts only in its engine log: the reader needs the container,
+    # or on a host run (CONTAINER=none) the log itself, given as SERVER_LOG — as the host-RAM read above
+    # and verify-full's draft check take it (#1915). Without either, a host run read 0 drafts and warned
+    # that a drafter keeping 100 of 107 was off.
+    STRATA_SM_C=()
+    if [[ -n "${CONTAINER:-}" && "$CONTAINER" != none ]] && docker inspect --type container "$CONTAINER" >/dev/null 2>&1; then
+      STRATA_SM_C=(--container "$CONTAINER")
+    elif [[ -n "${SERVER_LOG:-}" && -r "$SERVER_LOG" ]]; then
+      STRATA_SM_C=(--log-file "$SERVER_LOG")
+    fi
+    python3 "${ROOT_DIR}/scripts/lib/strata_metrics.py" snapshot "$URL" "${STRATA_SM_C[@]}" > "$CAP_WORK/strata0.json" 2> "$CAP_WORK/strata0.err" \
+      || rm -f "$CAP_WORK/strata0.json"
+  fi
   export BENCH_PHASE_FILE="$CAP_WORK/phases" BENCH_SUMMARY_JSON="$CAP_WORK/summary.json"
   export BENCH_ENDPOINT="$ENDPOINT" BENCH_SHORT_EOS_FRAC="$SHORT_EOS_FRAC"
 fi
 export BENCH_ENDPOINT="${BENCH_ENDPOINT:-$ENDPOINT}"
 export BENCH_SHORT_EOS_FRAC="${BENCH_SHORT_EOS_FRAC:-$SHORT_EOS_FRAC}"
 
-python3 - "$URL" "$MODEL" "$WARMUPS" "$RUNS" "$QUIET" "$ONLY" \
+CLUB_SCRIPTS_LIB="${ROOT_DIR}/scripts/lib" python3 - "$URL" "$MODEL" "$WARMUPS" "$RUNS" "$QUIET" "$ONLY" \
             "$CONTAINER" "$PP_MODE" "$PP_FALLBACK_TOKENS" "$PP_MAX_TOKENS" \
             "$ENABLE_THINKING" "$FORCE_TOKENS" \
             "$PROMPT_NARR" "$MAX_TOKENS_NARR" \
             "$PROMPT_CODE" "$MAX_TOKENS_CODE" << 'PYEOF'
-import json, os, random, re, shutil, string, subprocess, sys, time, urllib.request, statistics as s
+import json, os, random, re, shutil, string, subprocess, sys, time, urllib.error, urllib.request, statistics as s
+# every request to the engine goes through scripts/lib/engine_http.py — it resolves the
+# engine's API key (Strata 0.2+) from the URL through the repo's own helpers, lazily.
+sys.path.insert(0, os.environ["CLUB_SCRIPTS_LIB"])
+import engine_http
 
 (URL, MODEL, WARMUPS, RUNS, QUIET, ONLY,
  CONTAINER, PP_MODE, PP_FALLBACK_TOKENS, PP_MAX_TOKENS,
@@ -853,6 +969,43 @@ def _log_lines():
         return 0
 
 
+def _engine_log_lines():
+    """Line count of the engine's log, docker included, or None without one (#1862).
+
+    The decode cross-check compares each shape's measured runs with the engine's
+    own per-request timings over EXACTLY those requests, so it needs the log
+    position before and after them. `_log_lines` above reads only SERVER_LOG (its
+    phase windows feed the moe-cache counters, kept as they are); this one also
+    counts `docker logs`, merged as capture.sh's snapshot merges it, so a position
+    here is a line number in that snapshot. The engine prints a request's timing
+    line as the request finishes, so the count is read once it stops moving."""
+    path = os.environ.get("SERVER_LOG", "")
+
+    def count():
+        if path:
+            with open(path, "rb") as fh:
+                return sum(1 for _ in fh)
+        if CONTAINER and CONTAINER != "none":
+            out = subprocess.run(["docker", "logs", CONTAINER], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=30, check=False).stdout
+            return out.count(b"\n") + (1 if out and not out.endswith(b"\n") else 0)
+        return None
+
+    try:
+        n = count()
+        for _ in range(8):           # settle: up to ~2 s for the last timing line
+            if n is None:
+                break
+            time.sleep(0.25)
+            m = count()
+            if m == n:
+                break
+            n = m
+        return n
+    except Exception:
+        return None
+
+
 def phase_start():
     return time.time(), _log_lines()
 
@@ -894,8 +1047,8 @@ def token_ratio():
     try:
         body = json.dumps({"content": sample}).encode()
         req = urllib.request.Request(f"{URL}/tokenize", data=body,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+                                     headers=engine_http.headers(URL))
+        with engine_http.urlopen(req, timeout=20) as r:
             obj = json.loads(r.read().decode("utf-8", errors="ignore"))
         toks = obj.get("tokens", obj if isinstance(obj, list) else [])
         if isinstance(toks, list) and toks:
@@ -918,6 +1071,75 @@ def token_ratio():
                  f"(haystacks sized by measured tokens, not words)")
     _TOKEN_RATIO[0] = ratio
     return ratio
+
+
+# Set once the server refuses ignore_eos. Project Maya's MiniMax engine (maya-mm3)
+# answers it with HTTP 400 "ignore_eos: this engine does not apply token biases" and
+# accepts min_tokens alone. Every forced request carries ignore_eos (the depth runs
+# force DEPTH_DECODE_TOKENS=128 by default), so on 2026-11-14 every measured
+# prefill-depth run there failed with nothing but "HTTP Error 400: Bad Request".
+_IGNORE_EOS_REFUSED = []
+
+
+def _http_reason(e):
+    """The server's own reason for an HTTP error. str(HTTPError) is only the status
+    line ("HTTP Error 400: Bad Request"); the reason is in the body."""
+    try:
+        raw = e.read().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    try:
+        doc = json.loads(raw)
+        err = doc.get("error", doc) if isinstance(doc, dict) else doc
+        msg = err.get("message") or err.get("detail") if isinstance(err, dict) else err
+        if msg:
+            return " ".join(str(msg).split())[:300]
+    except Exception:
+        pass
+    return " ".join(raw.split())[:300]
+
+
+class StreamError(RuntimeError):
+    """The server ended a stream with an error chunk (data: {"error": ...}, no choices):
+    Project Maya v1.1.65 ends an answer the engine faulted on that way (#827), and vLLM
+    and llama.cpp report a mid-stream error the same way. Raised so the run counts as a
+    failed request: skipping the chunk scored a cut-off answer as a short normal run."""
+
+
+def _stream_error_text(err):
+    """An error chunk's reason: "<type>: <message>" when it is OpenAI's object, else the value."""
+    if isinstance(err, dict):
+        kind = err.get("type") or err.get("code") or "error"
+        msg = err.get("message") or err.get("detail") or ""
+        return f"{kind}: {' '.join(str(msg).split())[:300]}" if msg else str(kind)
+    return " ".join(str(err).split())[:300]
+
+
+def _open_stream(path, req_body):
+    """POST req_body and return (response, send time). A 400 whose reason names
+    ignore_eos drops it for the rest of the run (said once) and sends again with
+    min_tokens alone. Any other HTTP error is raised with the server's reason."""
+    def _post(b):
+        req = urllib.request.Request(f"{URL}{path}", data=json.dumps(b).encode(),
+                                     headers=engine_http.headers(URL))
+        t0 = time.time()
+        return engine_http.urlopen(req, timeout=600), t0
+    try:
+        return _post(req_body)
+    except urllib.error.HTTPError as e:
+        why = _http_reason(e)
+        if not (e.code == 400 and req_body.get("ignore_eos") and "ignore_eos" in why):
+            raise RuntimeError(f"HTTP {e.code}: {why or e.reason}") from None
+    if not _IGNORE_EOS_REFUSED:
+        _IGNORE_EOS_REFUSED.append(why)
+        print(f"  [bench] the server refused ignore_eos (HTTP 400: {why}).\n"
+              f"          Forced runs send min_tokens alone from here on; an engine that"
+              f" does not honour it lets the model stop early.", flush=True)
+        progress(f"[bench] server refused ignore_eos; forced runs now send min_tokens alone")
+    try:
+        return _post({k: v for k, v in req_body.items() if k != "ignore_eos"})
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {_http_reason(e) or e.reason}") from None
 
 
 def run_once(prompt, max_tokens, force=0):
@@ -965,16 +1187,15 @@ def run_once(prompt, max_tokens, force=0):
         # ignore_eos alone is what makes this work on llama.cpp (no min_tokens
         # support there); vLLM honours both. Output past the natural stop is
         # throwaway text — this is a throughput measurement, not a quality one.
+        # A server that refuses ignore_eos gets min_tokens alone (_open_stream).
         req_body["min_tokens"] = _force
-        req_body["ignore_eos"] = True
-    body = json.dumps(req_body).encode()
-    req = urllib.request.Request(f"{URL}{path}", data=body,
-                                 headers={"Content-Type": "application/json"})
-    t_send = time.time()
+        if not _IGNORE_EOS_REFUSED:
+            req_body["ignore_eos"] = True
+    r, t_send = _open_stream(path, req_body)
     ttft = None
     completion_tokens = 0
     prompt_tokens = 0
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with r:
         for line in r:
             line = line.decode("utf-8", errors="ignore").rstrip()
             if not line.startswith("data: "):
@@ -986,12 +1207,21 @@ def run_once(prompt, max_tokens, force=0):
                 chunk = json.loads(payload)
             except json.JSONDecodeError:
                 continue
+            if isinstance(chunk, dict) and chunk.get("error"):
+                raise StreamError(f"the server ended the stream with an error: "
+                                  f"{_stream_error_text(chunk['error'])}")
             choices = chunk.get("choices") or []
             if choices:
                 delta = choices[0].get("delta", {})
-                # /v1/completions puts the text at choices[0].text, not in a delta
+                # /v1/completions puts the text at choices[0].text, not in a delta.
+                # Reasoning streams before the answer: vLLM >= 0.34 names it
+                # `reasoning` (`reasoning_content` is only a deprecated input name
+                # there), llama.cpp / SGLang `reasoning_content`. Missing either one
+                # starts TTFT at the first ANSWER token and charges the whole
+                # reasoning phase to prefill (Inkling-2-Mini on vLLM: 2-8 s TTFT on a
+                # 27-token prompt, decode_TPS 170-2,029).
                 content = (delta.get("content") or delta.get("reasoning_content")
-                           or choices[0].get("text"))
+                           or delta.get("reasoning") or choices[0].get("text"))
                 if content and ttft is None:
                     ttft = time.time() - t_send
             usage = chunk.get("usage")
@@ -1169,6 +1399,8 @@ def run_set(label, prompt, max_tokens):
     print(f"\n=== measured ({RUNS}) ===")
     walls, decodes, ttfts, toks_seen = [], [], [], []
     ptoks_seen = []          # prompt size per run — the #817 plausibility gate needs it
+    decode_runs = []         # [decode_tps, tokens] per measured run, for the cross-check (#1862)
+    xc_lines = [_engine_log_lines(), None] if SUMMARY_JSON else [None, None]
     degen_runs = 0           # runs with a zero-width decode window (#809)
     errors = 0
     mt = FORCE if FORCE > 0 else max_tokens
@@ -1190,12 +1422,15 @@ def run_set(label, prompt, max_tokens):
                 degen_runs += 1
             else:
                 decodes.append(dtps)
+                decode_runs.append([dtps, k])
             toks_seen.append(k); ptoks_seen.append(ptk)
         except Exception as e:
             errors += 1
             print(f"  run-{i+1}  FAIL: {e}")
             progress(f"[bench] {label} run {i+1}/{RUNS}: FAIL: {e}")
     mark_phase("decode", phase_t0)
+    if SUMMARY_JSON:
+        xc_lines[1] = _engine_log_lines()
     # Item 2: a chat-tuned model answers briefly and EOSes. The per-shape stats
     # then silently describe whichever one or two runs happened to run long — a
     # 5-run shape degenerates to n=1 while still printing "n=5". Count the runs
@@ -1225,6 +1460,8 @@ def run_set(label, prompt, max_tokens):
         "decode_granularity": gran,
         "ttft_mean_ms": (s.mean(ttfts) * 1000 if ttfts else 0.0),
         "ttft_std_ms": (s.stdev(ttfts) * 1000 if len(ttfts) > 1 else 0.0),
+        "decode_runs": decode_runs,
+        "log_lines": xc_lines,
     }
     if walls:
         print(f"\n=== summary [{label}] (n={len(walls)}) ===")
@@ -1322,7 +1559,14 @@ def run_pp_fallback():
         print(stats("PP tok/s", pp_vals))
         print(f"  TTFT          mean={s.mean(ttfts)*1000:6.0f}ms  std=    0ms  min={min(ttfts)*1000:.0f}ms  max={max(ttfts)*1000:.0f}ms")
 
-def prefill_prompt(target_tokens, salt):
+# The depth runs' instruction when the server doesn't honour the forcing (ignore_eos /
+# min_tokens): ask for a long answer, so the decode-at-depth window is the model writing,
+# not one word. Only used after a forced run came back short (run_prefill_probe).
+LONG_ANSWER_ASK = ("Read the following calibration text. Then write a long, detailed essay about "
+                   "why measuring instruments need regular calibration, and keep writing until you are stopped.")
+
+
+def prefill_prompt(target_tokens, salt, long_answer=False):
     """Cache-busted long prompt (catalog-baselines 2c).
 
     Composes serve ``enable_prefix_caching=True`` — an identical prompt
@@ -1340,10 +1584,8 @@ def prefill_prompt(target_tokens, salt):
     # tokenized to 55K), which is the run nothing corrects.
     words_per_chunk = max(len(filler.split()), 1)
     chunks = max(1, int(target_tokens / (words_per_chunk * token_ratio())))
-    return (
-        f"[probe {salt}] Read the following calibration text. Reply with the single word DONE.\n\n"
-        + filler * chunks
-    )
+    ask = LONG_ANSWER_ASK if long_answer else "Read the following calibration text. Reply with the single word DONE."
+    return f"[probe {salt}] {ask}\n\n" + filler * chunks
 
 def run_prefill_probe():
     """Canonical two-depth prefill/TTFT probe (catalog-baselines 2c): warm
@@ -1368,12 +1610,82 @@ def run_prefill_probe():
     def salt():
         return "".join(random.choices(string.ascii_lowercase, k=8))
 
+    # The warm-up asks for PP_MAX_TOKENS; the measured runs ask for DEPTH_DECODE_TOKENS
+    # (the decode-at-depth leg; 0 falls back to PP_MAX_TOKENS). FORCE_TOKENS overrides
+    # both. The header prints what each actually asks for: it used to print only
+    # PP_MAX_TOKENS, so a 128-token measured run read as a 16-token one (#1942).
+    try:
+        _depth_toks = int(os.environ.get("DEPTH_DECODE_TOKENS", "128"))
+    except ValueError:
+        _depth_toks = 128
+    _gen_cap = _depth_toks if _depth_toks > 0 else PP_MAX_TOKENS
+    # ★ THE WINDOW THE CALIBRATOR IS NOT ALLOWED TO LEAVE (reproducer: a 2-card QEngine
+    # boot, served ctx 92 128 from /props, 92 119 admitted by its own 400). The warm-up
+    # asked for 90 000 words and the engine counted 88 457, so the probe scaled its
+    # measured request UP to 91 569 — and the engine then counted 93 097: HTTP 400, and
+    # the depth printed a FAIL line and no summary at all.
+    # The calibrator infers tokens-per-request-word from ONE sample, and that sample does
+    # not hold for the runs it calibrates. Four depths, three engines, this estate:
+    #   Inkling-2-Mini 90 k  warm 0.983 tok/word → measured run counted 1.017  (+3.4 %)
+    #   Inkling-2-Mini 10 k  warm 0.984          → counted 1.019               (+3.6 %)
+    #   Qwen3.5-2B     3 k   warm 1.020          → counted 0.984               (-3.5 %)
+    #   llama-3.2-3B   6 k   warm 1.063          → counted 1.102               (+3.7 %)
+    # So the sample is good to about +-4 % and the dangerous direction is the one where the
+    # warm-up UNDER-counts: the request is then inflated and the depth is lost. Hence a
+    # ceiling derived from the warm-up's OWN ratio (not a constant), plus a 5 % tolerance
+    # that covers the swing observed above. This is a ceiling, not a repair of the
+    # calibration's accuracy — a depth the window can hold is measured exactly as before,
+    # and one it cannot is named on the card instead of failing silently.
+    try:
+        _served_ctx = int(os.environ.get("SERVED_CTX", "") or 0)
+    except ValueError:
+        _served_ctx = 0
+    _CTX_TOL = 0.05   # covers the +-4 % counted-per-word swing in the four rows above
+    # ★ WHICH 400s ARE THE WINDOW AND WHICH ARE THE REQUEST. A 400 by itself says only
+    # "the server rejected this body" — a wrong field, a bad sampler, an engine that
+    # refuses a bias all read the same on the status line, and all three are a real
+    # failure the run must carry in the server's own words (test-bench-capture case 24
+    # pins exactly that). So the classification is by the REASON, never by the status,
+    # and the phrases are the shape of the engine's over-context answer:
+    #   llama.cpp  "the request exceeds the available context size, try increasing it"
+    #              (+ exceed_context_size_error, n_ctx, llama_state_size in the body)
+    #   vLLM       "...max_model_len...maximum context length..."
+    #   QEngine    "request of N tokens exceeds the context window of M tokens"
+    # An engine whose over-context wording names none of these behaves as it did before
+    # this PR: the depth prints a FAIL with its reason. That is never worse than master;
+    # where /props exists the clamp above should have kept the request inside the window
+    # in the first place.
+    _CTX_PHRASES = ("maximum context", "max_model_len", "context length", "context window",
+                    "available context", "context size", "exceed_context_size",
+                    "llama_state_size", "n_ctx")
+
+    def _is_ctx_overflow(msg):
+        """True only when the server's own reason names the context window."""
+        return any(x in msg for x in _CTX_PHRASES)
+
+    _warm_mt = FORCE if FORCE > 0 else PP_MAX_TOKENS
+    _meas_mt = FORCE if FORCE > 0 else _gen_cap
+    _mt_label = (f"max_tokens={_meas_mt}" if _warm_mt == _meas_mt
+                 else f"max_tokens={_warm_mt} warm-up / {_meas_mt} measured")
+    # A depth run's decode reading needs the answer to run to the forced count. Strata
+    # accepts ignore_eos / min_tokens and ends at the prompt's one-word reply anyway, and
+    # Project Maya's Inkling engine refuses ignore_eos and ignores min_tokens: ~4 tokens.
+    # The old gate (2+ tokens over 0.25 s) let 4 tokens after a 90K prefill through as
+    # "decode 12.03 tok/s @ 90k" (2026-11-27). So a run counts only when it produced at
+    # least 90% of what was forced; the first one that didn't switches the remaining depth
+    # runs to a prompt that asks for a long answer (LONG_ANSWER_ASK), labelled "prompted".
+    # A server that honours the forcing never sees the switch: its requests are unchanged.
+    _forced_n = FORCE if FORCE > 0 else _depth_toks
+    _need = max(2, int(0.9 * _forced_n)) if _forced_n > 0 else 0
+    _prompted = [False]
+    _short = []        # (depth label, tokens) of the runs that ended short of the forced count
     for _di, target in enumerate(depths):
         n = _runs_for(_di)
         label = f"prefill-{target // 1000}k"
+        _clamp_to = 0   # request tokens this depth was actually sent at, if the clamp moved it
         print(
             f"\n========== {label.upper()} (target={target} prompt tokens, "
-            f"max_tokens={PP_MAX_TOKENS}, cache-busted: fresh haystack per run) =========="
+            f"{_mt_label}, cache-busted: fresh haystack per run) =========="
         )
         print("=== warmups (1) ===")
         # The warmup doubles as the TOKEN CALIBRATOR: the word-count heuristic
@@ -1381,32 +1693,71 @@ def run_prefill_probe():
         # runs scale their request by the warmup's actual/target ratio — the
         # depth label stays honest to within a few percent.
         request_tokens = target
+        # The WARM-UP needs the ceiling too, on the same terms as the measured runs:
+        # its request must fit the window together with ITS generation allowance
+        # (_warm_mt), not the measured one. It sizes its haystack from the ratio probe,
+        # and where the probe lands below 1.0 tok/word (a tokenizer that counts under one
+        # token per word — the Inkling shape) it UNDER-sizes, so the warm-up is what
+        # leaves the window and the depth dies before it is ever calibrated.
+        #
+        # ★ THE CAP IS IN TOKENS — THE SAME UNIT prefill_prompt() TAKES. The first cut
+        # divided it by token_ratio() to "turn tokens into words"; prefill_prompt() already
+        # divides by that ratio (its argument is a TOKEN target), so on a tokenizer counting
+        # under one token per word the warm-up was capped twice and STILL left the window —
+        # the very run this ceiling exists to keep inside it (#2168 review, point 1).
+        _warm_req = target
+        if _served_ctx > 0:
+            _warm_cap = int((_served_ctx - _warm_mt - 16) * (1 - _CTX_TOL))   # counted tokens
+            _warm_req = min(target, max(200, _warm_cap))
         try:
-            w, t, _k, ptoks = run_once(prefill_prompt(target, salt()), PP_MAX_TOKENS)
+            w, t, _k, ptoks = run_once(prefill_prompt(_warm_req, salt()), PP_MAX_TOKENS)
             _pp, _t, line = fmt_pp("warm-1", w, t, ptoks)
             if not QUIET:
                 print(line)
             if ptoks > 0:
-                request_tokens = max(200, int(target * target / ptoks))
-                print(f"  [calibrated: {ptoks} tok at request={target} → measured runs request {request_tokens}]")
+                # ★ CALIBRATE AGAINST THE REQUEST THE WARM-UP ACTUALLY SENT. When the
+                # ceiling capped it, dividing by `target` invents a request that was never
+                # made and prints it as if it had been (#2168 review, point 2). Uncapped,
+                # _warm_req == target and this is the line it always was.
+                request_tokens = max(200, int(target * _warm_req / ptoks))
+                print(f"  [calibrated: {ptoks} tok at request={_warm_req} → measured runs request {request_tokens}]")
+                # ★ The clamp, sized from THIS warm-up's own ratio rather than a constant:
+                # an engine that counts >1 token per request word (every llama.cpp build
+                # tested: 1.006-1.07) must keep its depths, and one that counts <1 (the
+                # Inkling engine above) is the only one that can inflate out of its window.
+                # Say so on the card when it bites — a depth label that quietly became
+                # another number is the class of defect #1942 and #2164 were fixed for.
+                if _served_ctx > 0:
+                    _r_warm = (ptoks / _warm_req) if _warm_req > 0 else 1.0
+                    _budget = int((_served_ctx - _gen_cap - 16) / max(_r_warm, 1.0)
+                                  * (1 - _CTX_TOL))
+                    if request_tokens > _budget:
+                        print(f"  [clamped: {request_tokens} → {_budget} request tokens — served ctx "
+                              f"{_served_ctx}, warm-up counted {ptoks} at request {_warm_req} "
+                              f"({_r_warm:.3f} tok/word), {int(_CTX_TOL * 100)} % tolerance, "
+                              f"{_gen_cap} gen tokens; the depth label stays {target}]")
+                        request_tokens = _budget
+                        _clamp_to = _budget
         except Exception as e:
             msg = str(e)
-            if any(x in msg for x in ("400", "maximum context", "max_model_len", "context length", "context window")):
+            # The REASON, not the status: "400" anywhere in the reason read a 422 that
+            # named a position ("at position 14003") as a context overflow, and every 400
+            # that was NOT the window (case 24's `unsupported request field`) as a depth
+            # that did not fit. _open_stream raises "HTTP <code>: <reason>", so the phrase
+            # test runs on the server's own words.
+            if _is_ctx_overflow(msg):
                 print(f"  SKIP: {target} tokens exceeds the served context ({msg[:100]})")
                 continue
             print(f"  warm-1     FAIL: {e}")
         print(f"\n=== measured ({n}) ===")
         pps, ttfts, ptoks_seen = [], [], []
         dtps = []          # decode-at-depth: the leg this probe used to discard
+        _short.clear()     # this depth's runs that ended short of the forced count: (tokens, prompted?)
         phase_t0 = phase_start()
-        try:
-            _depth_toks = int(os.environ.get("DEPTH_DECODE_TOKENS", "128"))
-        except ValueError:
-            _depth_toks = 128
-        _gen_cap = _depth_toks if _depth_toks > 0 else PP_MAX_TOKENS
         for i in range(n):
             try:
-                w, t, _k, ptoks = run_once(prefill_prompt(request_tokens, salt()), _gen_cap, force=_depth_toks)
+                w, t, _k, ptoks = run_once(prefill_prompt(request_tokens, salt(), long_answer=_prompted[0]),
+                                           _gen_cap, force=_depth_toks)
                 # ⚠️ Do NOT reuse decode_window() here. Its degeneracy test is the
                 # RATIO dt < 5% of wall, which assumes decode is essentially the
                 # whole wall — true for a short prompt, FALSE at depth where prefill
@@ -1415,8 +1766,17 @@ def run_prefill_probe():
                 # "unmeasurable". At depth the only degenerate case is a
                 # non-existent window, so test that absolutely.
                 _dt = w - t
-                if _depth_toks > 0 and _k > 1 and _dt > 0.25:
+                if _depth_toks > 0 and _k >= _need and _dt > 0.25:
                     dtps.append(_k / _dt)
+                elif _depth_toks > 0 and 0 < _k < _need:
+                    _short.append((_k, _prompted[0]))
+                    if not _prompted[0]:
+                        _prompted[0] = True
+                        print(f"  [bench] run-{i+1} ended after {_k} of the {_forced_n} tokens forced: the server "
+                              f"doesn't honour {'min_tokens' if _IGNORE_EOS_REFUSED else 'ignore_eos / min_tokens'}. "
+                              f"The remaining depth runs ask for a long answer instead (decode-at-depth readings "
+                              f"from here on are PROMPTED, not forced, and not comparable with a forced one).")
+                        progress(f"[bench] forced depth run ended after {_k} tokens; remaining depth runs are prompted")
                 pp, ttft, line = fmt_pp(f"run-{i+1}", w, t, ptoks)
                 if not QUIET:
                     print(line)
@@ -1426,11 +1786,31 @@ def run_prefill_probe():
                 ttfts.append(ttft)
                 ptoks_seen.append(ptoks)
             except Exception as e:
+                # A window overflow here is the harness's request, not the engine's fault —
+                # and on an engine that publishes no /props there is no clamp to prevent it.
+                # Say which it was, and stop spending runs at a depth this window cannot hold
+                # (the runs that did land still get their summary). Only the server's own
+                # context words qualify: any other 400 stays a FAIL with its reason.
+                _m = str(e)
+                if _is_ctx_overflow(_m):
+                    print(f"  run-{i+1}    SKIP: request {request_tokens} does not fit this served "
+                          f"context ({_m[:100]}) — remaining runs at {label} skipped")
+                    progress(f"[bench] {label} run {i+1}/{n}: SKIP: served context overflow at request "
+                             f"{request_tokens}")
+                    break
                 print(f"  run-{i+1}    FAIL: {e}")
                 progress(f"[bench] {label} run {i+1}/{n}: FAIL: {e}")
         mark_phase("prefill", phase_t0)
         if pps:
-            print(f"\n=== summary [{label}] (n={len(pps)}) ===")
+            print(f"\n=== summary [{label}] (n={len(pps)}) ==="
+                  + (f"  (clamped to {_clamp_to} tokens)" if _clamp_to else ""))
+            if _clamp_to:
+                # The card reader never sees the log above, so the mark belongs on the
+                # summary: a depth label that quietly became another number is the class
+                # #1942 and #2164 were fixed for. The label stays the INTENT (it is the
+                # key of shapes{}); this line says what was actually sent.
+                print(f"  ⚠ request clamped to {_clamp_to} tokens for this served context "
+                      f"(SERVED_CTX={_served_ctx}); {label} is the intent, not the measured prompt size")
             # prompt_tokens/TTFT = the CLIENT-OBSERVED rate (includes
             # tokenization + transfer + scheduling) — the user-truth number.
             print(stats("prefill tok/s", pps))
@@ -1440,6 +1820,25 @@ def run_prefill_probe():
                 # MATCHED depth. NOT comparable to the narrative/code decode_TPS
                 # above, which is measured at shallow context.
                 print(stats(f"decode tok/s @ {label.replace('prefill-','')} depth", dtps))
+                if _prompted[0]:
+                    print(f"  (prompted, not forced: {len(dtps)} run(s) asked for a long answer because the server "
+                          f"doesn't honour the forcing; not comparable with a forced reading)")
+            elif _depth_toks > 0:
+                # Say so: a leg that vanishes reads as one that was never asked for.
+                if _short:
+                    _why = ("; the server refused ignore_eos, and min_tokens alone did not hold the runs open"
+                            if _IGNORE_EOS_REFUSED else "; the server doesn't honour ignore_eos / min_tokens")
+                    _ks = [k for k, _p in _short]
+                    _span = f"{min(_ks)}" if min(_ks) == max(_ks) else f"{min(_ks)}-{max(_ks)}"
+                    print(f"  decode tok/s @ {label.replace('prefill-','')} depth  n/a (the answers ended after "
+                          f"{_span} of the {_forced_n} tokens forced{_why}"
+                          + ("; asked for a long answer, the model still stopped short)"
+                             if any(_p for _k2, _p in _short) else ")"))
+                else:
+                    print(f"  decode tok/s @ {label.replace('prefill-','')} depth  n/a (no measured run "
+                          f"decoded {_need}+ tokens over 0.25 s or more"
+                          + ("; the server refused ignore_eos, and min_tokens alone did not hold "
+                             "the runs open)" if _IGNORE_EOS_REFUSED else ")"))
             print(
                 f"  TTFT          mean={s.mean(ttfts)*1000:6.0f}ms  "
                 f"std={(s.stdev(ttfts)*1000 if len(ttfts) > 1 else 0):5.0f}ms  "
@@ -1471,6 +1870,7 @@ def run_prefill_probe():
                 "ttft_mean_ms": s.mean(ttfts) * 1000,
                 "decode_at_depth_tps_mean": (s.mean(dtps) if dtps else None),
                 "decode_at_depth_n": len(dtps),
+                "clamped_to": (_clamp_to or None),
             }
 
 announce_sampler()
@@ -1618,7 +2018,28 @@ if (( CAP_ENABLED )); then
   # whole fire-rate block.
   CAP_REQS="$(cap_moe_parse timings 2>/dev/null \
               | awk '$1=="decode"{for(i=2;i<=NF;i++) if($i ~ /^n=/){split($i,a,"="); print a[2]; exit}}' || true)"
-  if cap_log_available "draft acceptance"; then
+  if [[ "$ENGINE_KIND" == "strata" ]]; then
+    if [[ -s "$CAP_WORK/strata0.json" ]] \
+       && python3 "${ROOT_DIR}/scripts/lib/strata_metrics.py" snapshot "$URL" "${STRATA_SM_C[@]}" > "$CAP_WORK/strata1.json" 2> "$CAP_WORK/strata1.err" \
+       && _sm="$(python3 "${ROOT_DIR}/scripts/lib/strata_metrics.py" delta "$CAP_WORK/strata0.json" "$CAP_WORK/strata1.json" 2> "$CAP_WORK/strata1.err")"; then
+      _sv() { sed -n "s/^$1=//p" <<<"$_sm"; }
+      echo "  Strata /metrics, every request in the capture window (warm-ups included): $(_sv requests) requests"
+      if [[ "$(_sv drafts_offered)" == 0 && ${#STRATA_SM_C[@]} -eq 0 ]] \
+         && [[ -n "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["engine"].get("maya_version") or "")' "$CAP_WORK/strata0.json" 2>/dev/null)" ]]; then
+        # Project Maya's /metrics carries no draft counts; with no container and no log there is nothing
+        # to count, which is not the same as no drafts
+        echo "  drafts: not read. Project Maya counts them only in its engine log: on a host run, set SERVER_LOG=<that log, e.g. maya-ds4.log>"
+      elif [[ "$(_sv drafts_offered)" == 0 ]]; then
+        echo "  ⚠ WARN: no drafts offered in the window: the draft layer (MTP or DSpark) is off or not working"
+      else
+        echo "  drafts accepted $(_sv drafts_accepted) of $(_sv drafts_offered) ($(awk -v a="$(_sv accept_rate)" 'BEGIN{printf "%.1f", a*100}')%)"
+      fi
+      echo "  engine decode $(_sv decode_tok_s) tok/s · engine prefill $(_sv prefill_tok_s) tok/s (output tokens / decode time, prompt tokens read / prompt time)"
+    else
+      echo "  could not read Strata's /metrics for the window: $(cat "$CAP_WORK/strata1.err" "$CAP_WORK/strata0.err" 2>/dev/null | head -2)"
+      echo "  ⚠ This is NOT \"no drafts\": the numbers could not be read. Check: curl -s ${URL}/metrics"
+    fi
+  elif cap_log_available "draft acceptance"; then
     if _acc="$(cap_moe_parse acceptance 2>/dev/null)"; then
       _fired="$(printf '%s' "$_acc" | command grep -oE 'fired=[0-9]+' | cut -d= -f2)"
       _reqs="${CAP_REQS:-}"
@@ -1663,7 +2084,10 @@ if (( CAP_ENABLED )); then
           *)  echo "  ${_l}  (tok/s, from the server's own print_timing)" ;;
         esac
       done <<< "$_tim"
-      _eng="$(printf '%s\n' "$_tim" | command grep -m1 '^decode ' | command grep -oE 'median=[0-9.]+' | cut -d= -f2 || true)"
+      # The cross-check compares the SAME requests on both sides, one shape at a time:
+      # cap_decode_crosscheck (lib/capture.sh, #1862).
+      # `_cli` is the run's client-side decode figure for the status enum below (CAP_TPS), the
+      # mean of the shapes' means as before; the cross-check no longer compares against it.
       _cli="$(python3 -c '
 import json, sys
 try:
@@ -1675,15 +2099,33 @@ xs = [v.get("decode_tps_mean", 0) for v in shapes
       if v.get("decode_tps_mean") and not v.get("decode_derived")]
 print(f"{sum(xs)/len(xs):.2f}" if xs else "")
 ' "$CAP_WORK/summary.json" 2>/dev/null || true)"
-      if [[ -n "$_eng" && -n "$_cli" ]]; then
-        _div="$(cap_divergence_pct "$_eng" "$_cli" || true)"
-        if [[ -n "$_div" ]]; then
-          echo "  cross-check: client-observed ${_cli} vs engine-side ${_eng} tok/s -> ${_div}% divergence"
-          awk -v d="$_div" 'BEGIN{ if (d+0 > 5) print "  ⚠ WARN: >5% divergence. One of these two is not measuring what its label\n          says. State WHICH number a card quotes, and why." }'
-        fi
-      fi
+      _xc="$(cap_decode_crosscheck "$CAP_WORK/summary.json")"
+      [[ -n "$_xc" ]] && printf '%s\n' "$_xc"
+      # the card's integrity.divergence: the worst shape
+      _div="$(printf '%s\n' "$_xc" | command grep -oE -- '-> [0-9.]+% divergence' \
+        | awk '{ v = $2; sub(/%/, "", v); if (v + 0 > m + 0) m = v } END { if (NR) print m }' || true)"
     else
       echo "  no print_timing lines in the log (engine may not emit them at this verbosity)"
+    fi
+  fi
+
+  # ---- exl3 expert arena page size (#1542) ----------------------------------
+  # On exl3 CPU-MoE, 2 MiB vs 4 KiB pages under the CPU-resident experts is ~19% of decode,
+  # and the default arena reaches 2 MiB only through a one-shot collapse that can fail
+  # silently, so a run on 4 KiB pages reads like an engine regression. Say which this was.
+  if [[ "$CAP_ARGV" == *--cpu-moe-split-experts* ]]; then
+    echo ""
+    echo "========== CAPTURE: EXL3 EXPERT ARENA =========="
+    # shellcheck source=lib/exl3-arena.sh
+    . "${ROOT_DIR}/scripts/lib/exl3-arena.sh" 2>/dev/null || true
+    _arena=""
+    declare -F exl3_arena_state >/dev/null 2>&1 && _arena="$(exl3_arena_state "$CONTAINER" || true)"
+    if [[ -n "$_arena" ]]; then
+      echo "  ${_arena}"
+      echo "  $(exl3_arena_explain "$_arena")"
+      [[ "$_arena" == *verdict=4KiB* ]] && echo "  ⚠ WARN: this run's decode numbers are not comparable to a 2 MiB run."
+    else
+      echo "  unavailable: could not read the arena workers in container '${CONTAINER}'"
     fi
   fi
 
@@ -1692,6 +2134,9 @@ print(f"{sum(xs)/len(xs):.2f}" if xs else "")
   echo "========== CAPTURE: EXPERT CACHE (moe-cache) =========="
   if [[ -z "$CAP_OFFLOAD" ]]; then
     echo "  skipped: no CPU offload detected — nothing for an expert cache to cache."
+  elif (( ! CAP_MOECACHE )); then
+    echo "  not captured: experts are in host RAM (${CAP_OFFLOAD}), but this engine doesn't print"
+    echo "                llama.cpp's [moe-cache] lines, so there is no pool census or hit rate to read here."
   elif ! cap_log_available "moe-cache telemetry"; then
     : # the notice is already printed by cap_log_available
   else
@@ -1711,7 +2156,17 @@ print(f"{sum(xs)/len(xs):.2f}" if xs else "")
       _enb="$(printf '%s' "$_pd" | command grep -oE 'enabled=[0-9]+' | cut -d= -f2)"
       _nob="$(printf '%s' "$_pd" | command grep -oE 'nobudget=[0-9]+' | cut -d= -f2)"
       echo "  allocation: ${_pd}  (GPUs on this host: ${CAP_NGPU})"
-      if (( CAP_CACHE_WANTED )) && [[ "${_devs:-0}" -lt "${CAP_NGPU:-0}" ]]; then
+      _vbe="$(cap_proc_env LLAMA_ARG_LOG_VERBOSITY 2>/dev/null || true)"
+      if (( CAP_CACHE_WANTED )) && [[ "${_devs:-0}" -lt "${CAP_NGPU:-0}" ]] \
+         && cap_pool_lines_hidden "$_pd" "$_vbe"; then
+        # ⚠️ ABSENCE IS NOT DATA (same rule as the hit-rate branch below): below verbosity 4
+        # the engine prints NO pool line, so a working cache and a missing one look the
+        # same here. Say so, and leave CAP_CACHE_OK alone — flipping it renders as
+        # CACHE_DISABLED, asserting the cache is OFF on every stock moe-cache boot.
+        echo "  allocation: NOT VISIBLE at this log verbosity — the [moe-cache] pool lines print only"
+        echo "              at LLAMA_ARG_LOG_VERBOSITY=4. This is not a sign the cache is off; this run"
+        echo "              cannot see it. To check: re-boot with LLAMA_ARG_LOG_VERBOSITY=4."
+      elif (( CAP_CACHE_WANTED )) && [[ "${_devs:-0}" -lt "${CAP_NGPU:-0}" ]]; then
         CAP_CACHE_OK=0
         echo "  ⚠ WARN: a cache was REQUESTED but only ${_devs:-0} of ${CAP_NGPU} devices hold a pool."
         if [[ "${_nob:-0}" != "0" ]]; then
@@ -1983,7 +2438,7 @@ for name, v in d.get("shapes", {}).items():
     card_kv "$CARD_REC" fp.slots         "$(cap_props_get 'total_slots' || true)"
     card_kv "$CARD_REC" fp.ftype         "$(cap_props_get 'model_ftype' || true)"
     card_kv "$CARD_REC" fp.drafter       "$(cap_props_get 'default_generation_settings.params.speculative.types' || true)"
-    card_kv "$CARD_REC" fp.kv            "$(cap_kv_type "$CAP_ARGV" || true)"
+    card_kv "$CARD_REC" fp.kv            "$(cap_kv_type "$CAP_ARGV" "$ENGINE_KIND" || true)"
     card_kv "$CARD_REC" fp.argv          "$(cap_argv_fingerprint "$CAP_ARGV" 2>/dev/null || true)"
     card_kv "$CARD_REC" fp.moe           "$(cap_moe_cache_config "$CAP_ARGV" || true)"
     card_kv "$CARD_REC" fp.offload       "${CAP_OFFLOAD_DESC:-}"
@@ -2101,8 +2556,9 @@ fi
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo ""
   echo "=== GPU state ==="
-  nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu \
-             --format=csv,noheader
+  nvidia-smi ${BENCH_GPUS:+-i "$BENCH_GPUS"} \
+             --query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu \
+             --format=csv,noheader || true
 fi
 
 # ===========================================================================
@@ -2159,10 +2615,33 @@ bench_interconnect_block() {
   # but the NCCL/custom-AR layers and their shared verdict classifier do not.
   # Reporting them as "unknown" would incorrectly suggest that interconnect
   # setup failed (the same TabbyAPI-vs-llama.cpp classification trap as #1366).
+  # Strata: no NCCL in its source either; its layer split copies activations between
+  # cards itself (cudaMemcpyPeer when peer access is on, else through host memory). Project Maya
+  # (the same family) links no NCCL either, in its layer split or its own tensor parallel.
+  if [[ "$ENGINE_KIND" == "strata" ]]; then
+    echo "  layer 2  NCCL use         : n/a — Strata and Project Maya use no NCCL collectives"
+    echo "  layer 3  engine custom-AR : n/a — no NCCL custom all-reduce; the engine moves data between cards itself"
+    echo "  verdict  : ℹ interconnect capability is reported above; Strata and Project Maya copy activations between cards themselves, which the NCCL/custom-AR probes don't measure"
+    return 0
+  fi
   if [[ "$ENGINE_KIND" == "exllamav3" ]]; then
     echo "  layer 2  NCCL use         : n/a — ExLlamaV3 layer-split does not use NCCL collectives"
     echo "  layer 3  engine custom-AR : n/a — ExLlamaV3 layer-split; no custom all-reduce kernel"
     echo "  verdict  : ℹ interconnect capability is reported above; ExLlamaV3's layer-split transport is engine-specific and is not measured by the NCCL/custom-AR probes"
+    return 0
+  fi
+  # QEngine runs its own collectives and links no NCCL; its log says what it chose, and
+  # p2p_qengine_transport (lib/p2p-state.sh, shared with report.sh) reads it. The classifier below
+  # reads vLLM / SGLang lines and finds none.
+  if [[ "$ENGINE_KIND" == "qengine" ]]; then
+    echo "  layer 2  NCCL use         : n/a — QEngine runs its own collectives (no NCCL)"
+    if [[ "${CONTAINER:-}" != "none" ]] && command -v docker >/dev/null 2>&1 \
+       && docker inspect "${CONTAINER}" >/dev/null 2>&1; then
+      echo "  layer 3  engine transport : $(docker logs "$CONTAINER" 2>&1 | p2p_qengine_transport)"
+    else
+      echo "  layer 3  engine transport : n/a — no container to read QEngine's log from"
+    fi
+    echo "  verdict  : ℹ interconnect capability is reported above; QEngine's transport is its own and is not measured by the NCCL/custom-AR probes"
     return 0
   fi
 
@@ -2221,6 +2700,7 @@ bench_interconnect_block() {
       nccl_only_gated)    l3="custom-AR OFF (engine-gated), P2P LIVE — the vLLM/SGLang NVLink-only gate at world>2 (#786). Peer transfers still go via NCCL. Healthy" ;;
       nccl_only_degraded) l3="⚠️ custom-AR OFF (P2P BROKEN) — the engine refused its kernel because peer access is missing or its P2P TEST FAILED. NOT an operator choice and NOT healthy; the grant can be advertised while transfers fail (#873). Run scripts/p2p-validate.sh" ;;
       nccl_only_nolib)    l3="custom-AR unavailable — this image has no custom all-reduce library. Peer transfers still go via NCCL" ;;
+      nccl_only_failed)   l3="⚠️ custom-AR SETUP FAILED — requested, but the engine logged 'Setup Custom allreduce failed' and fell back to NCCL (#1462). The kernel is NOT running; a custom-AR A/B from this boot measures NCCL" ;;
       off)       l3="OFF — the serving container resolved to PCIe/no-P2P mode" ;;
       requested) l3="REQUESTED but UNVERIFIED — P2P forced on without a driver grant (#688)" ;;
       *)         l3="unknown — no current-boot custom all-reduce initialization or veto line" ;;
@@ -2230,7 +2710,7 @@ bench_interconnect_block() {
 
   # ---- the cross-referenced verdict (same matrix report.sh renders) ---------
   verdict="$(p2p_verdict "$ngpu" "$cap" \
-    "$(printf '%s\n%s' "$eng_text" "$nccl_line" | p2p_classify_engagement 2>/dev/null || echo unknown)" 2>/dev/null || true)"
+    "$(printf '%s\n%s' "$eng_text" "$nccl_line" | p2p_classify_engagement 2>/dev/null || echo unknown)" "${ENGINE_KIND:-}" 2>/dev/null || true)"
   [[ -n "$verdict" ]] && echo "  verdict  : ${verdict}"
   return 0
 }
@@ -2248,8 +2728,13 @@ if [[ "${CONTAINER:-}" != "none" ]] && command -v docker >/dev/null 2>&1 \
   # produced nothing" rather than "I only know one engine's wording". Seen in the wild on
   # club-3090#1251 (2x 5090, sgl/qwen38-27b-dual-fast): the section came back blank while
   # the drafter was running fine.
-  docker logs "${CONTAINER}" 2>&1 \
-    | command grep -E "SpecDecoding metrics|accept len:|draft acceptance" | tail -3 || true
+  if [[ "$ENGINE_KIND" == "strata" ]]; then
+    # Strata writes these to its engine log file inside the container, not to docker logs
+    docker exec "${CONTAINER}" sh -c 'grep -h "drafts accepted" /data/state/strata/launch/*.engine.log /opt/strata/strata-*.log 2>/dev/null | tail -3' 2>/dev/null || true
+  else
+    docker logs "${CONTAINER}" 2>&1 \
+      | command grep -E "SpecDecoding metrics|accept len:|draft acceptance" | tail -3 || true
+  fi
 fi
 
 # Repeated at the END on purpose (#832): a reader who tails the log, or who
